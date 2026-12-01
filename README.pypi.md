@@ -1,7 +1,7 @@
 # SciMetal
 
-SciMetal accelerates selected SciPy image filters, Fourier transforms, and signal
-convolutions on Apple Silicon. Its SciPy-compatible namespaces can run a call on
+SciMetal accelerates selected SciPy image, Fourier, signal, and special functions
+on Apple Silicon. Its SciPy-compatible namespaces can run a call on
 the Metal GPU, on a multithreaded Accelerate/NEON CPU engine, or in SciPy.
 
 ## Install
@@ -15,13 +15,19 @@ python -m pip install --upgrade scimetal
 
 ## Native coverage
 
-**SciMetal 0.1.1** provides native routes for 28 `ndimage` filters, 12 `fft`
-transforms, and 7 `signal` functions. This release adds 15 image filters to the
-13 in 0.1.0. The additions cover minimum and maximum filters, rank, median, and
-percentile filters, and grayscale morphology such as `grey_opening`,
-`grey_closing`, and `white_tophat`. SciMetal chooses an engine for each call
-based on the input, filter window, and precision policy.
-[Full coverage and benchmarks](https://github.com/tabulai/SciMetal/tree/v0.1.1#readme)
+**SciMetal 0.1.2** provides native routes for 30 `ndimage` functions, 12 `fft`
+transforms, 9 `signal` functions, and `special.voigt_profile`. This release adds
+five functions.
+
+- `ndimage.distance_transform_edt` computes exact distances for 2-D Boolean and uint8 masks with unit spacing.
+- `ndimage.label` finds four-connected components in 2-D masks.
+- `signal.savgol_filter` smooths signals and estimates derivatives with a Savitzky–Golay filter.
+- `signal.freqz_sos` evaluates the frequency response of cascaded float32 second-order sections.
+- `special.voigt_profile` evaluates broadcast float32 line profiles.
+
+Use `scimetal.accelerated()` to list the registered functions and
+`scimetal.explain()` after a call to see which engine handled your input.
+[Coverage and benchmarks](https://github.com/tabulai/SciMetal/tree/v0.1.2#new-in-012)
 
 ## Usage
 

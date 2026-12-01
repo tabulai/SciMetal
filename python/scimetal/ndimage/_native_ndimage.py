@@ -110,6 +110,13 @@ def library() -> ctypes.CDLL:
                         ctypes.c_void_p, ctypes.POINTER(_native.Array), ctypes.POINTER(RankOptions),
                         ctypes.POINTER(_native.RouteOptions), ctypes.POINTER(_native.ArrayResult),
                         ctypes.POINTER(_native.RouteInfo)]
+                for symbol in ("sm_ndimage_distance_transform_edt", "sm_ndimage_label"):
+                    if hasattr(lib, symbol):
+                        args = [ctypes.c_void_p, ctypes.POINTER(_native.Array),
+                                ctypes.POINTER(_native.RouteOptions), ctypes.POINTER(_native.ArrayResult)]
+                        if symbol == "sm_ndimage_label":
+                            args.append(ctypes.POINTER(ctypes.c_uint32))
+                        getattr(lib, symbol).argtypes = [*args, ctypes.POINTER(_native.RouteInfo)]
                 _declared = True
     return lib
 

@@ -84,7 +84,7 @@ def test_scipys_signal_tests_pass_in_strict_mode(native_signal):
         SCIMETAL_ORACLE_DEVICE="auto",
     )
     assert code == 0 and re.search(r"\b\d+ passed", output), summary(output)
-    assert set(counters) == set(FUNCTIONS), summary(output)
+    assert set(FUNCTIONS) <= counters.keys(), summary(output)
     # Direct N-D convolution and correlation can run natively in strict mode.
     for name in ("convolve", "correlate", "choose_conv_method"):
         assert counters[name][0] > 0, f"{name} never ran natively:\n{summary(output)}"
@@ -107,9 +107,9 @@ def test_gpu_route_fails_only_scipy_tests_that_need_more_than_float32(native_sig
         SCIMETAL_ORACLE_DEVICE="gpu",
     )
     assert code in (0, 1), summary(output)
-    assert set(counters) == set(FUNCTIONS), summary(output)
-    for name, (native, _) in counters.items():
-        assert native > 0, f"{name} never ran natively in GPU mode:\n{summary(output)}"
+    assert set(FUNCTIONS) <= counters.keys(), summary(output)
+    for name in FUNCTIONS:
+        assert counters[name][0] > 0, f"{name} never ran natively in GPU mode:\n{summary(output)}"
 
     # Every failure under forced GPU fast mode must be a float32 vs float64 numerical tolerance failure.
     assert not re.search(r"\b\d+ error", output), summary(output)

@@ -26,7 +26,7 @@ from ._config import (device, get_device, get_precision, precision, set_device,
 from ._dispatch import NotAccelerated, PrecisionWarning, Route, explain, last_route
 from ._fallback import install_finder as _install_finder
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 _install_finder()
 
@@ -38,7 +38,7 @@ def accelerated() -> dict[str, list[str]]:
     """The functions that have a native route, by namespace."""
     from ._dispatch import registry
 
-    for name in ("ndimage", "signal", "fft", "linalg", "sparse"):
+    for name in ("ndimage", "signal", "fft", "special", "linalg", "sparse"):
         _importlib.import_module(f"{__name__}.{name}")
     return {namespace: sorted(names) for namespace, names in sorted(registry.items())}
 

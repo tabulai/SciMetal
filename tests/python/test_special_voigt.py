@@ -1,0 +1,95 @@
+import pickle
+
+import numpy as np
+import pytest
+from scipy import special
+
+import scimetal
+from scimetal import _native
+from scimetal.special import voigt_profile
+
+
+def assert_engine(expected):
+    route = scimetal.last_route()
+    assert route.function == "special.voigt_profile"
+    assert route.engine == expected, route
+
+
+def test_namespace_and_ufunc_options():
+    assert scimetal.special.erf is special.erf
+    assert scimetal.accelerated()["special"] == ["voigt_profile"]
+    assert pickle.loads(pickle.dumps(voigt_profile)) is voigt_profile
+    assert voigt_profile.types == special.voigt_profile.types
+    assert voigt_profile.nin == 3 and voigt_profile.nout == 1
+    args = (np.arange(12, dtype="f"), 1., 0.5)
+    mask = np.arange(12) % 2 == 0
+    actual, reference = (np.full(12, -1., dtype="f") for _ in range(2))
+    assert voigt_profile(*args, out=actual, where=mask) is actual
+    special.voigt_profile(*args, out=reference, where=mask)
+    np.testing.assert_array_equal(actual, reference)
+    assert_engine("scipy")
+    assert voigt_profile(*args, actual) is actual
+    with pytest.raises(ValueError):
+        voigt_profile.reduce(actual)
+
+
+def test_scalar_and_fallbacks():
+    result = voigt_profile(np.float32(.2), 1., .5)
+    assert type(result) is np.float32
+    np.testing.assert_allclose(result, special.voigt_profile(np.float32(.2), 1., .5), rtol=5e-5)
+    with scimetal.precision("strict"):
+        xs = np.linspace(-8, 8, 91, dtype="f")
+        np.testing.assert_array_equal(voigt_profile(xs, 1., .1), special.voigt_profile(xs, 1., .1))
+        assert_engine("scipy")
+    with scimetal.device("cpu"):
+        np.testing.assert_array_equal(voigt_profile(xs, 0., 1.), special.voigt_profile(xs, 0., 1.))
+        assert_engine("scipy")
+    for args in [
+        (np.array([1., 2.]), 1., .5), (xs, -1., .2),
+        (np.nextafter(np.float32(0), np.float32(1)), 0., 0.),
+        (np.array([0., np.nan, np.inf], dtype="f"), 1., .5),
+        (np.array([14], dtype="f"), 1., 0.),
+    ]:
+        np.testing.assert_array_equal(voigt_profile(*args), special.voigt_profile(*args))
+        assert_engine("scipy")
+    a = np.asfortranarray(np.arange(24, dtype="f").reshape(4, 6))
+    out = voigt_profile(a, 1., .2)
+    assert out.flags.f_contiguous
+    np.testing.assert_array_equal(out, special.voigt_profile(a, 1., .2))
+    np.testing.assert_equal(voigt_profile(np.empty((0, 3), dtype="f"), 1., 1.).shape, (0, 3))
+
+
+def test_broadcast_and_bounds():
+    # All three operands require different nontrivial broadcast indexing.
+    x = np.linspace(-12, 12, 133, dtype="f")[None, :, None]
+    sigma = np.array([0, 1e-3, 1, 20], dtype="f")[:, None, None]
+    gamma = np.geomspace(1e-8, 1e3, 29, dtype="f")[None, None, :]
+    for a, b, c in [(x, sigma, gamma), (x[..., 0].ravel()[::-1], 1., np.float32(.5))]:
+        actual = voigt_profile(a, b, c)
+        expected = special.voigt_profile(a, b, c)
+        assert_engine("gpu" if _native.has_metal() else "scipy")
+        assert actual.dtype == expected.dtype
+        np.testing.assert_allclose(actual, expected, atol=0, rtol=5e-5)
+    x = np.array([0., 1.], dtype="f")
+    for sigma, gamma in [(0., 0.), (0., 1.), (1., 0.)]:
+        np.testing.assert_allclose(voigt_profile(x, sigma, gamma), special.voigt_profile(x, sigma, gamma),
+                                   atol=0, rtol=5e-5)
+
+
+def test_protocol_errors_and_small_input_policy():
+    class Intercept(np.ndarray):
+        def __array_ufunc__(self, ufunc, method, *args, **kwargs):
+            return ufunc, method
+
+    assert voigt_profile(np.ones(4).view(Intercept), 1., 1.) == (special.voigt_profile, "__call__")
+    with np.errstate(all="raise"):
+        xs = np.ones(4, dtype="f")
+        np.testing.assert_array_equal(voigt_profile(xs, 1., .1), special.voigt_profile(xs, 1., .1))
+        assert_engine("scipy")
+    default = scimetal._config.small_to_scipy()
+    try:
+        scimetal.set_small_inputs("scipy")
+        voigt_profile(np.ones(1024, dtype="f"), 1., .5)
+        assert_engine("scipy")
+    finally:
+        scimetal.set_small_inputs("scipy" if default else "native")

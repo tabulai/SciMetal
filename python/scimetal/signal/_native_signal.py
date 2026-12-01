@@ -107,6 +107,12 @@ def library() -> ctypes.CDLL:
                     ctypes.POINTER(_native.RouteOptions),
                     ctypes.POINTER(ctypes.c_uint32),
                 ]
+                if hasattr(lib, "sm_signal_freqz_sos"):
+                    lib.sm_signal_freqz_sos.argtypes = [
+                        ctypes.c_void_p, ctypes.POINTER(_native.Array), ctypes.POINTER(_native.Array),
+                        ctypes.POINTER(_native.RouteOptions), ctypes.POINTER(_native.ArrayResult),
+                        ctypes.POINTER(_native.RouteInfo),
+                    ]
                 _declared = True
     return lib
 
@@ -210,3 +216,24 @@ def choose_conv_method(dtype1, shape1, dtype2, shape2, mode: int, host_threads: 
     except (ValueError, MemoryError) as refusal:
         raise _native.NotAccelerated(f"native choose_conv_method refused: {refusal}") from None
     return int(out_method.value)
+
+
+def freqz_sos(sos: np.ndarray, phase: np.ndarray) -> np.ndarray:
+    lib = library()
+    entry = getattr(lib, "sm_signal_freqz_sos", None)
+    if entry is None:
+        raise _native.NotAccelerated("the native library lacks the SOS response kernel")
+    sections, held_sections = _native.as_native(sos)
+    points, held_points = _native.as_native(phase)
+    opts = _native.route_options()
+    result = _native.ArrayResult()
+    info = _native.new_route_info()
+    try:
+        _native.check(entry(_native.context(), ctypes.byref(sections), ctypes.byref(points),
+                            ctypes.byref(opts), ctypes.byref(result), ctypes.byref(info)))
+    except (ValueError, MemoryError) as refusal:
+        raise _native.NotAccelerated(f"the native SOS response refused the call: {refusal}") from None
+    del held_sections, held_points
+    response = _native.to_numpy(result)
+    _native.record_route("signal.freqz_sos", info)
+    return response

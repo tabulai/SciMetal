@@ -1,0 +1,166 @@
+{
+  "environment": {
+    "chip": "Apple M1 Ultra",
+    "macos": "26.5.1",
+    "python": "3.14.2",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "load_average": [
+      3.61962890625,
+      3.4736328125,
+      3.4326171875
+    ]
+  },
+  "workloads": [
+    {
+      "function": "ndimage.distance_transform_edt",
+      "input": "2048\u00b2 random mask, 35% foreground",
+      "engine": "gpu",
+      "compute_dtype": "int32",
+      "scipy_ms": 256.543,
+      "scimetal_ms": 1.841208,
+      "speedup": 139.33406763385779,
+      "samples_ms": {
+        "scipy": [
+          259.026959,
+          253.545333,
+          255.350667,
+          256.543,
+          257.277417
+        ],
+        "scimetal": [
+          1.841208,
+          1.393875,
+          2.08575,
+          1.278333,
+          1.904792
+        ]
+      }
+    },
+    {
+      "function": "ndimage.label",
+      "input": "2048\u00b2 random mask, 35% foreground",
+      "engine": "gpu",
+      "compute_dtype": "int32",
+      "scipy_ms": 27.065709,
+      "scimetal_ms": 1.297958,
+      "speedup": 20.85253066740218,
+      "samples_ms": {
+        "scipy": [
+          27.233584,
+          27.065709,
+          26.228708,
+          27.98125,
+          26.386083
+        ],
+        "scimetal": [
+          1.297958,
+          1.0345,
+          1.576333,
+          1.139458,
+          1.569667
+        ]
+      }
+    },
+    {
+      "function": "ndimage.distance_transform_edt",
+      "input": "2048\u00b2 mask with a solid square",
+      "engine": "gpu",
+      "compute_dtype": "int32",
+      "scipy_ms": 207.895583,
+      "scimetal_ms": 10.732125,
+      "speedup": 19.37133447476618,
+      "samples_ms": {
+        "scipy": [
+          207.895583,
+          206.042625,
+          208.924375,
+          206.114208,
+          210.391834
+        ],
+        "scimetal": [
+          10.855916,
+          10.584,
+          11.236625,
+          10.4805,
+          10.732125
+        ]
+      }
+    },
+    {
+      "function": "special.voigt_profile",
+      "input": "1,048,576 positions, fixed widths",
+      "engine": "gpu",
+      "compute_dtype": "float32",
+      "scipy_ms": 61.328917,
+      "scimetal_ms": 0.728584,
+      "speedup": 84.17549246209084,
+      "samples_ms": {
+        "scipy": [
+          61.444708,
+          61.261334,
+          61.328917,
+          61.900625,
+          61.25375
+        ],
+        "scimetal": [
+          0.728584,
+          0.644417,
+          1.15675,
+          0.696834,
+          0.775625
+        ]
+      }
+    },
+    {
+      "function": "signal.savgol_filter",
+      "input": "64 \u00d7 65,536 samples, 31-point cubic",
+      "engine": "cpu",
+      "compute_dtype": "float64",
+      "scipy_ms": 28.992333,
+      "scimetal_ms": 1.6245,
+      "speedup": 17.8469270544783,
+      "samples_ms": {
+        "scipy": [
+          28.992333,
+          29.243125,
+          29.094667,
+          28.883458,
+          28.769083
+        ],
+        "scimetal": [
+          1.6245,
+          1.571,
+          1.672458,
+          1.558166,
+          1.81725
+        ]
+      }
+    },
+    {
+      "function": "signal.freqz_sos",
+      "input": "24 sections \u00d7 65,536 frequencies",
+      "engine": "gpu",
+      "compute_dtype": "complex64",
+      "scipy_ms": 22.659833,
+      "scimetal_ms": 2.084708,
+      "speedup": 10.869547677660371,
+      "samples_ms": {
+        "scipy": [
+          22.851916,
+          22.6575,
+          22.863292,
+          22.659833,
+          22.373291
+        ],
+        "scimetal": [
+          2.558209,
+          1.494333,
+          2.084708,
+          2.852208,
+          1.797417
+        ]
+      }
+    }
+  ]
+}

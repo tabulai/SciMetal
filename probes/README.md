@@ -25,6 +25,56 @@ probes/run_all.sh a7_cpu_fft    # Separate CPU FFT follow-up
 The runner writes `probes/results/<probe>.log` and `.json` for each selected probe.
 Its console summary reports the exit status and JSON byte count for each run.
 
+## Distance transform, Voigt profile, and connected components
+
+These standalone prototypes take NumPy inputs and compare their completed outputs
+with SciPy. Run the three probes sequentially to give each one the GPU during
+timing. The command builds the Metal kernels, runs the correctness checks, and
+writes all timing samples under `probes/results/`.
+
+```sh
+probes/run_all.sh candidate_edt candidate_voigt candidate_label
+```
+
+Each comparison warms both implementations and alternates which runs first.
+Reported times are median wall-clock times from input to a completed output,
+including per-call CPU work and GPU synchronization. Build and pipeline setup
+are outside the timed calls.
+
+- [Distance transform](candidate_edt/run.py) accepts 2-D Boolean masks with unit
+  pixel spacing and axes up to 32,767 pixels. It returns float64 distances. A
+  zero found inside a 5 × 5 window is guaranteed closer than any pixel outside
+  the window. If some foreground pixel has no such neighbor, Metal computes the
+  full transform using column sweeps and a lower envelope of parabolas. The CPU
+  converts squared integer distances to float64 and takes their square roots.
+  [Separable distance transform](https://doi.org/10.4086/toc.2012.v008a019)
+- [Voigt profile](candidate_voigt/README.md) evaluates broadcastable float32
+  positions and widths. It uses a rational approximation in the central region
+  and separate formulas near the real axis and in the tails. The runner reports
+  numerical errors and verifies which calls use the GPU.
+- [Connected components](candidate_label/run.py) accepts C-contiguous 2-D
+  Boolean masks with four-connected neighbors. It labels 16 × 16 tiles, merges
+  connections across tile edges, then numbers components by their first pixel
+  in row-major order. Checks compare the full int32 label image and the count.
+
+On December 1, 2026, the 64-core M1 Ultra running macOS 26.5.1 and SciPy
+1.18.1 produced the following medians over five warm calls. The one-minute
+system load averages were 6.5–6.8.
+
+| Probe | Input | SciPy | Prototype | Speedup |
+|---|---|---:|---:|---:|
+| [Distance transform](results/candidate_edt.json) | 2048², random 35% foreground | 268.02 ms | 2.68 ms | 99.8× |
+| Distance transform | 2048², solid foreground square | 219.72 ms | 13.91 ms | 15.8× |
+| [Voigt profile](results/candidate_voigt.json) | 1,048,576 positions, fixed widths | 64.24 ms | 1.75 ms | 36.7× |
+| Voigt profile | 1,024 positions × 1,024 linewidths | 66.16 ms | 2.67 ms | 24.8× |
+| [Connected components](results/candidate_label.json) | 2048², same random mask | 27.51 ms | 4.52 ms | 6.1× |
+| Connected components | 2048², regular array of disks | 12.90 ms | 4.51 ms | 2.9× |
+
+Both image probes matched SciPy exactly on their test and benchmark masks.
+The largest observed relative Voigt error for positive normal float32 outputs
+was 1.71 × 10⁻⁵. Small inputs favored SciPy for the 1,024-point Voigt profile
+(0.070 ms vs. 0.384 ms) and 64² labeling (0.047 ms vs. 0.400 ms).
+
 ## Production routing and benchmarks
 
 - **Filters.** SciMetal selects among SciPy, threaded native CPU filters and Metal

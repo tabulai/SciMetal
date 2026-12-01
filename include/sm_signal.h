@@ -110,6 +110,14 @@ sm_status sm_signal_fftconvolve(sm_context* context, const sm_array* in1, const 
                                 const sm_signal_fftconv_options* options, const sm_route_options* route_options,
                                 sm_array_result* out, sm_route_info* info);
 
+/* Single-precision response of normalized real second-order sections.
+ * sos: float32 (1..128, 6); phase: complex64 vector exp(-i * omega).
+ * Returns complex64. Unstable denominators, cancellation, overflow and
+ * underflow decline with SM_ENOTSUP so callers can evaluate with SciPy.
+ * GPU only, fast/refined policies. Uses the existing array ABI. */
+sm_status sm_signal_freqz_sos(sm_context* context, const sm_array* sos, const sm_array* phase,
+                              const sm_route_options* options, sm_array_result* out, sm_route_info* info);
+
 sm_status sm_signal_choose_conv_method(sm_context* context, uint32_t dtype1, uint32_t ndim1, const uint64_t* shape1,
                                        uint32_t dtype2, uint32_t ndim2, const uint64_t* shape2, uint32_t mode,
                                        uint32_t host_threads, const sm_route_options* route_options,

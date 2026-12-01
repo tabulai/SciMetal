@@ -8,6 +8,7 @@ import scipy.optimize
 import scipy.signal
 import scipy.sparse.csgraph
 import scipy.sparse.linalg
+import scipy.special
 import scipy.stats
 
 import scimetal
@@ -17,7 +18,8 @@ def test_unaccelerated_names_are_scipys_own_objects():
     import scimetal.ndimage as ndimage
     import scimetal.sparse.linalg as spla
 
-    assert ndimage.label is scipy.ndimage.label
+    assert ndimage.find_objects is scipy.ndimage.find_objects
+    assert scimetal.special.wofz is scipy.special.wofz
     assert spla.splu is scipy.sparse.linalg.splu
     assert scimetal.sparse.csr_array is scipy.sparse.csr_array
 

@@ -356,3 +356,61 @@ kernel void sm_signal_check_finite_f32(constant SMSignalFiniteParams& p [[buffer
         }
     }
 }
+
+kernel void sm_signal_sos_response(constant SMSignalSOSParams& p [[buffer(0)]],
+                                   constant const float* sos [[buffer(1)]],
+                                   device const float2* phase [[buffer(2)]],
+                                   device float2* response [[buffer(3)]],
+                                   device atomic_uint* invalid [[buffer(4)]],
+                                   uint i [[thread_position_in_grid]]) {
+    if (i >= p.points) return;
+    float2 z = phase[i];
+    float2 h(1, 0);
+    float cancellation_error = 0;
+    float denominator_condition = 0;
+    for (uint j = 0; j < p.sections; ++j) {
+        constant const float* a = sos + 6*j;
+        float2 num = sm_signal_cmul(float2(a[1], 0) + a[2]*z, z) + float2(a[0], 0);
+        float2 den = sm_signal_cmul(float2(a[4], 0) + a[5]*z, z) + float2(1, 0);
+        float scale = max(abs(den.x), abs(den.y));
+        // Near poles, small errors in polynomial evaluation can dominate the response.
+        float den_sum = 1 + abs(a[4]) + abs(a[5]);
+        if (scale <= 0x1p-12f * den_sum || !all(isfinite(z))) {
+            atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+            return;
+        }
+        // Errors in the phase or coefficients add across the product in
+        // relative terms. A repeated near-pole section can be inaccurate
+        // even though each individual denominator passes the local guard.
+        denominator_condition += den_sum / scale;
+        if (denominator_condition > 512.f) {
+            atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+            return;
+        }
+        // Normalize the denominator before forming its squared magnitude.
+        den /= scale;
+        float2 quotient = sm_signal_cmul(num/scale, float2(den.x, -den.y)) / dot(den, den);
+        float previous_gain = max(abs(h.x), abs(h.y));
+        float num_size = max(abs(num.x), abs(num.y));
+        float coefficient_sum = abs(a[0]) + abs(a[1]) + abs(a[2]);
+        // A legitimate stopband can have near-zero numerators. Track a
+        // conservative absolute rounding error there and propagate it through
+        // subsequent sections; large later gains can make a deep notch unsafe.
+        if (cancellation_error != 0)
+            cancellation_error *= abs(quotient.x) + abs(quotient.y);
+        if (num_size < 0x1p-12f * coefficient_sum)
+            cancellation_error += previous_gain * (0x1p-20f * coefficient_sum / scale);
+        h = sm_signal_cmul(h, quotient);
+        float gain = max(abs(h.x), abs(h.y));
+        if (!all(isfinite(h)) || gain > 0x1p100f || (gain > 0 && gain < 0x1p-100f)
+            || (gain == 0 && previous_gain != 0 && num_size != 0)) {
+            atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+            return;
+        }
+    }
+    if (!isfinite(cancellation_error) || cancellation_error > 5e-6f * (1 + max(abs(h.x), abs(h.y)))) {
+        atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+        return;
+    }
+    response[i] = h;
+}

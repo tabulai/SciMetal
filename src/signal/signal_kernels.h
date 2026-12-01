@@ -64,6 +64,11 @@ struct SMSignalRevConjParams {
     sm_u32 conj;
 };
 
+struct SMSignalSOSParams {
+    sm_u32 points;
+    sm_u32 sections;
+};
+
 struct SMSignalFiniteParams {
     sm_u64 count;
 };

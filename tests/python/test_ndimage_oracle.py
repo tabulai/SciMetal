@@ -76,7 +76,7 @@ def test_scipys_filter_tests_pass_on_the_native_routes_in_strict_mode(native_fil
     code, output, counters = run_oracle(SCIMETAL_ORACLE_PRECISION="strict", SCIMETAL_ORACLE_DEVICE="auto")
     assert code == 0 and re.search(r"\b\d+ passed", output), summary(output)
     # The suite really ran native code: every function has native calls, including integer/bool dtypes.
-    assert set(counters) == set(FILTER_FUNCTIONS) | set(MORPHOLOGY_FUNCTIONS), summary(output)
+    assert (set(FILTER_FUNCTIONS) | set(MORPHOLOGY_FUNCTIONS)) <= counters.keys(), summary(output)
     for name in FILTER_FUNCTIONS:
         assert counters[name][0] > 0, f"{name} never ran natively:\n{summary(output)}"
     assert counters["correlate1d"][0] >= 1000, summary(output)
@@ -123,7 +123,7 @@ def test_gpu_route_fails_only_scipy_tests_that_need_more_than_float32(native_fil
     code, output, counters = run_oracle(f"--junitxml={report}", SCIMETAL_ORACLE_PRECISION="fast",
                                         SCIMETAL_ORACLE_DEVICE="gpu")
     assert code in (0, 1), summary(output)  # 1: some tests failed; anything else is a broken run
-    assert set(counters) == set(FILTER_FUNCTIONS) | set(MORPHOLOGY_FUNCTIONS), summary(output)
+    assert (set(FILTER_FUNCTIONS) | set(MORPHOLOGY_FUNCTIONS)) <= counters.keys(), summary(output)
     for name in FILTER_FUNCTIONS:
         assert counters[name][0] > 0, f"{name} never ran natively in GPU mode:\n{summary(output)}"
     # Pytest can repeat the traceback in its terminal summary on CI. JUnit keeps

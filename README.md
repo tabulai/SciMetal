@@ -2,7 +2,7 @@
 
 [![PyPI version](https://img.shields.io/pypi/v/scimetal)](https://pypi.org/project/scimetal/)
 
-SciMetal accelerates SciPy image filters, Fourier transforms, and signal convolutions
+SciMetal accelerates selected SciPy image, Fourier, signal, and special functions
 on Apple Silicon. Its Python namespaces mirror SciPy. A call can use Metal, a
 multithreaded Accelerate/NEON CPU engine, or SciPy itself. [Watch the launch video](launch-video/scimetal-launch.mp4)
 
@@ -15,15 +15,15 @@ or later. pip installs NumPy and SciPy as dependencies.
 python -m pip install --upgrade scimetal
 ```
 
-| Installation | Native `ndimage` filters | `fft` transforms | `signal` functions |
-|---|---:|---:|---:|
-| [PyPI 0.1.1 wheel](https://pypi.org/project/scimetal/0.1.1/) | 28 | 12 | 7 |
-| [PyPI 0.1.0 wheel](https://pypi.org/project/scimetal/0.1.0/) | 13 | 12 | 7 |
+| Installation | Native `ndimage` functions | `fft` transforms | `signal` functions | `special` functions |
+|---|---:|---:|---:|---:|
+| [PyPI 0.1.2 wheel](https://pypi.org/project/scimetal/0.1.2/) | 30 | 12 | 9 | 1 |
+| [PyPI 0.1.1 wheel](https://pypi.org/project/scimetal/0.1.1/) | 28 | 12 | 7 | 0 |
+| [PyPI 0.1.0 wheel](https://pypi.org/project/scimetal/0.1.0/) | 13 | 12 | 7 | 0 |
 
-Version 0.1.1 adds native routes for 15 minimum, maximum, rank, median, percentile,
-and grayscale morphology filters. In 0.1.0 these functions called SciPy directly.
-The new release can use a sliding CPU window for wide 1-D median filters and Metal
-for shorter windows. Use `scimetal.accelerated()` to inspect your installation.
+Version 0.1.2 adds Euclidean distance transforms, connected-component labeling,
+Savitzky–Golay filtering, frequency responses for cascaded second-order filters,
+and Voigt profiles. Use `scimetal.accelerated()` to inspect your installation.
 
 ## Requirements
 
@@ -123,6 +123,41 @@ mfft.unregister()
 in the current context. Functions exposed directly from SciPy leave that record unchanged.
 `precision(...)` and `device(...)` apply within a `with` block in the current thread or
 task. The setters `set_precision`, `set_device`, and `set_small_inputs` change process-wide defaults.
+
+## New in 0.1.2
+
+| Public SciMetal function | Native workload |
+|---|---|
+| `ndimage.distance_transform_edt` | Exact float64 distances for 2-D Boolean or uint8 masks with unit spacing. Metal computes integer squared distances and the CPU takes their square roots. |
+| `ndimage.label` | Four-connected components on C-contiguous 2-D Boolean or uint8 masks. Returns the same int32 labels and component count as SciPy. |
+| `signal.savgol_filter` | Smoothing and derivatives of float32 or float64 signals with the native 1-D filter. Default `mode="interp"` uses the installed SciPy's polynomial fits at the edges. |
+| `signal.freqz_sos` | Dense frequency sweeps of up to 128 real float32 second-order sections when the installed SciPy uses a complex64 response. Numerically sensitive cases go through SciPy. |
+| `special.voigt_profile` | Broadcast float32 positions and line widths on Metal. Strict precision, float64 inputs, ufunc options such as `out=` and `where=`, and inputs outside the supported numerical range go through SciPy. |
+
+Use the usual SciPy arguments and inspect `scimetal.explain()` after a call to
+see the engine selected for that input. For example, requesting nearest-site
+indices or anisotropic spacing with `distance_transform_edt` selects SciPy.
+For positive normal float32 Voigt outputs, the largest relative difference
+observed against SciPy on the tested line-center, tail, and transition grids
+was 1.71 × 10⁻⁵. [Numerical method and test inputs](probes/candidate_voigt/README.md)
+
+`scimetal.special.voigt_profile` is a Python callable exposing the underlying
+SciPy ufunc's methods and metadata. Code requiring a `numpy.ufunc` object can
+use `scipy.special.voigt_profile`.
+
+To time all five public calls against SciPy on your Mac, run
+`.venv/bin/python bench/segmentation_signal_voigt.py` after building the Metal
+preset. On the M1 Ultra with SciPy 1.18.1, median times over five warm calls
+were 1.84 ms for a 2048² random-mask distance transform (10.73 ms for a
+solid square), 1.30 ms for labeling the same random mask, and 0.73 ms for
+1,048,576 fixed-width Voigt samples. A batch of 64 × 65,536 samples with a
+31-point cubic Savitzky–Golay filter took 1.63 ms on the native CPU route.
+A 24-section frequency response at 65,536 frequencies took 2.08 ms on Metal.
+[Timings, SciPy baselines, and routes](bench/results/m1-ultra/segmentation_signal_voigt.json)
+
+If an older CMake build directory cached the previous family list,
+run `cmake --preset metal -U SM_FAMILIES` before rebuilding to pick up
+`special`.
 
 ## Native coverage in 0.1.1
 

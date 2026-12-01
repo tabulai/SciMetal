@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum supported macOS target")
 endif()
-project(scimetal VERSION 0.1.1 LANGUAGES C CXX)
+project(scimetal VERSION 0.1.2 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -44,7 +44,7 @@ endif()
 #   SM_METAL_SOURCES         .metal kernels linked into the embedded metallib
 #   SM_METAL_INCLUDE_DIRS    extra include directories for the Metal compiler
 # and their tests in src/<family>/tests.cmake, included after enable_testing().
-set(SM_FAMILIES "ndimage;fft;signal;linalg;sparse" CACHE STRING
+set(SM_FAMILIES "ndimage;fft;signal;special;linalg;sparse" CACHE STRING
   "Numerical families to build (a subset isolates one family while others are in flux)")
 set(SM_FAMILY_SOURCES)
 set(SM_FAMILY_GPU_SOURCES)
