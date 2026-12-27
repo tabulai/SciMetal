@@ -259,6 +259,68 @@ std::optional<TileProgram> plan_minmax_tiles(const CompositePlan& plan) {
 }
 
 namespace {
+// What a pass costs the CPU engine, in the unit of the separable family's
+// crossover (80 Mi operations). Chosen from where the engines were measured to
+// meet (applegpu_g13d, windows of 15 and 101, GPU awake). A small array takes
+// the GPU about 0.33 ms, however many passes there are:
+//   window along the rows   float64 7 Mi elements, float32 5 Mi, uint8 1.5 Mi
+//   down the columns        0.7 Mi elements, with windows beyond 64 1.4 Mi
+//   both                    0.3 Mi, 0.6 Mi
+//   opening, gradient, ...  0.1 Mi, 0.2 Mi
+//   one line of floats, which the CPU engine takes serially  0.17 Mi
+// The figures put the last three rows at about 0.45, 0.23 and 0.25 Mi, because
+// a GPU that has been idle for 2 ms needs another 0.4 ms.
+uint64_t cpu_operations(const Pass& pass, uint32_t dtype) {
+    const bool floats = dtype == SM_FLOAT32 || dtype == SM_FLOAT64, is_long = pass.size > 64;
+    if (pass.inner != 1) return is_long ? 48 : 100;
+    if (floats && pass.outer < 16) return 320 / pass.outer;
+    const uint64_t width = array::dtype_size(dtype), row = width == 8 ? 12 : width == 4 ? (floats ? 16 : 24) : 48;
+    return is_long ? row * 3 / 2 : row;
+}
+class CpuWork {
+public:
+    void add(const std::vector<Pass>& passes, uint32_t dtype) {
+        for (const Pass& pass : passes) {
+            if (minmax_identity(pass)) continue;
+            operations_ += cpu_operations(pass, dtype);
+            ++count_;
+        }
+    }
+    uint64_t of(uint64_t elements) const {
+        const uint64_t operations = std::max<uint64_t>(count_ > 1 ? operations_ * 3 / 2 : operations_, 1);
+        uint64_t work = 0;
+        return sm_checked_mul(elements, operations, &work) == SM_OK ? work : UINT64_MAX;
+    }
+
+private:
+    uint64_t operations_ = 0, count_ = 0;
+};
+} // namespace
+
+uint64_t minmax_tiles_work(const Plan& plan) {
+    if (!plan_minmax_tiles(plan)) return 0;
+    CpuWork work;
+    work.add(plan.passes, plan.dtype);
+    return work.of(plan.shape.elements);
+}
+
+uint64_t minmax_tiles_work(const CompositePlan& plan) {
+    if (!plan_minmax_tiles(plan)) return 0;
+    CpuWork work;
+    for (const auto& chain : plan.chains) work.add(chain, plan.in_dtype);
+    return work.of(plan.shape.elements);
+}
+
+bool minmax_tiles_keep_integers(const CompositePlan& plan) noexcept {
+    try {
+        const auto program = plan_minmax_tiles(plan);
+        return program && program->element != SM_FLOAT32;
+    } catch (...) { // out of memory
+        return false;
+    }
+}
+
+namespace {
 constexpr uint32_t element_dtypes[] = {SM_FLOAT32, SM_UINT8, SM_INT8, SM_UINT16, SM_INT16, SM_UINT32, SM_INT32};
 constexpr const char* element_tags[] = {"f32", "u8", "i8", "u16", "i16", "u32", "i32"};
 

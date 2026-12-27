@@ -1,5 +1,8 @@
 // scipy.ndimage separable, dense, and composite filters: argument validation, routing and the C ABI.
 #include "filters.hpp"
+#if defined(SM_ENABLE_METAL)
+#include "minmax_tiles.hpp"
+#endif
 #include "core/dense_correlate.hpp"
 #include "core/router.hpp"
 #include "ndimage_kernels.h"
@@ -234,6 +237,9 @@ uint64_t gpu_tap_elements(const Plan& plan) {
 // The router's work figure: elements x CPU operations over all passes, or 0
 // (never worth the GPU) when the GPU would have to do disproportionately more.
 uint64_t routing_work(const Plan& plan) {
+#if defined(SM_ENABLE_METAL)
+    if (const uint64_t work = minmax_tiles_work(plan)) return work;
+#endif
     uint64_t operations = 0;
     for (const Pass& pass : plan.passes) operations = saturating_add(operations, cpu_operations(pass));
     const uint64_t work = saturating_mul(plan.shape.elements, operations);
@@ -249,6 +255,9 @@ uint64_t composite_tap_elements(const CompositePlan& plan) {
 }
 
 uint64_t composite_routing_work(const CompositePlan& plan) {
+#if defined(SM_ENABLE_METAL)
+    if (const uint64_t work = minmax_tiles_work(plan)) return work;
+#endif
     uint64_t operations = 0;
     for (const auto& chain : plan.chains) {
         for (const Pass& pass : chain) operations = saturating_add(operations, cpu_operations(pass));
@@ -398,10 +407,14 @@ bool gpu_supports_composite(const CompositePlan& plan) noexcept {
     // (and 0-pass identity uses != 0), which float32 GPU kernels do not preserve.
     if (plan.out_dtype == SM_BOOL) return false;
     // Unsigned 32/64-bit subtraction/laplace can underflow modularly, which float32
-    // saturating cast does not match.
+    // saturating cast does not match (the integer min/max kernels do it).
     if ((plan.combine_op == SM_NDIMAGE_COMBINE_SUB || plan.combine_op == SM_NDIMAGE_COMBINE_MORPH_LAPLACE) &&
         (plan.out_dtype == SM_UINT32 || plan.out_dtype == SM_UINT64)) {
+#if defined(SM_ENABLE_METAL)
+        if (!minmax_tiles_keep_integers(plan)) return false;
+#else
         return false;
+#endif
     }
     uint64_t weights = 0;
     for (const auto& chain : plan.chains) {
