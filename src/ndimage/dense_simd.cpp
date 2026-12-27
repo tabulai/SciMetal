@@ -7,6 +7,7 @@
 //
 // NaNs, and zeros of both signs, make a result depend on SciPy's order of
 // comparisons. Blocks that meet one are done again, tap by tap in that order.
+#include "combine_rows.hpp"
 #include "extreme_kernels.hpp"
 #include "minmax_rows.hpp"
 #include "row_layout.hpp"
@@ -172,32 +173,68 @@ template<class T> Recipe<T> make_recipe(const DenseMinMaxPlan& plan, const RowLa
     return recipe;
 }
 
-// One lane: the source rows it holds, each with the levels made so far.
-template<class T, bool Max> class Lane {
+// Everything about one filter that all lanes share.
+template<class T> struct Filter {
+    const DenseMinMaxPlan& plan;
+    const RowLayout layout;
+    const Recipe<T> recipe;
+    size_t terms = 0;
+    int64_t reach;        // samples between the outermost taps
+    double cycles = 2.0;  // per output vector, roughly
+
+    explicit Filter(const DenseMinMaxPlan& p)
+        : plan(p), layout(p.shape, p.taps.taps, 512 / sizeof(T)), recipe(make_recipe<T>(p, layout)),
+          reach((layout.right - layout.left) * layout.channels) {
+        size_t inputs = 0;
+        for (const auto& group : recipe.groups) terms += group.terms.size();
+        for (const auto& level : recipe.levels) inputs += static_cast<size_t>(level.count) + 1;
+        cycles += 0.45 * static_cast<double>(terms + inputs) + (recipe.structured ? 0.2 * static_cast<double>(terms) : 0.0);
+    }
+    // Bytes a lane holds per sample of a row.
+    size_t held() const noexcept { return layout.sources.size() * recipe.levels.size() * sizeof(T); }
+    static bool supports(const DenseMinMaxPlan& plan) noexcept {
+        // The taps span at most a few rows' length, and memory stays in proportion to the array.
+        const auto& taps = plan.taps.taps;
+        for (uint32_t d = 0; d < plan.shape.ndim; ++d) {
+            const auto [low, high] = std::minmax_element(taps.begin(), taps.end(), [&](const auto& a, const auto& b) { return a.coord[d] < b.coord[d]; });
+            if (high->coord[d] - low->coord[d] > std::max<int64_t>(256, 2 * static_cast<int64_t>(plan.shape.dims[d]))) return false;
+        }
+        return taps.size() <= (size_t{1} << 20);
+    }
+};
+
+// A filtered array, made row by row.
+class Rows {
+public:
+    virtual ~Rows() = default;
+    // Writes samples [x, x + n) of row r in the filter's output type.
+    virtual void row(int64_t r, int64_t x, size_t n, void* out) = 0;
+};
+
+// One lane: the source rows it holds, each with the levels made so far. They
+// come from an array, or from another filter if `below` is given.
+template<class T, bool Max> class Lane final : public Rows {
     using K = Kernels<T, Max>;
 
 public:
-    Lane(const DenseMinMaxPlan& plan, const RowLayout& layout, const Recipe<T>& recipe, const T* input, void* output, int64_t strip)
-        : plan_(plan), layout_(layout), recipe_(recipe), input_(input), output_(output),
-          fill_(array::cast_double_ndimage<T>(plan.cval, false)), slots_(layout.sources.size()), at_(layout.sources.size()),
-          wanted_(layout.sources.size()) {
-        reach_ = (layout.right - layout.left) * layout.channels;
+    Lane(const Filter<T>& filter, const T* input, Rows* below, int64_t strip)
+        : plan_(filter.plan), layout_(filter.layout), recipe_(filter.recipe), input_(input), below_(below),
+          fill_(array::cast_double_ndimage<T>(plan_.cval, false)), slots_(layout_.sources.size()),
+          at_(slots_.size()), wanted_(slots_.size()), inputs_(filter.terms), reach_(filter.reach), terms_(filter.terms) {
         pitch_ = (static_cast<size_t>(strip + reach_) * sizeof(T) + 127) / 128 * 128 / sizeof(T) + 64 / sizeof(T);
-        store_.reserve(pitch_ * recipe.levels.size() * slots_.size());
-        for (const auto& group : recipe.groups) terms_ += group.terms.size();
-        inputs_.resize(terms_);
+        store_.reserve(pitch_ * recipe_.levels.size() * slots_.size());
+        if (below) made_.reserve(static_cast<size_t>(layout_.width()));
         // Rows are joined in blocks of which all inputs fit the L1 cache.
         block_ = std::clamp<size_t>((size_t{80} << 10) / sizeof(T) / (std::min<size_t>(terms_, 16) + 2) / 64 * 64, 512, 4096);
         joined_.reserve(block_);
         part_.reserve(block_);
         wide_.reserve(block_);
         hint_.assign(std::bit_ceil(2 * slots_.size()), 0);
-        added_.resize(plan.taps.has_structure ? layout.taps.size() : 0);
-        for (size_t t = 0; t < added_.size(); ++t) added_[t] = array::cast_double_ndimage<T>(plan.taps.taps[t].struct_offset_f64, false);
+        added_.resize(recipe_.structured ? layout_.taps.size() : 0);
+        for (size_t t = 0; t < added_.size(); ++t) added_[t] = array::cast_double_ndimage<T>(plan_.taps.taps[t].struct_offset_f64, false);
     }
 
-    // Output samples [x, x + n) of a row.
-    void row(int64_t r, int64_t x, size_t n) {
+    void row(int64_t r, int64_t x, size_t n, void* out) override {
         prepare(r, x, n);
         size_t next = 0;
         for (const auto& group : recipe_.groups)
@@ -205,13 +242,12 @@ public:
         const bool direct = plan_.in_dtype == plan_.out_dtype && !recipe_.first_apart && sizeof(T) * std::is_integral_v<T> != 8;
         for (size_t i = 0; i < n; i += block_) {
             const size_t m = std::min(block_, n - i);
-            const uint64_t to = static_cast<uint64_t>(r * layout_.width() + x) + i;
-            T* const joined = direct ? static_cast<T*>(output_) + to : joined_.get();
+            T* const joined = direct ? static_cast<T*>(out) + i : joined_.get();
             if (!inputs_.empty()) join(i, m, joined);
             if constexpr (std::is_floating_point_v<T>) {
                 if (!inputs_.empty() && !simd::all_nonzero_numbers(joined, m) && order_matters(joined, m)) {
                     in_order(i, m);
-                    store_dense_row(plan_.out_dtype, output_, to, wide_.get(), m);
+                    store_dense_row(plan_.out_dtype, out, i, wide_.get(), m);
                     continue;
                 }
             }
@@ -219,7 +255,7 @@ public:
             finish(i, m, joined);
             if constexpr (std::is_floating_point_v<T>)
                 if (recipe_.first_apart && needs_order(m)) in_order(i, m);
-            store_dense_row(plan_.out_dtype, output_, to, wide_.get(), m);
+            store_dense_row(plan_.out_dtype, out, i, wide_.get(), m);
         }
     }
 
@@ -268,20 +304,27 @@ private:
         return slot.x == x && std::find(wanted_.begin(), wanted_.end(), slot.row) != wanted_.end();
     }
     // Copies a row from sample `start` on, extended by the boundary mode.
-    void load(int64_t row, int64_t start, T* to) const {
+    void load(int64_t row, int64_t start, T* to) {
         const int64_t count = static_cast<int64_t>(length_), width = layout_.width();
         if (row < 0) {
             std::fill_n(to, count, fill_);
             return;
         }
-        const T* const from = input_ + row * width;
         const int64_t inside = std::clamp<int64_t>(-start, 0, count), outside = std::clamp<int64_t>(width - start, inside, count);
+        const T* from = input_ + row * width;
+        if (below_) {
+            // Made in place if the whole row is wanted.
+            T* const made = outside - inside == width ? to + inside : made_.get();
+            below_->row(row, 0, static_cast<size_t>(width), made);
+            from = made;
+        }
         const auto edge = [&](int64_t i) {
             const int64_t source = layout_.sample_of(start + i, plan_.mode);
             to[i] = source < 0 ? fill_ : from[source];
         };
         for (int64_t i = 0; i < inside; ++i) edge(i);
-        if (outside > inside) std::memcpy(to + inside, from + start + inside, static_cast<size_t>(outside - inside) * sizeof(T));
+        if (outside > inside && from != to + inside)
+            std::memcpy(to + inside, from + start + inside, static_cast<size_t>(outside - inside) * sizeof(T));
         for (int64_t i = outside; i < count; ++i) edge(i);
     }
     const T* level(size_t slot, size_t wanted) {
@@ -390,7 +433,7 @@ private:
     const RowLayout& layout_;
     const Recipe<T>& recipe_;
     const T* input_;
-    void* output_;
+    Rows* below_;
     T fill_;
     std::vector<Slot> slots_;
     std::vector<size_t> at_, hint_;      // slot of each source; slot by row number, unless overwritten
@@ -399,69 +442,146 @@ private:
     std::vector<T> added_;               // per tap
     int64_t reach_ = 0;
     size_t pitch_ = 0, terms_ = 0, block_ = 0, length_ = 0;
-    Scratch<T> store_, joined_, part_;
+    Scratch<T> store_, joined_, part_, made_;
     Scratch<double> wide_;
     uint64_t clock_ = 0;
 };
 
-template<class T, bool Max> bool filter(const DenseMinMaxPlan& plan, const void* input, void* output) {
-    const RowLayout layout(plan.shape, plan.taps.taps, 512 / sizeof(T));
-    const int64_t width = layout.width(), reach = (layout.right - layout.left) * layout.channels;
-    if (reach > std::max<int64_t>(4096, 4 * width) || layout.sources.size() > 4096) return false;
-    const Recipe<T> recipe = make_recipe<T>(plan, layout);
+template<class T> std::unique_ptr<Rows> make_lane(const Filter<T>& filter, const T* input, Rows* below, int64_t strip) {
+    if (filter.plan.is_max) return std::make_unique<Lane<T, true>>(filter, input, below, strip);
+    return std::make_unique<Lane<T, false>>(filter, input, below, strip);
+}
 
-    size_t terms = 0, inputs = 0;
-    for (const auto& group : recipe.groups) terms += group.terms.size();
-    for (const auto& level : recipe.levels) inputs += static_cast<size_t>(level.count) + 1;
-    const double cycles = 2.0 + 0.45 * static_cast<double>(terms + inputs) + (recipe.structured ? 0.2 * static_cast<double>(terms) : 0.0);
-    const uint64_t vectors = plan.shape.elements / simd::Lanes<T>::count + static_cast<uint64_t>(layout.rows) * (8 + layout.sources.size() / 4);
-    const unsigned lanes = parallel::choose_lanes(static_cast<uint64_t>(static_cast<double>(vectors) * cycles), 60000);
-
-    // Whole rows stream best from memory. Cut them only where the source rows
-    // would outgrow a lane's share of the L2 cache, or are too few for the lanes.
-    const int64_t held = static_cast<int64_t>(layout.sources.size() * std::max<size_t>(recipe.levels.size(), 1) * sizeof(T));
+// How the lanes divide an array: rows, cut into strips where the rows a lane
+// holds would outgrow its share of the L2 cache or are too few for the lanes.
+struct Division {
+    unsigned lanes;
+    int64_t strip;
+    // Footprints of thousands of rows would need more memory than they are worth.
+    bool affordable(size_t held, int64_t reach) const noexcept { return held * static_cast<size_t>(strip + reach) <= size_t{64} << 20; }
+};
+template<class T> Division divide(const RowLayout& layout, double cycles, size_t held, size_t sources, int64_t reach) {
+    const int64_t width = layout.width();
+    const double vectors = static_cast<double>(layout.rows) * (static_cast<double>(width) / simd::Lanes<T>::count + 8.0 + static_cast<double>(sources) / 4);
+    const unsigned lanes = parallel::choose_lanes(static_cast<uint64_t>(vectors * cycles), 60000);
     const int64_t smallest = std::max<int64_t>(4 * reach, 4096 / static_cast<int64_t>(sizeof(T)));
-    int64_t strip = std::max((int64_t{3} << 19) / held, smallest);
+    int64_t strip = std::max((int64_t{3} << 19) / static_cast<int64_t>(held), smallest);
     if (layout.rows < 2 * static_cast<int64_t>(lanes))
         strip = std::min(strip, std::max(width * layout.rows / (4 * static_cast<int64_t>(lanes)) + 1, smallest));
     strip = (strip + 63) / 64 * 64;
-    if (strip * 5 / 4 >= width) strip = width;
-    const int64_t strips = (width + strip - 1) / strip, items = strips * layout.rows;
-    const unsigned used = static_cast<unsigned>(std::min<int64_t>(lanes, items));
-    parallel::Shares shares(static_cast<uint64_t>(items), used, 4 + layout.sources.size());
-    parallel::run_lanes(used, [&](unsigned index) {
-        Lane<T, Max> lane(plan, layout, recipe, static_cast<const T*>(input), output, std::min(strip, width));
+    return {lanes, strip * 5 / 4 >= width ? width : strip};
+}
+
+// Calls make(strip) once per lane for a function that then gets every (row, x, n) of its share.
+template<class Make> void for_rows(const RowLayout& layout, const Division& division, size_t sources, Make&& make) {
+    const int64_t width = layout.width(), strips = (width + division.strip - 1) / division.strip, items = strips * layout.rows;
+    const unsigned used = static_cast<unsigned>(std::min<int64_t>(division.lanes, items));
+    parallel::Shares shares(static_cast<uint64_t>(items), used, 4 + sources);
+    parallel::run_lanes(used, [&](unsigned lane) {
+        auto each = make();
         uint64_t begin = 0, end = 0;
         bool fresh = false;
-        while (shares.next(index, 8, begin, end, fresh))
+        while (shares.next(lane, 8, begin, end, fresh))
             for (int64_t item = static_cast<int64_t>(begin); item < static_cast<int64_t>(end); ++item) {
-                const int64_t x = item / layout.rows * strip;
-                lane.row(item % layout.rows, x, static_cast<size_t>(std::min(strip, width - x)));
+                const int64_t x = item / layout.rows * division.strip;
+                each(item % layout.rows, x, static_cast<size_t>(std::min(division.strip, width - x)));
             }
+    });
+}
+
+template<class T> bool run(const DenseMinMaxPlan& plan, const void* input, void* output) {
+    if (!Filter<T>::supports(plan)) return false;
+    const Filter<T> filter(plan);
+    const size_t sources = filter.layout.sources.size(), item = array::dtype_size(plan.out_dtype);
+    const int64_t width = filter.layout.width();
+    const Division division = divide<T>(filter.layout, filter.cycles, filter.held(), sources, filter.reach);
+    if (!division.affordable(filter.held(), filter.reach)) return false;
+    for_rows(filter.layout, division, sources, [&] {
+        return [&, lane = make_lane<T>(filter, static_cast<const T*>(input), nullptr, division.strip)](int64_t r, int64_t x, size_t n) {
+            lane->row(r, x, n, static_cast<uint8_t*>(output) + static_cast<size_t>(r * width + x) * item);
+        };
     });
     return true;
 }
-template<class T> bool filter(const DenseMinMaxPlan& plan, const void* input, void* output) {
-    return plan.is_max ? filter<T, true>(plan, input, output) : filter<T, false>(plan, input, output);
+
+// One row at a time through both filters and the combination.
+template<class T>
+bool run_composite(const DenseMinMaxPlan& first, const DenseMinMaxPlan& second, DenseComposite op, const void* input_, void* output_) {
+    if (!Filter<T>::supports(first) || !Filter<T>::supports(second)) return false;
+    const Filter<T> a(first), b(second);
+    const RowLayout& layout = a.layout;
+    if (layout.width() != b.layout.width()) return false;  // their channels differ
+    const T* const input = static_cast<const T*>(input_);
+    T* const output = static_cast<T*>(output_);
+    const int64_t width = layout.width();
+    const bool chained = op != DenseComposite::gradient && op != DenseComposite::laplace;
+    const size_t sources = layout.sources.size() + b.layout.sources.size();
+    Division division = divide<T>(layout, a.cycles + b.cycles, a.held() + b.held(), sources, std::max(a.reach, b.reach));
+    if (chained) {  // the second filter needs whole rows
+        if (layout.rows < 2 * static_cast<int64_t>(division.lanes)) return false;
+        division.strip = width;
+    }
+    if (!division.affordable(a.held() + b.held(), std::max(a.reach, b.reach))) return false;
+    const Combine combine = first.in_dtype == SM_BOOL ? Combine::exclusive_or : op == DenseComposite::laplace ? Combine::laplace : Combine::subtract;
+    for_rows(layout, division, sources, [&] {
+        auto one = make_lane<T>(a, input, nullptr, division.strip);
+        auto two = make_lane<T>(b, input, chained ? one.get() : nullptr, division.strip);
+        auto rows = std::make_unique<Scratch<T>>();
+        T* const p = rows->reserve(2 * static_cast<size_t>(division.strip) + 64);
+        T* const q = p + division.strip + 32;
+        return [&, one = std::move(one), two = std::move(two), rows = std::move(rows), p, q](int64_t r, int64_t x, size_t n) {
+            const T* const original = input + r * width + x;
+            T* const out = output + r * width + x;
+            if (op == DenseComposite::chain) return two->row(r, x, n, out);
+            two->row(r, x, n, q);
+            if (!chained) one->row(r, x, n, p);
+            const T* const left = op == DenseComposite::white_tophat ? original : chained ? q : p;
+            const T* const right = op == DenseComposite::black_tophat ? original : q;
+            combine_row(combine, left, right, original, out, n);
+        };
+    });
+    return true;
+}
+
+template<class F> bool with_type(uint32_t dtype, F&& f) {
+    switch (dtype) {
+    case SM_FLOAT64: return f(double{});
+    case SM_FLOAT32: return f(float{});
+    case SM_BOOL:
+    case SM_UINT8: return f(uint8_t{});
+    case SM_UINT16: return f(uint16_t{});
+    case SM_UINT32: return f(uint32_t{});
+    case SM_UINT64: return f(uint64_t{});
+    case SM_INT8: return f(int8_t{});
+    case SM_INT16: return f(int16_t{});
+    case SM_INT32: return f(int32_t{});
+    case SM_INT64: return f(int64_t{});
+    default: return false;
+    }
 }
 
 } // namespace
 
 bool run_cpu_dense_rows(const DenseMinMaxPlan& plan, const void* input, void* output) {
-    switch (plan.in_dtype) {
-    case SM_FLOAT64: return filter<double>(plan, input, output);
-    case SM_FLOAT32: return filter<float>(plan, input, output);
-    case SM_BOOL:
-    case SM_UINT8: return filter<uint8_t>(plan, input, output);
-    case SM_UINT16: return filter<uint16_t>(plan, input, output);
-    case SM_UINT32: return filter<uint32_t>(plan, input, output);
-    case SM_UINT64: return filter<uint64_t>(plan, input, output);
-    case SM_INT8: return filter<int8_t>(plan, input, output);
-    case SM_INT16: return filter<int16_t>(plan, input, output);
-    case SM_INT32: return filter<int32_t>(plan, input, output);
-    case SM_INT64: return filter<int64_t>(plan, input, output);
-    default: return false;
-    }
+    return with_type(plan.in_dtype, [&](auto t) { return run<decltype(t)>(plan, input, output); });
+}
+
+bool run_cpu_dense_composite(const DenseMinMaxPlan& first, const DenseMinMaxPlan& second, DenseComposite op, const void* input, void* output) {
+    return with_type(first.in_dtype, [&](auto t) { return run_composite<decltype(t)>(first, second, op, input, output); });
+}
+
+void combine_dense(uint32_t dtype, DenseComposite op, const void* a, const void* b, const void* input, void* output, uint64_t elements) {
+    const Combine combine = dtype == SM_BOOL ? Combine::exclusive_or : op == DenseComposite::laplace ? Combine::laplace : Combine::subtract;
+    with_type(dtype, [&](auto t) {
+        using T = decltype(t);
+        const T *const x = static_cast<const T*>(input), *const p = static_cast<const T*>(a), *const q = static_cast<const T*>(b);
+        parallel::parallel_for(elements, 65536 / sizeof(T), [&](unsigned, uint64_t begin, uint64_t end) {
+            const T* const left = op == DenseComposite::white_tophat ? x : op == DenseComposite::black_tophat ? q : p;
+            const T* const right = op == DenseComposite::black_tophat ? x : q;
+            combine_row(combine, left + begin, right + begin, x + begin, static_cast<T*>(output) + begin, end - begin);
+        });
+        return true;
+    });
 }
 
 } // namespace sm::detail::ndimage

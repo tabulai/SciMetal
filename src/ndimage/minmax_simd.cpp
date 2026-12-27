@@ -6,6 +6,7 @@
 // NaNs, and zeros of both signs, make a result depend on SciPy's order of
 // comparisons. They are rare: a lane that meets one stops the call, and the
 // caller repeats it with the exact passes of filters_cpu.cpp.
+#include "combine_rows.hpp"
 #include "minmax_rows.hpp"
 #include "shares.hpp"
 
@@ -27,8 +28,6 @@ struct View {
     int64_t planes = 1, height = 1, width = 1, channels = 1;
     bool operator==(const View&) const = default;
 };
-
-enum class Combine : uint8_t { none, subtract, laplace, exclusive_or };
 
 template<class T> using Chain = std::vector<StagePlan<T>>;
 
@@ -124,7 +123,7 @@ public:
             const T* const b = stages_[1].empty() ? inputs_[1] + at : store + count_ + 32;
             if (!stages_[0].empty()) chain_row(0, r, store);
             if (!stages_[1].empty()) chain_row(1, r, store + count_ + 32);
-            join(a, b, x, out);
+            combine_row(combine_, a, b, x, out, count_);
         }
         if constexpr (std::is_floating_point_v<T>) return simd::all_nonzero_numbers(out, count_) || settled(r, out);
         else return true;
@@ -135,19 +134,6 @@ private:
         stages_[c].front().row(r, out);
         if constexpr (std::is_integral_v<T> && sizeof(T) == 8)  // SciPy compares in double
             for (size_t i = 0; i < count_; ++i) out[i] = array::cast_double_ndimage<T>(static_cast<double>(out[i]));
-    }
-    void join(const T* __restrict a, const T* __restrict b, const T* __restrict x, T* __restrict out) const {
-        if constexpr (std::is_floating_point_v<T>) {
-            if (combine_ == Combine::laplace) for (size_t i = 0; i < count_; ++i) out[i] = ((a[i] + b[i]) - x[i]) - x[i];
-            else for (size_t i = 0; i < count_; ++i) out[i] = a[i] - b[i];
-        } else {
-            using U = std::conditional_t<(sizeof(T) < sizeof(unsigned)), unsigned, std::make_unsigned_t<T>>;
-            const auto as = [](T v) { return static_cast<U>(static_cast<std::make_unsigned_t<T>>(v)); };
-            const auto back = [](U v) { return static_cast<T>(static_cast<std::make_unsigned_t<T>>(v)); };
-            if (combine_ == Combine::exclusive_or) for (size_t i = 0; i < count_; ++i) out[i] = static_cast<T>((a[i] != 0) ^ (b[i] != 0));
-            else if (combine_ == Combine::laplace) for (size_t i = 0; i < count_; ++i) out[i] = back(as(a[i]) + as(b[i]) - as(x[i]) - as(x[i]));
-            else for (size_t i = 0; i < count_; ++i) out[i] = back(as(a[i]) - as(b[i]));
-        }
     }
     // The row holds a zero or a NaN. Zeros are safe unless a -0.0 went in.
     bool settled(int64_t r, const T* out) {

@@ -75,6 +75,18 @@ bool run_cpu_rank_network(const RankPlan&, const void* input, void* output);
 // Vectorized dense min/max engine (dense_simd.cpp). Returns false for footprints it leaves to the scalar one.
 bool run_cpu_dense_rows(const DenseMinMaxPlan&, const void* input, void* output);
 
+// Morphology made of two dense filters of the input's dtype. chain: second(first(x)), an opening or
+// closing. gradient: first(x) - second(x). laplace: ((first(x) + second(x)) - x) - x. white_tophat:
+// x - second(first(x)). black_tophat: second(first(x)) - x. Of bool arrays, top-hats are exclusive-ors.
+enum class DenseComposite : uint32_t { chain = 1, gradient, laplace, white_tophat, black_tophat };
+
+// The same in one sweep over the array. Returns false for calls it leaves to separate filters.
+bool run_cpu_dense_composite(const DenseMinMaxPlan& first, const DenseMinMaxPlan& second, DenseComposite,
+                             const void* input, void* output);
+// Combines filtered arrays: a = first(x), b = second(x) or second(first(x)). `output` is separate memory.
+void combine_dense(uint32_t dtype, DenseComposite, const void* a, const void* b, const void* input, void* output,
+                   uint64_t elements);
+
 // Converts n results to the output dtype like SciPy's dense filters, at element `at` of `output`.
 void store_dense_row(uint32_t out_dtype, void* output, uint64_t at, const double* values, size_t n) noexcept;
 
