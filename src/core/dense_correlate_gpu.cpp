@@ -1,7 +1,7 @@
 // GPU engine of the shared dense N-D correlation primitive.
 #include "dense_correlate.hpp"
 #include "dense_correlate_kernels.h"
-#include "runtime/metal_compute.hpp"
+#include "device_io.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -205,24 +205,8 @@ BufferPtr run_gpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps
     const bool need_report = (spec.in_dtype != SM_FLOAT32 && spec.in_dtype != SM_COMPLEX64);
     const bool need_gain_check =
         need_report || output_is_double || needs_post_cast || spec.cpu_accum == AccumMode::Double;
-    array::ConvertReport report;
-    BufferPtr single_in = array::load_single(ctx, input, spec.in_shape, need_gain_check ? &report : nullptr,
-                                             /*raw_bool=*/true);
-    if (const char* error = report.filter_input_range_error()) {
-        if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, error);
-        overflow_reason = error;
-        return BufferPtr{};
-    }
-    if (need_gain_check) {
-        overflow_reason = check_gain_range(spec, taps, report);
-        if (!overflow_reason.empty()) {
-            single_in.reset();
-            if (!allow_cpu_fallback) {
-                throw Error(SM_ENOTSUP, "values exceed single-precision range; forced GPU cannot fall back to CPU");
-            }
-            return BufferPtr{};
-        }
-    }
+    gpu::doorbell();
+    const gpu::Input single_in(ctx, input, spec.in_shape, /*raw_bool=*/true);
 
     StencilSpec gpu_spec = spec;
     if (needs_post_cast) gpu_spec.out_dtype = SM_FLOAT32;
@@ -236,19 +220,29 @@ BufferPtr run_gpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps
         throw Error(SM_EOVERFLOW, "dense_correlate: output byte size overflows");
 
     GpuOperationScope operation(ctx, true);
-    BufferPtr output = array::allocate(ctx, gpu_out_bytes);
+    BufferPtr output = array::allocate(ctx, gpu_out_bytes), tap_buf, typed_out;
     gpu::Batch batch(ctx);
-    BufferPtr tap_buf = encode_gpu(ctx, batch, gpu_spec, taps, single_in.get(), output.get());
-    batch.commit_and_wait();
-    operation.complete();
-    if (needs_post_cast) {
-        BufferPtr typed_out = array::allocate(ctx, final_out_bytes);
-        array::ndimage_cast_from_float(
-            reinterpret_cast<const float*>(read(output.get(), ctx).data),
-            spec.out_dtype, mutable_data(typed_out.get()), spec.out_shape.elements, /*dense_safe=*/true);
-        return typed_out;
+    single_in.encode(batch);
+    tap_buf = encode_gpu(ctx, batch, gpu_spec, taps, single_in.get(), output.get());
+    if (needs_post_cast)
+        typed_out = gpu::encode_store(ctx, batch, output.get(), spec.out_dtype, spec.out_shape.elements, /*dense_safe=*/true);
+    bool bad_input = false;
+    overflow_reason = single_in.run(batch, [&](const array::ConvertReport& values) -> std::string {
+        if (!need_gain_check) return {};
+        const char* error = values.filter_input_range_error();
+        bad_input = error != nullptr;
+        return error ? error : check_gain_range(spec, taps, values);
+    });
+    if (!overflow_reason.empty()) {
+        if (!allow_cpu_fallback) {
+            throw Error(SM_ENOTSUP, bad_input
+                                        ? overflow_reason
+                                        : "values exceed single-precision range; forced GPU cannot fall back to CPU");
+        }
+        return BufferPtr{};
     }
-    return output;
+    operation.complete();
+    return needs_post_cast ? std::move(typed_out) : std::move(output);
 }
 
 } // namespace sm::detail::dense_correlate

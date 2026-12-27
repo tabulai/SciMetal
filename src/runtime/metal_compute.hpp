@@ -92,6 +92,8 @@ uint32_t max_threads_per_group(const char* kernel, const Specialization* special
 // powers down after about 2 ms and then takes a further 0.35-0.5 ms to start a
 // command buffer. Returns at once; does nothing while the GPU is still awake.
 void doorbell() noexcept;
+// Keeps the GPU awake for this long after each call (0, the default, does not).
+void set_linger(uint64_t nanoseconds) noexcept;
 
 class Batch {
 public:

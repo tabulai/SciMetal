@@ -46,10 +46,17 @@ BufferPtr allocate_reserved(sm_context*, Reservation&, uint64_t logical, Fill = 
 // falls back to regular page-rounded allocation.
 BufferPtr allocate_scratch(sm_context*, uint64_t logical, Fill = Fill::device_zero);
 bool is_scratch_slice(const sm_buffer*);
+// Scratch slices and views from find_owned: kernels see their first byte, not the allocation's.
+bool binds_at_offset(const sm_buffer*);
 // Only entire VM pages within the producer's witnessed immutable allocation
 // may be exposed to Metal. The logical view can start at an interior byte.
 BufferPtr wrap_immutable(sm_context*, const void* bytes, uint64_t length, const void* owner_base,
                          uint64_t owner_size, std::shared_ptr<void> producer);
+// The live owned Metal storage of this context that holds [data, data + bytes),
+// as a new reference to exactly that range, or null. A call whose input is an
+// earlier result, or a part of one, can then bind it in place. The range must
+// start on a 16-byte boundary.
+BufferPtr find_owned(sm_context*, const void* data, uint64_t bytes);
 ReadView read(const sm_buffer*, sm_context* expected = nullptr);
 // Validates buffer handle and optional context membership without waiting on
 // an in-flight GPU producer or materializing deferred device fills.

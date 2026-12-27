@@ -197,7 +197,7 @@ MTL::Buffer* resource(const sm_buffer* buffer, sm_context* context) {
 
 Binding bind(const sm_buffer* buffer, sm_context* context) {
     const auto view = device_view(buffer, context);
-    return {static_cast<MTL::Buffer*>(view.resource), is_scratch_slice(buffer) ? view.offset : 0, buffer};
+    return {static_cast<MTL::Buffer*>(view.resource), binds_at_offset(buffer) ? view.offset : 0, buffer};
 }
 
 Batch::Batch(sm_context* context) : context_(context) {
@@ -409,12 +409,11 @@ namespace {
 uint64_t uptime_ns() noexcept { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 std::atomic<uint64_t> gpu_last_active_ns{0};
 constexpr uint64_t gpu_awake_ns = 1'000'000;
-} // namespace
 
-void doorbell() noexcept {
+void ring(uint64_t unless_active_within) noexcept {
     try {
         const uint64_t last = gpu_last_active_ns.load(std::memory_order_relaxed);
-        if (last && uptime_ns() - last < gpu_awake_ns) return;
+        if (last && uptime_ns() - last < unless_active_within) return;
         auto& state = runtime();
         MTL::ComputePipelineState* nop = pipeline("sm_doorbell");
         AutoreleasePool pool;
@@ -430,6 +429,40 @@ void doorbell() noexcept {
     } catch (...) { // only a hint: the call itself reports any real failure
     }
 }
+
+// Lingering: for a set time after each call a timer keeps ringing, so the next
+// call of an interactive or mixed CPU/GPU loop finds the GPU awake.
+constexpr uint64_t linger_tick_ns = 800'000;
+std::atomic<uint64_t> linger_ns{[] {
+    const char* value = std::getenv("SCIMETAL_GPU_LINGER_MS");
+    const double ms = value ? std::atof(value) : 0.0;
+    return ms > 0.0 ? static_cast<uint64_t>(std::min(ms, 10'000.0) * 1e6) : uint64_t{0};
+}()};
+std::atomic<uint64_t> linger_until_ns{0};
+std::atomic<bool> lingering{false};
+void start_lingering() noexcept {
+    const uint64_t span = linger_ns.load(std::memory_order_relaxed);
+    if (!span) return;
+    linger_until_ns.store(uptime_ns() + span, std::memory_order_relaxed);
+    if (lingering.exchange(true)) return;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT,
+                                                     dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+    if (!timer) { lingering.store(false); return; }
+    dispatch_set_context(timer, timer);
+    dispatch_source_set_event_handler_f(timer, [](void* context) {
+        if (uptime_ns() < linger_until_ns.load(std::memory_order_relaxed)) return ring(linger_tick_ns / 2);
+        auto* source = static_cast<dispatch_source_t>(context);
+        lingering.store(false);
+        dispatch_source_cancel(source);
+    });
+    dispatch_source_set_cancel_handler_f(timer, [](void* context) { dispatch_release(static_cast<dispatch_source_t>(context)); });
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, linger_tick_ns), linger_tick_ns, 0);
+    dispatch_resume(timer);
+}
+} // namespace
+
+void doorbell() noexcept { ring(gpu_awake_ns); }
+void set_linger(uint64_t nanoseconds) noexcept { linger_ns.store(nanoseconds, std::memory_order_relaxed); }
 
 void Batch::commit(Timing* timing) {
     if (committed_) throw Error(SM_ESTATE, "GPU batch committed twice");
@@ -455,6 +488,7 @@ void Batch::wait(Timing* timing) {
     command_->waitUntilCompleted();
     const uint64_t waited = uptime_ns();
     gpu_last_active_ns.store(waited, std::memory_order_relaxed);
+    start_lingering();
     record_host_wait(context_, waited - submitted_ns_);
     const double seconds = command_->GPUEndTime() - command_->GPUStartTime();
     const uint64_t gpu_ns = seconds > 0 ? static_cast<uint64_t>(seconds * 1e9) : 0;

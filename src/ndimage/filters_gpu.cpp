@@ -8,7 +8,7 @@
 // conversion pass runs (probes/README.md, rules 1 and 2).
 #include "filters.hpp"
 #include "ndimage_kernels.h"
-#include "runtime/metal_compute.hpp"
+#include "core/device_io.hpp"
 #include "sm/detail/trace.hpp"
 
 #include <algorithm>
@@ -422,8 +422,32 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
                         (contiguous || (head.outer == 1 && head.mode != SM_NDIMAGE_WRAP)) &&
                         !pass_vh_ext_elems(head);
     array::ConvertReport report;
+    BufferPtr typed;
+    std::unique_ptr<gpu::Input> direct;
+    if (array::is_small_int(input.dtype) || find_owned(context, input.data, elements * array::dtype_size(input.dtype)))
+        direct = std::make_unique<gpu::Input>(context, input, plan.shape, /*raw_bool=*/true);
     std::vector<std::unique_ptr<gpu::Batch>> batches;
-    if (banded) {
+    const auto encode_cast = [&](gpu::Batch& batch) {
+        if (needs_post_cast)
+            typed = gpu::encode_store(context, batch, slots[count % 2], out_dtype, elements, dense_safe);
+    };
+    if (direct) {
+        slots[0] = direct->get();
+        // An input bound in place is the caller's array: later passes must not write to it.
+        if (count > 1) {
+            single[0] = array::allocate(context, elements * sizeof(float));
+            batches.push_back(std::make_unique<gpu::Batch>(context));
+            direct->encode(*batches.back());
+            encode(*batches.back(), 0, {});
+            slots[0] = single[0].get();
+            for (size_t i = 1; i < count; ++i) encode(*batches.back(), i, {});
+        } else {
+            batches.push_back(std::make_unique<gpu::Batch>(context));
+            direct->encode(*batches.back());
+            encode(*batches.back(), 0, {});
+        }
+        encode_cast(*batches.back());
+    } else if (banded) {
         uint64_t done = 0;
         single[0] = array::load_single_banded(
             context, input, plan.shape, &report, /*raw_bool=*/true, rows, static_cast<uint32_t>(band_setting),
@@ -434,8 +458,10 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
                 batches.push_back(std::make_unique<gpu::Batch>(context));
                 encode(*batches.back(), 0, {done, end});
                 done = end;
-                if (loaded == rows)
+                if (loaded == rows) {
                     for (size_t i = 1; i < count; ++i) encode(*batches.back(), i, {});
+                    encode_cast(*batches.back());
+                }
                 batches.back()->commit();
             });
     } else {
@@ -443,36 +469,35 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
     }
     // The values decide last whether single precision can carry this call. By
     // then the GPU may be at work on it: a refused result is dropped.
-    if (const char* error = report.filter_input_range_error()) overflow_reason = error;
-    else overflow_reason = check_gain_range(plan, report, input_is_double);
+    bool bad_input = false;
+    const auto check_values = [&](const array::ConvertReport& values) -> std::string {
+        const char* error = values.filter_input_range_error();
+        bad_input = error != nullptr;
+        return error ? error : check_gain_range(plan, values, input_is_double);
+    };
+    overflow_reason = direct ? direct->run(*batches.back(), check_values) : check_values(report);
     if (!overflow_reason.empty()) {
         batches.clear(); // waits
         if (!allow_cpu_fallback) {
-            throw Error(SM_ENOTSUP, report.filter_input_range_error()
+            throw Error(SM_ENOTSUP, bad_input
                                         ? overflow_reason
                                         : "values exceed single-precision range; forced GPU cannot fall back to CPU");
         }
         return BufferPtr{};
     }
-    if (!banded) {
+    if (batches.empty()) {
         batches.push_back(std::make_unique<gpu::Batch>(context));
         slots[0] = single[0].get();
         for (size_t i = 0; i < count; ++i) encode(*batches.back(), i, {});
+        encode_cast(*batches.back());
         batches.back()->commit();
     }
     trace_mark("loaded");
-    for (auto& batch : batches) batch->wait();
+    if (!direct) for (auto& batch : batches) batch->wait();
     trace_mark("waited");
     operation.complete();
     if (direct_f64_store) return wide;
-    if (needs_post_cast) {
-        BufferPtr out_buf = array::allocate(context, elements * array::dtype_size(out_dtype));
-        array::ndimage_cast_from_float(
-            reinterpret_cast<const float*>(read(single[count % 2].get(), context).data),
-            out_dtype, mutable_data(out_buf.get()), elements, dense_safe);
-        return out_buf;
-    }
-    return std::move(single[count % 2]);
+    return needs_post_cast ? std::move(typed) : std::move(single[count % 2]);
 }
 
 BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, const sm_array& input,
@@ -493,21 +518,8 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
     const bool direct_f64_store = plan.out_dtype == SM_FLOAT64;
     const bool needs_post_cast = array::is_int_or_bool(plan.out_dtype);
 
-    array::ConvertReport report;
-    BufferPtr single_in = array::load_single(context, input, plan.shape, &report, /*raw_bool=*/true);
-    if (const char* error = report.filter_input_range_error()) {
-        if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, error);
-        overflow_reason = error;
-        return BufferPtr{};
-    }
-    overflow_reason = check_composite_gain_range(plan, report, input_is_double);
-    if (!overflow_reason.empty()) {
-        single_in.reset();
-        if (!allow_cpu_fallback) {
-            throw Error(SM_ENOTSUP, "values exceed single-precision range; forced GPU cannot fall back to CPU");
-        }
-        return BufferPtr{};
-    }
+    gpu::doorbell();
+    const gpu::Input single_in(context, input, plan.shape, /*raw_bool=*/true);
 
     GpuOperationScope operation(context, true);
 
@@ -563,7 +575,9 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
     const uint64_t gpu_out_bytes = needs_post_cast ? f32_bytes : elements * array::dtype_size(plan.out_dtype);
     BufferPtr out_buf = array::allocate(context, gpu_out_bytes);
 
+    BufferPtr typed_out;
     gpu::Batch batch(context);
+    single_in.encode(batch);
     uint32_t weight_offset = 0;
 
     auto encode_chain = [&](const std::vector<Pass>& chain, const sm_buffer* dst_buf, bool widen_last) -> const sm_buffer* {
@@ -660,15 +674,23 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
         }
     }
 
-    batch.commit_and_wait();
-    operation.complete();
-    if (needs_post_cast) {
-        BufferPtr typed_out = array::allocate(context, elements * array::dtype_size(plan.out_dtype));
-        array::ndimage_cast_from_float(
-            reinterpret_cast<const float*>(read(out_buf.get(), context).data),
-            plan.out_dtype, mutable_data(typed_out.get()), elements, /*dense_safe=*/false);
-        return typed_out;
+    if (needs_post_cast)
+        typed_out = gpu::encode_store(context, batch, out_buf.get(), plan.out_dtype, elements, /*dense_safe=*/false);
+    bool bad_input = false;
+    overflow_reason = single_in.run(batch, [&](const array::ConvertReport& values) -> std::string {
+        const char* error = values.filter_input_range_error();
+        bad_input = error != nullptr;
+        return error ? error : check_composite_gain_range(plan, values, input_is_double);
+    });
+    if (!overflow_reason.empty()) {
+        if (!allow_cpu_fallback) {
+            throw Error(SM_ENOTSUP, bad_input
+                                        ? overflow_reason
+                                        : "values exceed single-precision range; forced GPU cannot fall back to CPU");
+        }
+        return BufferPtr{};
     }
-    return out_buf;
+    operation.complete();
+    return needs_post_cast ? std::move(typed_out) : std::move(out_buf);
 }
 } // namespace sm::detail::ndimage

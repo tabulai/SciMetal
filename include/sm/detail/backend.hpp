@@ -30,6 +30,10 @@ struct RawAllocation {
 // Called only after checked capacity and budget reservation. Never called for
 // CPU storage. A disabled build returns SM_ENOTSUP without driver initialization.
 RawAllocation allocate_metal(uint64_t capacity);
+// The same with every page already present and mapped for CPU and GPU, which
+// otherwise costs the first user about 80 ms/GB. Takes as long; for a
+// background thread.
+RawAllocation allocate_ready_metal(uint64_t capacity);
 // Only for exclusively owned, unpublished Metal storage. Cache checkout calls
 // prepare after removing the raw allocation and releasing the cache mutex,
 // before any host initialization. Full capacity stays charged throughout.

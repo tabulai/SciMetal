@@ -31,6 +31,9 @@ bool is_integer(uint32_t dtype);      // SM_INT8..SM_UINT64
 bool is_signed_int(uint32_t dtype);   // SM_INT8..SM_INT64
 bool is_unsigned_int(uint32_t dtype); // SM_UINT8..SM_UINT64
 bool is_int_or_bool(uint32_t dtype);  // SM_BOOL or SM_INT8..SM_UINT64
+inline bool is_small_int(uint32_t dtype) { // bool and the 8- and 16-bit integers
+    return dtype == SM_BOOL || dtype == SM_INT8 || dtype == SM_INT16 || dtype == SM_UINT8 || dtype == SM_UINT16;
+}
 bool is_real(uint32_t dtype);         // any valid non-complex dtype
 // The single-precision counterpart (SM_COMPLEX64 for complex; SM_FLOAT32 for all real dtypes).
 uint32_t single_of(uint32_t dtype);

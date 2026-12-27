@@ -3,6 +3,7 @@
 #include "sm/detail/backend.hpp"
 
 namespace sm::detail {
+RawAllocation allocate_ready_metal(uint64_t capacity) { return allocate_metal(capacity); }
 RawAllocation allocate_metal(uint64_t) {
     throw Error(SM_ENOTSUP, "Metal storage is disabled in this build");
 }

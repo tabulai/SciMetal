@@ -48,7 +48,7 @@ set(SM_FAMILIES "ndimage;fft;signal;special;linalg;sparse" CACHE STRING
   "Numerical families to build (a subset isolates one family while others are in flux)")
 set(SM_FAMILY_SOURCES)
 set(SM_FAMILY_GPU_SOURCES)
-set(SM_METAL_SOURCES src/kernels/smoke.metal src/core/dense_correlate.metal)
+set(SM_METAL_SOURCES src/kernels/smoke.metal src/core/dense_correlate.metal src/core/device_io.metal)
 set(SM_METAL_INCLUDE_DIRS src/kernels src/core)
 foreach(_family IN LISTS SM_FAMILIES)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/${_family}/sources.cmake)
@@ -113,7 +113,7 @@ if(SM_ENABLE_METAL)
     COMMENT "Embedding scimetal.metallib"
     VERBATIM)
   target_sources(mscore_obj PRIVATE src/runtime/metal_storage.cpp src/runtime/metal_compute.cpp
-    src/core/dense_correlate_gpu.cpp ${SM_FAMILY_GPU_SOURCES} ${SM_METALLIB_C})
+    src/core/dense_correlate_gpu.cpp src/core/device_io.cpp ${SM_FAMILY_GPU_SOURCES} ${SM_METALLIB_C})
   # Third-party headers: their pedantic warnings are not ours.
   target_include_directories(mscore_obj SYSTEM PRIVATE "${SM_METAL_CPP_DIR}")
   target_compile_options(mscore_obj PRIVATE -fblocks)
