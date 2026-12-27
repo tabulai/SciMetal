@@ -217,6 +217,28 @@ sm_status sm_ndimage_minmax_filter(sm_context*, const sm_array* input,
                                    const sm_route_options* options,
                                    sm_array_result* out, sm_route_info* info);
 
+typedef enum sm_ndimage_dense_composite_op {
+    SM_NDIMAGE_DENSE_CHAIN = 1,        /* second(first(input)): opening, closing */
+    SM_NDIMAGE_DENSE_GRADIENT = 2,     /* first(input) - second(input) (non-bool) */
+    SM_NDIMAGE_DENSE_LAPLACE = 3,      /* ((first(input) + second(input)) - input) - input (non-bool) */
+    SM_NDIMAGE_DENSE_WHITE_TOPHAT = 4, /* input - second(first(input)); bool: exclusive or */
+    SM_NDIMAGE_DENSE_BLACK_TOPHAT = 5  /* second(first(input)) - input; bool: exclusive or */
+} sm_ndimage_dense_composite_op;
+
+/* Morphology made of two dense filters, each described as for
+ * sm_ndimage_minmax_filter, that keep the input's dtype (out_dtype is 0 or
+ * input->dtype). Results equal separate calls followed by element-by-element
+ * arithmetic in that dtype.
+ *
+ * CPU engine: one sweep over the array, row by row through both filters and
+ * the combination. GPU engine: both filters one after the other, combined on
+ * the CPU. */
+sm_status sm_ndimage_dense_composite_filter(sm_context*, const sm_array* input,
+                                            const sm_ndimage_minmax_options* first,
+                                            const sm_ndimage_minmax_options* second, uint32_t op,
+                                            const sm_route_options* options,
+                                            sm_array_result* out, sm_route_info* info);
+
 /* Multidimensional rank / median / percentile filter options. Initialize
  * struct_size and abi_version (SM_NDIMAGE_ABI_VERSION) and zero reserved.
  *

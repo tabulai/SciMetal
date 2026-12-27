@@ -102,6 +102,11 @@ inline bool gpu_minmax_use_vanherk(const Pass& pass) noexcept {
 BufferPtr run_cpu(sm_context*, const Plan&, const void* input);
 BufferPtr run_cpu_composite(sm_context*, const CompositePlan&, const void* input);
 
+// Minimum and maximum passes in the array's own type (minmax_simd.cpp). They return
+// false, with `output` undefined, for plans and data they leave to the passes above.
+bool run_cpu_minmax(sm_context*, const Plan&, const void* input, void* output);
+bool run_cpu_minmax_composite(sm_context*, const CompositePlan&, const void* input, void* output);
+
 // GPU engine: single precision, one command buffer. gpu_supports says whether
 // the plan fits the kernels' 32-bit indexing and the single-buffer time budget.
 // If the input range or filter gain rules out float32 execution: when

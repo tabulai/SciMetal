@@ -2,6 +2,7 @@
 // Threaded across Apple Silicon P-cores; bit-identical to SciPy 1.18.1 arm64.
 #include "morphology.hpp"
 #include "filters.hpp"
+#include "rank_select.hpp"
 #include "sm/detail/parallel.hpp"
 
 #include <algorithm>
@@ -15,59 +16,6 @@ namespace sm::detail::ndimage {
 namespace {
 
 struct BoolTag {};
-
-// Exact replica of SciPy's NI_Select (ni_filters.c lines 675-708) for NaN-safe bit-identity.
-double scipy_ni_select(double* buffer, int64_t min_i, int64_t max_i, int64_t rank) noexcept {
-    while (min_i != max_i) {
-        const double x = buffer[min_i];
-        int64_t ii = min_i - 1;
-        int64_t jj = max_i + 1;
-        for (;;) {
-            do {
-                --jj;
-            } while (buffer[jj] > x);
-            do {
-                ++ii;
-            } while (buffer[ii] < x);
-            if (ii < jj) {
-                const double t = buffer[ii];
-                buffer[ii] = buffer[jj];
-                buffer[jj] = t;
-            } else {
-                break;
-            }
-        }
-        const int64_t left_count = jj - min_i + 1;
-        if (rank < left_count) {
-            max_i = jj;
-        } else {
-            min_i = jj + 1;
-            rank -= left_count;
-        }
-    }
-    return buffer[min_i];
-}
-
-// Optimal 19-comparator median-of-9 for finite doubles (bit-exact order statistic).
-inline double median9_finite(double* b) noexcept {
-    auto cas = [](double& a, double& c) noexcept {
-        if (c < a) {
-            const double t = a;
-            a = c;
-            c = t;
-        }
-    };
-    cas(b[0], b[1]); cas(b[1], b[2]); cas(b[0], b[1]);
-    cas(b[3], b[4]); cas(b[4], b[5]); cas(b[3], b[4]);
-    cas(b[6], b[7]); cas(b[7], b[8]); cas(b[6], b[7]);
-    const double max_min = std::max(std::max(b[0], b[3]), b[6]);
-    const double min_max = std::min(std::min(b[2], b[5]), b[8]);
-    cas(b[1], b[4]); cas(b[4], b[7]); cas(b[1], b[4]);
-    const double med_mid = b[4];
-    double f[3] = {max_min, med_mid, min_max};
-    cas(f[0], f[1]); cas(f[1], f[2]); cas(f[0], f[1]);
-    return f[1];
-}
 
 // Reproduces SciPy's `(_type)_cval` cast in CASE_MIN_OR_MAX_POINT and CASE_RANK_POINT on arm64.
 // Note: npy_bool in SciPy's C code is unsigned char (uint8_t), not C++ bool.
@@ -342,17 +290,8 @@ void rank_typed(const RankPlan& plan, const void* input_raw, void* output_raw) {
         int64_t coord[SM_MAX_NDIM] = {};
 
         auto select_buf = [&](bool has_nan) -> double {
-            double sel;
-            if (has_nan) {
-                sel = scipy_ni_select(buf.data(), 0, static_cast<int64_t>(num_taps) - 1, static_cast<int64_t>(rank));
-            } else if (num_taps == 9 && rank == 4) {
-                sel = median9_finite(buf.data());
-            } else {
-                std::nth_element(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(rank), buf.end());
-                sel = buf[rank];
-            }
             // SciPy CASE_RANK_POINT casts selected double back to input's _type before CASE_FILTER_OUT[_SAFE].
-            return static_cast<double>(cast_cval_to_in<InT>(sel));
+            return static_cast<double>(cast_cval_to_in<InT>(select_rank(buf.data(), num_taps, rank, has_nan)));
         };
 
         for (uint64_t row = begin / last_len; row <= (end - 1) / last_len; ++row) {
@@ -419,6 +358,10 @@ void rank_typed(const RankPlan& plan, const void* input_raw, void* output_raw) {
 
 } // namespace
 
+void store_dense_row(uint32_t out_dtype, void* output, uint64_t at, const double* values, size_t n) noexcept {
+    for (size_t i = 0; i < n; ++i) store_dense_output(out_dtype, output, at + i, values[i]);
+}
+
 BufferPtr run_cpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan, const void* input) {
     uint64_t bytes = 0;
     if (sm_checked_mul(plan.shape.elements, array::dtype_size(plan.out_dtype), &bytes) != SM_OK)
@@ -426,6 +369,7 @@ BufferPtr run_cpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan,
     BufferPtr result = array::allocate(context, bytes);
     if (!plan.shape.elements) return result;
     void* out_ptr = mutable_data(result.get());
+    if (run_cpu_dense_rows(plan, input, out_ptr)) return result;
     switch (plan.in_dtype) {
     case SM_FLOAT64: dispatch_dense_minmax_in<double>(plan, input, out_ptr); break;
     case SM_FLOAT32: dispatch_dense_minmax_in<float>(plan, input, out_ptr); break;
@@ -450,6 +394,7 @@ BufferPtr run_cpu_rank(sm_context* context, const RankPlan& plan, const void* in
     BufferPtr result = array::allocate(context, bytes);
     if (!plan.shape.elements) return result;
     void* out_ptr = mutable_data(result.get());
+    if (run_cpu_rank_network(plan, input, out_ptr)) return result;
     switch (plan.in_dtype) {
     case SM_FLOAT64: rank_typed<double>(plan, input, out_ptr); break;
     case SM_FLOAT32: rank_typed<float>(plan, input, out_ptr); break;

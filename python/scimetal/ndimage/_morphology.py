@@ -256,6 +256,24 @@ def _run_minmax_spec(function: str, array: np.ndarray, separable: bool, spec, is
     return target
 
 
+def _dense_composite(function: str, array: np.ndarray, op: int, dilation, erosion, dilate_first: bool, target,
+                     out_dtype):
+    """Morphology of two dense footprints in one native call, or None if it takes separate ones.
+
+    ``dilation`` and ``erosion`` are the ``(separable, spec)`` of the two filters.
+    """
+    if dilation[0] or erosion[0] or out_dtype != array.dtype or not _nd.has_dense_composite():
+        return None
+    first, second = (True, *dilation[1]), (False, *erosion[1])
+    if not dilate_first:
+        first, second = second, first
+    result = _nd.dense_composite_filter(function, array, op, first, second)
+    if target is None:
+        return result
+    target[...] = result
+    return target
+
+
 @accelerated("ndimage.minimum_filter1d")
 def minimum_filter1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0, origin=0):
     array = _input(input, window_ns=_MINMAX_NS)
@@ -569,6 +587,10 @@ def _grey_open_or_close(function: str, input, size, footprint, structure, output
 
     if warn_er:
         warnings.warn("ignoring size because footprint is set", UserWarning, stacklevel=3)
+    result = _dense_composite(function, array, _nd.DENSE_CHAIN, (sep_di, spec_di), (sep_er, spec_er), not opening,
+                              target, out_dtype)
+    if result is not None:
+        return result
     if opening:
         tmp = _run_minmax_spec(function, array, sep_er, spec_er, False, None, array.dtype, False)
         return _run_minmax_spec(function, tmp, sep_di, spec_di, True, target, out_dtype, False)
@@ -619,6 +641,10 @@ def morphological_gradient(input, size=None, footprint=None, structure=None, out
 
     if warn_di:
         warnings.warn("ignoring size because footprint is set", UserWarning, stacklevel=2)
+    result = _dense_composite("ndimage.morphological_gradient", array, _nd.DENSE_GRADIENT, (sep_di, spec_di),
+                              (sep_er, spec_er), True, target, out_dtype)
+    if result is not None:
+        return result
     dil = _run_minmax_spec("ndimage.morphological_gradient", array, sep_di, spec_di, True, None, array.dtype, False)
     ero = _run_minmax_spec("ndimage.morphological_gradient", array, sep_er, spec_er, False, None, out_dtype, False)
     if target is not None:
@@ -656,6 +682,10 @@ def morphological_laplace(input, size=None, footprint=None, structure=None, outp
 
     if warn_di:
         warnings.warn("ignoring size because footprint is set", UserWarning, stacklevel=2)
+    result = _dense_composite("ndimage.morphological_laplace", array, _nd.DENSE_LAPLACE, (sep_di, spec_di),
+                              (sep_er, spec_er), True, target, out_dtype)
+    if result is not None:
+        return result
     dil = _run_minmax_spec("ndimage.morphological_laplace", array, sep_di, spec_di, True, None, array.dtype, False)
     ero = _run_minmax_spec("ndimage.morphological_laplace", array, sep_er, spec_er, False, None, out_dtype, False)
     out_arr = target if target is not None else ero
@@ -691,6 +721,10 @@ def _tophat(function: str, input, size, footprint, structure, output, mode, cval
 
     if warn_er:
         warnings.warn("ignoring size because footprint is set", UserWarning, stacklevel=3)
+    result = _dense_composite(function, array, _nd.DENSE_WHITE_TOPHAT if white else _nd.DENSE_BLACK_TOPHAT,
+                              (sep_di, spec_di), (sep_er, spec_er), not white, target, out_dtype)
+    if result is not None:
+        return result
     if white:
         tmp = _run_minmax_spec(function, array, sep_er, spec_er, False, None, array.dtype, False)
         opened = _run_minmax_spec(function, tmp, sep_di, spec_di, True, target, out_dtype, False)

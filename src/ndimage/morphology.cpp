@@ -128,6 +128,51 @@ bool taps_fit_gpu(const array::Shape& shape, const MorphTapTable& taps) noexcept
     return true;
 }
 
+// Validates an array and the options of a dense min/max filter over it.
+DenseMinMaxPlan make_dense_minmax_plan(const sm_array* input, const sm_ndimage_minmax_options* minmax_options) {
+    if (!minmax_options) throw Error(SM_EINVAL, "null minmax filter options");
+    if (minmax_options->struct_size != sizeof(sm_ndimage_minmax_options) ||
+        minmax_options->abi_version != SM_NDIMAGE_ABI_VERSION)
+        throw Error(SM_EINVAL, "minmax filter options size or ABI version mismatch");
+    if (minmax_options->reserved0 || minmax_options->reserved[0] || minmax_options->reserved[1])
+        throw Error(SM_EINVAL, "minmax filter options reserved fields must be zero");
+    if (minmax_options->mode > SM_NDIMAGE_CONSTANT) throw Error(SM_EINVAL, "unknown boundary mode");
+    if (minmax_options->structure &&
+        reinterpret_cast<uintptr_t>(minmax_options->structure) % alignof(double) != 0)
+        throw Error(SM_EINVAL, "morphology structure is not aligned for double");
+
+    const array::Shape shape = array::checked_shape(input);
+    if (!array::is_real(input->dtype))
+        throw Error(SM_ENOTSUP, "ndimage morphology filters take real arrays");
+    if (shape.elements && reinterpret_cast<uintptr_t>(input->data) % array::dtype_size(input->dtype))
+        throw Error(SM_EINVAL, "array data is not aligned to its element size");
+    const uint32_t out_dtype = resolve_morph_out_dtype(input->dtype, minmax_options->out_dtype);
+    uint64_t out_bytes = 0;
+    if (sm_checked_mul(shape.elements, array::dtype_size(out_dtype), &out_bytes) != SM_OK)
+        throw Error(SM_EOVERFLOW, "output array byte size overflows");
+
+    DenseMinMaxPlan plan;
+    plan.shape = shape;
+    plan.in_dtype = input->dtype;
+    plan.out_dtype = out_dtype;
+    plan.is_max = (minmax_options->is_max != 0);
+    plan.mode = minmax_options->mode;
+    plan.cval = minmax_options->cval;
+    for (uint32_t d = 0; d < shape.ndim; ++d) {
+        if (minmax_options->fshape[d] < 1 || minmax_options->fshape[d] > SM_NDIMAGE_MAX_WINDOW)
+            throw Error(SM_EINVAL, "footprint extent must be 1 to 2^30");
+        const int64_t sz = static_cast<int64_t>(minmax_options->fshape[d]);
+        if (minmax_options->origins[d] < -(sz / 2) || minmax_options->origins[d] > (sz - 1) / 2)
+            throw Error(SM_EINVAL, "filter origin must satisfy -(size / 2) <= origin <= (size - 1) / 2");
+        plan.fshape[d] = minmax_options->fshape[d];
+        plan.start[d] = -(sz / 2) - minmax_options->origins[d];
+    }
+    bool all_true = false;
+    plan.taps = build_morph_taps(shape, plan.fshape, plan.start, minmax_options->footprint,
+                                 minmax_options->structure, plan.mode, all_true);
+    return plan;
+}
+
 } // namespace
 
 bool gpu_supports_dense_minmax(const DenseMinMaxPlan& plan) noexcept {
@@ -163,46 +208,9 @@ sm_status sm_ndimage_minmax_filter(sm_context* context, const sm_array* input,
         if (!out) throw Error(SM_EINVAL, "null output");
         array::check_route_info(info);
         array::check_options(options);
-        if (!minmax_options) throw Error(SM_EINVAL, "null minmax filter options");
-        if (minmax_options->struct_size != sizeof(sm_ndimage_minmax_options) ||
-            minmax_options->abi_version != SM_NDIMAGE_ABI_VERSION)
-            throw Error(SM_EINVAL, "minmax filter options size or ABI version mismatch");
-        if (minmax_options->reserved0 || minmax_options->reserved[0] || minmax_options->reserved[1])
-            throw Error(SM_EINVAL, "minmax filter options reserved fields must be zero");
-        if (minmax_options->mode > SM_NDIMAGE_CONSTANT) throw Error(SM_EINVAL, "unknown boundary mode");
-        if (minmax_options->structure &&
-            reinterpret_cast<uintptr_t>(minmax_options->structure) % alignof(double) != 0)
-            throw Error(SM_EINVAL, "morphology structure is not aligned for double");
-
-        const array::Shape shape = array::checked_shape(input);
-        if (!array::is_real(input->dtype))
-            throw Error(SM_ENOTSUP, "ndimage morphology filters take real arrays");
-        if (shape.elements && reinterpret_cast<uintptr_t>(input->data) % array::dtype_size(input->dtype))
-            throw Error(SM_EINVAL, "array data is not aligned to its element size");
-        const uint32_t out_dtype = ndimage::resolve_morph_out_dtype(input->dtype, minmax_options->out_dtype);
-        uint64_t out_bytes = 0;
-        if (sm_checked_mul(shape.elements, array::dtype_size(out_dtype), &out_bytes) != SM_OK)
-            throw Error(SM_EOVERFLOW, "output array byte size overflows");
-
-        ndimage::DenseMinMaxPlan plan;
-        plan.shape = shape;
-        plan.in_dtype = input->dtype;
-        plan.out_dtype = out_dtype;
-        plan.is_max = (minmax_options->is_max != 0);
-        plan.mode = minmax_options->mode;
-        plan.cval = minmax_options->cval;
-        for (uint32_t d = 0; d < shape.ndim; ++d) {
-            if (minmax_options->fshape[d] < 1 || minmax_options->fshape[d] > SM_NDIMAGE_MAX_WINDOW)
-                throw Error(SM_EINVAL, "footprint extent must be 1 to 2^30");
-            const int64_t sz = static_cast<int64_t>(minmax_options->fshape[d]);
-            if (minmax_options->origins[d] < -(sz / 2) || minmax_options->origins[d] > (sz - 1) / 2)
-                throw Error(SM_EINVAL, "filter origin must satisfy -(size / 2) <= origin <= (size - 1) / 2");
-            plan.fshape[d] = minmax_options->fshape[d];
-            plan.start[d] = -(sz / 2) - minmax_options->origins[d];
-        }
-        bool all_true = false;
-        plan.taps = ndimage::build_morph_taps(shape, plan.fshape, plan.start, minmax_options->footprint,
-                                              minmax_options->structure, plan.mode, all_true);
+        const ndimage::DenseMinMaxPlan plan = ndimage::make_dense_minmax_plan(input, minmax_options);
+        const array::Shape& shape = plan.shape;
+        const uint32_t out_dtype = plan.out_dtype;
 
         sm_route_options route = *options;
         if (!ndimage::gpu_supports_dense_minmax(plan)) {
@@ -244,6 +252,85 @@ sm_status sm_ndimage_minmax_filter(sm_context* context, const sm_array* input,
             result = ndimage::run_cpu_dense_minmax(context, plan, input->data);
         }
         array::publish(out, std::move(result), out_dtype, shape);
+        array::report(info, engine, compute_dtype, reason.c_str());
+    });
+}
+
+sm_status sm_ndimage_dense_composite_filter(sm_context* context, const sm_array* input,
+                                            const sm_ndimage_minmax_options* first_options,
+                                            const sm_ndimage_minmax_options* second_options, uint32_t op_code,
+                                            const sm_route_options* options, sm_array_result* out, sm_route_info* info) {
+    namespace array = sm::detail::array;
+    namespace ndimage = sm::detail::ndimage;
+    namespace router = sm::detail::router;
+    return sm::detail::api(context, [&] {
+        if (!out) throw Error(SM_EINVAL, "null output");
+        array::check_route_info(info);
+        array::check_options(options);
+        const ndimage::DenseMinMaxPlan first = ndimage::make_dense_minmax_plan(input, first_options);
+        const ndimage::DenseMinMaxPlan second = ndimage::make_dense_minmax_plan(input, second_options);
+        if (op_code < SM_NDIMAGE_DENSE_CHAIN || op_code > SM_NDIMAGE_DENSE_BLACK_TOPHAT)
+            throw Error(SM_EINVAL, "unknown dense composite operation");
+        const auto op = static_cast<ndimage::DenseComposite>(op_code);
+        const array::Shape& shape = first.shape;
+        const uint32_t dtype = input->dtype;
+        if (first.out_dtype != dtype || second.out_dtype != dtype)
+            throw Error(SM_ENOTSUP, "dense composites keep the input's dtype");
+        if (dtype == SM_BOOL && (op == ndimage::DenseComposite::gradient || op == ndimage::DenseComposite::laplace))
+            throw Error(SM_ENOTSUP, "boolean gradients and Laplacians are not defined");
+
+        sm_route_options route = *options;
+        if (!ndimage::gpu_supports_dense_minmax(first) || !ndimage::gpu_supports_dense_minmax(second)) {
+            if (route.execution == SM_EXECUTION_GPU)
+                throw Error(SM_ENOTSUP, "the array or footprint is too large for the GPU engine");
+            route.execution = SM_EXECUTION_CPU;
+        }
+        if (route.precision == SM_PRECISION_STRICT && route.execution == SM_EXECUTION_AUTO)
+            route.execution = SM_EXECUTION_CPU;
+        if (route.precision == SM_PRECISION_STRICT && route.execution == SM_EXECUTION_GPU && dtype != SM_FLOAT32)
+            throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
+        uint64_t work = 0;
+        if (sm_checked_mul(shape.elements, std::max(first.taps.taps.size(), second.taps.taps.size()), &work) != SM_OK) work = UINT64_MAX;
+        const router::Decision decision = router::decide(context, ndimage::dense_minmax_family, route, dtype, work);
+        const uint64_t bytes = shape.elements * array::dtype_size(dtype);
+        const bool chained = op != ndimage::DenseComposite::gradient && op != ndimage::DenseComposite::laplace;
+
+        sm::detail::BufferPtr a, b, result;
+        uint32_t engine = shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU}, compute_dtype = dtype;
+        std::string reason;
+        if (!shape.elements) {
+            result = array::allocate(context, 0);
+        } else if (decision.engine == SM_EXECUTION_GPU) {
+#if defined(SM_ENABLE_METAL)
+            const bool allow_fallback = options->execution == SM_EXECUTION_AUTO;
+            a = ndimage::run_gpu_dense_minmax(context, first, *input, allow_fallback, reason);
+            if (a) {
+                sm_array next = *input;
+                if (chained) next.data = sm::detail::mutable_data(a.get());
+                b = ndimage::run_gpu_dense_minmax(context, second, next, allow_fallback, reason);
+            }
+            if (b) compute_dtype = SM_FLOAT32;
+            else engine = SM_EXECUTION_CPU;
+#else
+            throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
+#endif
+        }
+        if (!result && !b) {
+            result = array::allocate(context, bytes);
+            if (!ndimage::run_cpu_dense_composite(first, second, op, input->data, sm::detail::mutable_data(result.get()))) {
+                result.reset();
+                a = ndimage::run_cpu_dense_minmax(context, first, input->data);
+                b = ndimage::run_cpu_dense_minmax(context, second, chained ? sm::detail::mutable_data(a.get()) : input->data);
+            }
+        }
+        if (!result && op == ndimage::DenseComposite::chain) {
+            result = std::move(b);
+        } else if (!result) {
+            result = array::allocate(context, bytes);
+            ndimage::combine_dense(dtype, op, sm::detail::mutable_data(a.get()), sm::detail::mutable_data(b.get()), input->data,
+                                   sm::detail::mutable_data(result.get()), shape.elements);
+        }
+        array::publish(out, std::move(result), dtype, shape);
         array::report(info, engine, compute_dtype, reason.c_str());
     });
 }
