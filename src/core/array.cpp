@@ -2,7 +2,10 @@
 #include "sm/detail/parallel.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #if defined(__ARM_NEON)
@@ -714,6 +717,81 @@ BufferPtr load_single(sm_context* context, const sm_array& array, const Shape& s
     BufferPtr buffer = allocate(context, bytes);
     const uint32_t src_dtype = (raw_bool && array.dtype == SM_BOOL) ? SM_UINT8 : array.dtype;
     convert(array.data, src_dtype, mutable_data(buffer.get()), single, shape.elements, report);
+    return buffer;
+}
+
+BufferPtr load_single_banded(sm_context* context, const sm_array& array, const Shape& shape, ConvertReport* report,
+                             bool raw_bool, uint64_t rows, uint32_t bands,
+                             const std::function<void(const sm_buffer*, uint64_t)>& ready) {
+    constexpr uint32_t max_bands = 64;
+    const uint32_t single = single_of(array.dtype);
+    uint64_t bytes = 0;
+    if (sm_checked_mul(shape.elements, dtype_size(single), &bytes) != SM_OK)
+        throw Error(SM_EOVERFLOW, "single-precision buffer byte size overflows");
+    BufferPtr buffer = allocate(context, bytes);
+    uint8_t* target = mutable_data(buffer.get()); // before the first commit: afterwards it would wait for the GPU
+    const uint32_t src_dtype = (raw_bool && array.dtype == SM_BOOL) ? SM_UINT8 : array.dtype;
+    const auto* source = static_cast<const uint8_t*>(array.data);
+    const uint64_t row = shape.elements / rows, src_width = dtype_size(src_dtype), dst_width = dtype_size(single);
+    bands = static_cast<uint32_t>(std::clamp<uint64_t>(bands, 1, std::min<uint64_t>(rows, max_bands)));
+    const auto band_begin = [&](uint64_t band) { return rows * band / bands; };
+    // Chunks small enough for convert() to stay on the calling lane.
+    const uint64_t chunk = std::max<uint64_t>(1, min_scalars_per_lane / scalars_per_element(src_dtype) / 2);
+    std::array<uint64_t, max_bands + 1> first_chunk{};
+    std::array<std::atomic<uint64_t>, max_bands> left{};
+    for (uint32_t band = 0; band < bands; ++band) {
+        const uint64_t elements = (band_begin(band + 1) - band_begin(band)) * row;
+        const uint64_t chunks = (elements + chunk - 1) / chunk;
+        first_chunk[band + 1] = first_chunk[band] + chunks;
+        left[band].store(chunks, std::memory_order_relaxed);
+    }
+    std::array<ConvertReport, parallel::max_lanes> seen{};
+    std::atomic<uint64_t> next{0};
+    std::mutex ready_mutex;
+    uint32_t announced = 0;
+    std::atomic<bool> failed{false};
+    parallel::run_lanes(parallel::choose_lanes(shape.elements * scalars_per_element(src_dtype), min_scalars_per_lane),
+                        [&](unsigned lane) {
+        uint32_t band = 0;
+        for (;;) {
+            const uint64_t index = next.fetch_add(1, std::memory_order_relaxed);
+            if (index >= first_chunk[bands] || failed.load(std::memory_order_relaxed)) return;
+            while (index >= first_chunk[band + 1]) ++band;
+            const uint64_t begin = band_begin(band) * row + (index - first_chunk[band]) * chunk;
+            const uint64_t end = std::min(begin + chunk, band_begin(band + 1) * row);
+            ConvertReport part;
+            convert(source + begin * src_width, src_dtype, target + begin * dst_width, single, end - begin,
+                    report ? &part : nullptr);
+            ConvertReport& mine = seen[lane];
+            mine.overflowed |= part.overflowed;
+            mine.inexact_int |= part.inexact_int;
+            mine.has_nonfinite |= part.has_nonfinite;
+            mine.max_finite = std::max(mine.max_finite, part.max_finite);
+            mine.max_magnitude = std::max(mine.max_magnitude, part.max_magnitude);
+            if (left[band].fetch_sub(1, std::memory_order_acq_rel) != 1) continue;
+            std::lock_guard lock(ready_mutex);
+            uint32_t complete = announced;
+            while (complete < bands && left[complete].load(std::memory_order_acquire) == 0) ++complete;
+            if (complete == announced) continue;
+            announced = complete;
+            try {
+                ready(buffer.get(), band_begin(complete));
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+                throw;
+            }
+        }
+    });
+    if (report) {
+        *report = ConvertReport{};
+        for (const ConvertReport& part : seen) {
+            report->overflowed |= part.overflowed;
+            report->inexact_int |= part.inexact_int;
+            report->has_nonfinite |= part.has_nonfinite;
+            report->max_finite = std::max(report->max_finite, part.max_finite);
+            report->max_magnitude = std::max(report->max_magnitude, part.max_magnitude);
+        }
+    }
     return buffer;
 }
 

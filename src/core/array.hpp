@@ -5,6 +5,7 @@
 #include "sm_array.h"
 #include "sm/detail/storage.hpp"
 
+#include <functional>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -42,6 +43,15 @@ void check_options(const sm_route_options* options);
 // Owned storage whose bytes the caller writes completely before publishing.
 // Comes from the context's buffer cache when a buffer of that capacity is idle.
 BufferPtr allocate(sm_context*, uint64_t bytes);
+
+struct ConvertReport;
+// load_single whose result can be used while it is still being written: the
+// input is taken as `rows` equal rows split into `bands` runs, converted in
+// order, and ready(buffer, n) runs whenever the first n rows are complete, for
+// growing n up to `rows`. Calls come one at a time but on any lane, while the
+// other lanes go on converting, so `ready` should only encode and commit.
+BufferPtr load_single_banded(sm_context*, const sm_array&, const Shape&, ConvertReport*, bool raw_bool, uint64_t rows,
+                             uint32_t bands, const std::function<void(const sm_buffer*, uint64_t)>& ready);
 
 struct ConvertReport {
     bool overflowed = false;     // finite double magnitude >= 0x1.ffffffp127 (rounded to +-inf in float32)

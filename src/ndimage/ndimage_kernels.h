@@ -40,7 +40,7 @@ struct SMNdimageCorrelateParams {
     sm_u32 before;
     sm_u32 mode;
     float cval;
-    sm_u32 reserved;
+    sm_u32 first_y;       // grid row 0 stands for this row (a band of the array)
 };
 
 #ifndef __METAL_VERSION__
@@ -74,7 +74,7 @@ struct SMNdimageMinMax1DParams {
     sm_u32 mode;     // sm_ndimage_mode
     sm_u32 ext_len;  // length + taps - 1 (used by van Herk passes)
     float cval;
-    sm_u32 reserved;
+    sm_u32 first_y;  // grid row 0 stands for this row (a band of the array)
 };
 
 #ifndef __METAL_VERSION__
