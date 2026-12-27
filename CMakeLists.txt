@@ -48,7 +48,10 @@ set(SM_FAMILIES "ndimage;fft;signal;special;linalg;sparse" CACHE STRING
   "Numerical families to build (a subset isolates one family while others are in flux)")
 set(SM_FAMILY_SOURCES)
 set(SM_FAMILY_GPU_SOURCES)
-set(SM_METAL_SOURCES src/kernels/smoke.metal src/core/dense_correlate.metal)
+set(SM_METAL_SOURCES src/kernels/smoke.metal src/kernels/rendezvous.metal src/core/dense_correlate.metal)
+# Kernels that share memory with the CPU while they run need Metal 3.2's
+# coherent(system); the rest stay at 3.1. Both run on macOS 15.
+set(SM_METAL_32_SOURCES src/kernels/rendezvous.metal)
 set(SM_METAL_INCLUDE_DIRS src/kernels src/core)
 foreach(_family IN LISTS SM_FAMILIES)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/${_family}/sources.cmake)
@@ -87,9 +90,13 @@ if(SM_ENABLE_METAL)
     string(REGEX REPLACE "\\.metal$" "" _stem "${_source}")
     string(REPLACE "/" "_" _stem "${_stem}")
     set(_air ${CMAKE_CURRENT_BINARY_DIR}/kernels/${_stem}.air)
+    set(_metal_std metal3.1)
+    if(_source IN_LIST SM_METAL_32_SOURCES)
+      set(_metal_std metal3.2)
+    endif()
     add_custom_command(OUTPUT ${_air}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/kernels
-      COMMAND ${XCRUN} -sdk macosx metal -std=metal3.1 -O2
+      COMMAND ${XCRUN} -sdk macosx metal -std=${_metal_std} -O2
               -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}
               -fno-fast-math -ffp-contract=off -Wall -Wextra
               ${_sm_metal_includes}
@@ -112,7 +119,7 @@ if(SM_ENABLE_METAL)
     DEPENDS ${SM_METALLIB} cmake/EmbedMetallib.cmake
     COMMENT "Embedding scimetal.metallib"
     VERBATIM)
-  target_sources(mscore_obj PRIVATE src/runtime/metal_storage.cpp src/runtime/metal_compute.cpp
+  target_sources(mscore_obj PRIVATE src/runtime/metal_storage.cpp src/runtime/metal_compute.cpp src/runtime/rendezvous.cpp
     src/core/dense_correlate_gpu.cpp ${SM_FAMILY_GPU_SOURCES} ${SM_METALLIB_C})
   # Third-party headers: their pedantic warnings are not ours.
   target_include_directories(mscore_obj SYSTEM PRIVATE "${SM_METAL_CPP_DIR}")
