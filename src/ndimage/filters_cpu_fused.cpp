@@ -525,6 +525,8 @@ void Lane::across_only(int64_t y0, int64_t y1) {
     const int64_t inner_begin = std::min(columns, up8(before));
     const int64_t inner_end =
         columns - after > inner_begin ? inner_begin + ((columns - after - inner_begin) & ~int64_t{7}) : inner_begin;
+    const int64_t segment = tune("LF_SEGMENT", 512), ahead = static_cast<int64_t>(tune("LF_LINE_PF", 16)) << 10;
+    const uint8_t* const source_end = source_row(st_.layout.rows);
     for (int64_t y = y0; y < y1; ++y) {
         const uint8_t* row = source_row(y);
         const auto extended = [&](int64_t from, int64_t to) {
@@ -538,9 +540,13 @@ void Lane::across_only(int64_t y0, int64_t y1) {
             continue;
         }
         extended(0, inner_begin);
-        last_line(chain, reinterpret_cast<const double*>(row) + (inner_begin - before), target_at(y, inner_begin),
-                  inner_end - inner_begin, 0, 0);
-        finish(target_at(y, inner_begin), inner_end - inner_begin, 0);
+        for (int64_t from = inner_begin; from < inner_end; from += segment) {
+            const int64_t to = std::min(inner_end, from + segment);
+            const uint8_t* next = row + static_cast<size_t>(from) * sizeof(double) + ahead;
+            if (ahead && next + (to - from) * 8 < source_end) prefetch(next, static_cast<size_t>(to - from) * sizeof(double));
+            last_line(chain, reinterpret_cast<const double*>(row) + (from - before), target_at(y, from), to - from, 0, 0);
+            finish(target_at(y, from), to - from, 0);
+        }
         extended(inner_end, columns);
     }
 }
