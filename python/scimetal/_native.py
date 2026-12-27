@@ -308,21 +308,21 @@ def to_numpy(result: ArrayResult) -> np.ndarray:
         raise
 
 
-_route_options: dict[tuple[str, str], RouteOptions] = {}
+_route_options: dict[tuple[str, str], bytes] = {}
 _ARRAY_SIZE = ctypes.sizeof(Array)
 _INFO_SIZE = ctypes.sizeof(RouteInfo)
 _DTYPE_NAMES = {code: dtype.name for code, dtype in _NUMPY_DTYPES.items()}
 
 
 def route_options() -> RouteOptions:
-    """Routing for the current precision and device policy."""
+    """Routing for the current precision and device policy; the caller's own copy, free to change."""
     key = _config.get_device(), _config.get_precision()
-    options = _route_options.get(key)       # the core only reads it, so calls can share one
+    options = _route_options.get(key)
     if options is None:
-        options = _route_options[key] = RouteOptions(
+        options = _route_options[key] = bytes(RouteOptions(
             struct_size=ctypes.sizeof(RouteOptions), abi_version=SM_ARRAY_ABI_VERSION,
-            execution=_EXECUTIONS[key[0]], precision=_PRECISIONS[key[1]])
-    return options
+            execution=_EXECUTIONS[key[0]], precision=_PRECISIONS[key[1]]))
+    return RouteOptions.from_buffer_copy(options)
 
 
 def new_route_info() -> RouteInfo:

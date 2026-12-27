@@ -5,6 +5,7 @@ import scipy.ndimage
 
 import scimetal
 import scimetal.ndimage as ndimage
+from scimetal import _native
 
 
 @pytest.mark.parametrize("dtype", ["f4", "f8", "u1", "i2", "?", "c8"])
@@ -93,3 +94,10 @@ def test_repeated_arrays_are_read_in_place_and_stay_ordinary(monkeypatch):
     key = id(x)
     del x
     assert key not in _adopt._seen
+
+
+def test_route_options_are_private_to_a_call():
+    first = _native.route_options()
+    before = first.execution
+    first.execution = _native.SM_EXECUTION_CPU if before != _native.SM_EXECUTION_CPU else _native.SM_EXECUTION_GPU
+    assert _native.route_options().execution == before
