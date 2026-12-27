@@ -61,6 +61,12 @@ class FftConvOptions(ctypes.Structure):
     ]
 
 
+class SosGrid(ctypes.Structure):
+    _fields_ = [("struct_size", ctypes.c_uint32), ("abi_version", ctypes.c_uint32), ("points", ctypes.c_uint64),
+                ("values", ctypes.c_void_p), ("step", ctypes.c_double), ("sample_rate", ctypes.c_double),
+                ("reserved", ctypes.c_uint64 * 2)]
+
+
 _lock = threading.Lock()
 _declared = False
 
@@ -112,6 +118,12 @@ def library() -> ctypes.CDLL:
                         ctypes.c_void_p, ctypes.POINTER(_native.Array), ctypes.POINTER(_native.Array),
                         ctypes.POINTER(_native.RouteOptions), ctypes.POINTER(_native.ArrayResult),
                         ctypes.POINTER(_native.RouteInfo),
+                    ]
+                if hasattr(lib, "sm_signal_sos_sweep"):
+                    lib.sm_signal_sos_sweep.argtypes = [
+                        ctypes.c_void_p, ctypes.POINTER(_native.Array), ctypes.POINTER(SosGrid),
+                        ctypes.POINTER(_native.RouteOptions), ctypes.POINTER(_native.ArrayResult),
+                        ctypes.POINTER(_native.ArrayResult), ctypes.POINTER(_native.RouteInfo),
                     ]
                 _declared = True
     return lib
@@ -237,3 +249,27 @@ def freqz_sos(sos: np.ndarray, phase: np.ndarray) -> np.ndarray:
     response = _native.to_numpy(result)
     _native.record_route("signal.freqz_sos", info)
     return response
+
+
+def sos_sweep(sos: np.ndarray, points: int, values: np.ndarray | None, step: float, sample_rate: float, *,
+              execution: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Frequencies and response of a cascade; ``values`` is a contiguous grid of the dtype of ``sos`` or None."""
+    entry = getattr(library(), "sm_signal_sos_sweep", None)
+    if entry is None:
+        raise _native.NotAccelerated("the native library lacks the SOS sweep")
+    sections, held = _native.as_native(sos)
+    grid = SosGrid(struct_size=ctypes.sizeof(SosGrid), abi_version=SM_SIGNAL_ABI_VERSION, points=points,
+                   values=None if values is None else values.ctypes.data, step=step, sample_rate=sample_rate)
+    opts = _native.route_options()
+    if execution is not None:
+        opts.execution = execution
+    w, h, info = _native.ArrayResult(), _native.ArrayResult(), _native.new_route_info()
+    try:
+        _native.check(entry(_native.context(), ctypes.byref(sections), ctypes.byref(grid), ctypes.byref(opts),
+                            ctypes.byref(w), ctypes.byref(h), ctypes.byref(info)))
+    except (ValueError, MemoryError) as refusal:
+        raise _native.NotAccelerated(f"the native SOS sweep refused the call: {refusal}") from None
+    del held
+    frequencies, response = _native.to_numpy(w), _native.to_numpy(h)
+    _native.record_route("signal.freqz_sos", info)
+    return frequencies, response
