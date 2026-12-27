@@ -1,5 +1,6 @@
 #pragma once
 #include "sm/detail/backend.hpp"
+#include "sm/detail/lane_pool.hpp"
 
 #include <algorithm>
 #include <array>
@@ -107,8 +108,9 @@ inline void run_lanes(unsigned lanes, F&& fn) {
     };
 #ifdef __APPLE__
     using Step = decltype(safe_step);
-    dispatch_apply_f(lanes, static_cast<dispatch_queue_t>(nullptr), &safe_step,
-                     [](void* ctx, size_t i) noexcept { (*static_cast<Step*>(ctx))(static_cast<unsigned>(i)); });
+    const LanePool::Step step = [](void* ctx, size_t i) noexcept { (*static_cast<Step*>(ctx))(static_cast<unsigned>(i)); };
+    if (!LanePool::run(lanes, hardware_lanes() - 1, &safe_step, step))
+        dispatch_apply_f(lanes, static_cast<dispatch_queue_t>(nullptr), &safe_step, step);
 #else
     std::array<std::jthread, max_lanes - 1> threads;
     for (unsigned i = 1; i < lanes; ++i) threads[i - 1] = std::jthread([&safe_step, i]() noexcept { safe_step(i); });
