@@ -69,6 +69,12 @@ inline bool use_sliding_rank(const RankPlan& plan) noexcept {
 BufferPtr run_cpu_dense_minmax(sm_context*, const DenseMinMaxPlan&, const void* input);
 BufferPtr run_cpu_rank(sm_context*, const RankPlan&, const void* input);
 
+// Vectorized rank engine (rank_simd.cpp). Returns false for windows it leaves to the scalar one.
+bool run_cpu_rank_network(const RankPlan&, const void* input, void* output);
+
+// Converts n results to the output dtype like SciPy's dense filters, at element `at` of `output`.
+void store_dense_row(uint32_t out_dtype, void* output, uint64_t at, const double* values, size_t n) noexcept;
+
 // GPU engines (Metal single precision, one command buffer per call).
 bool gpu_supports_dense_minmax(const DenseMinMaxPlan&) noexcept;
 bool gpu_supports_rank(const RankPlan&) noexcept;
