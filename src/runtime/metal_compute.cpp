@@ -183,6 +183,32 @@ void warm_pipeline(const char* kernel, const Specialization* specialization) { p
 MTL::ComputePipelineState* resolve_pipeline(const char* kernel, const Specialization* specialization) {
     return pipeline(kernel, specialization);
 }
+std::vector<MTL::ComputePipelineState*> compile_pipelines(const std::string& source,
+                                                          std::initializer_list<const char*> kernels) {
+    auto& state = runtime();
+    AutoreleasePool pool;
+    NS::Error* error = nullptr;
+    MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
+    options->setLanguageVersion(MTL::LanguageVersion3_1);
+    options->setMathMode(MTL::MathModeSafe); // as the embedded library is built
+    MTL::Library* library = state.device->device->newLibrary(NS::String::string(source.c_str(), NS::UTF8StringEncoding),
+                                                             options, &error);
+    options->release();
+    if (!library) throw Error(SM_EBACKEND, "Metal kernel compilation failed: " + describe(error));
+    std::vector<PipelinePtr<MTL::ComputePipelineState>> built;
+    for (const char* name : kernels) {
+        MTL::Function* function = library->newFunction(NS::String::string(name, NS::UTF8StringEncoding));
+        error = nullptr;
+        built.emplace_back(function ? state.device->device->newComputePipelineState(function, &error) : nullptr);
+        if (function) function->release();
+        if (!built.back()) break;
+    }
+    library->release();
+    if (!built.back()) throw Error(SM_EBACKEND, "Metal pipeline creation failed for a compiled kernel: " + describe(error));
+    std::vector<MTL::ComputePipelineState*> out;
+    for (auto& pipeline : built) out.push_back(pipeline.release());
+    return out;
+}
 uint32_t max_threads_per_group(const char* kernel, const Specialization* specialization) {
     return static_cast<uint32_t>(pipeline(kernel, specialization)->maxTotalThreadsPerThreadgroup());
 }
