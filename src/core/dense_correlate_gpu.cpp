@@ -1,13 +1,22 @@
 // GPU engine of the shared dense N-D correlation primitive.
 #include "dense_correlate.hpp"
 #include "dense_correlate_kernels.h"
+#include "dense_tile.hpp"
 #include "device_io.hpp"
+#include "runtime/metal_compute.hpp"
+#include "sm/detail/parallel.hpp"
+#include "sm/detail/trace.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace sm::detail::dense_correlate {
 namespace {
@@ -80,6 +89,50 @@ std::string check_gain_range(const StencilSpec& spec, const TapTable& taps, cons
                    : "mixed-precision dense filter gain overflowed float32; re-routed to CPU";
     }
     return {};
+}
+
+// The report of an 8- or 16-bit integer input, from its type alone.
+array::ConvertReport small_integer_report(uint32_t dtype) {
+    array::ConvertReport report;
+    report.max_finite = dtype == SM_INT8 ? 128.0 : dtype == SM_INT16 ? 32768.0 : dtype == SM_UINT16 ? 65535.0 : 255.0;
+    report.max_magnitude = report.max_finite;
+    return report;
+}
+
+using Ready = std::function<void(const sm_buffer*, uint64_t)>;
+
+// array::load_single_banded for inputs the kernels read in their own type.
+BufferPtr copy_banded(sm_context* ctx, const sm_array& input, const array::Shape& shape, uint64_t rows,
+                      uint32_t bands, const Ready& ready) {
+    const uint64_t bytes = shape.elements * array::dtype_size(input.dtype), row = bytes / rows;
+    BufferPtr buffer = array::allocate(ctx, bytes);
+    uint8_t* const target = mutable_data(buffer.get()); // before the first commit: afterwards it would wait for the GPU
+    const auto* source = static_cast<const uint8_t*>(input.data);
+    constexpr uint64_t chunk_bytes = uint64_t{1} << 18;
+    const uint64_t chunk = std::max<uint64_t>(1, chunk_bytes / std::max<uint64_t>(1, row)); // rows
+    const uint64_t chunks = (rows + chunk - 1) / chunk;
+    std::vector<uint8_t> done(chunks, 0);
+    std::mutex mutex;
+    uint64_t complete = 0, announced = 0; // leading chunks copied; rows passed to ready
+    std::atomic<uint64_t> next{0};
+    parallel::run_lanes(parallel::choose_lanes(bytes, 4 * chunk_bytes), [&](unsigned) {
+        for (;;) {
+            const uint64_t index = next.fetch_add(1, std::memory_order_relaxed);
+            if (index >= chunks) return;
+            const uint64_t begin = index * chunk, end = std::min(rows, begin + chunk);
+            std::memcpy(target + begin * row, source + begin * row, (end - begin) * row);
+            std::lock_guard lock(mutex);
+            done[index] = 1;
+            while (complete < chunks && done[complete]) ++complete;
+            const uint64_t loaded = std::min(rows, complete * chunk);
+            // The next band boundary is at least rows / bands beyond the last one.
+            if (loaded == rows ? announced < rows : loaded >= announced + (rows + bands - 1) / bands) {
+                announced = loaded;
+                ready(buffer.get(), loaded);
+            }
+        }
+    });
+    return buffer;
 }
 
 const char* kernel_for(const StencilSpec& spec) {
@@ -190,8 +243,93 @@ BufferPtr encode_gpu(sm_context* ctx, gpu::Batch& batch, const StencilSpec& spec
     return tap_buf;
 }
 
+namespace {
+// Correlates with the tiled kernels, starting on the leading rows of the
+// output while the rest of the input is still being converted. `raw` inputs
+// are read in their own type; `cast` results are stored in spec.out_dtype by a
+// last dispatch. `overflow_reason` is what check() says about the input.
+BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TilePlan& plan, const sm_array& input, bool raw,
+                    bool cast, uint64_t out_bytes, bool need_report,
+                    const std::function<std::string(const array::ConvertReport&)>& check,
+                    std::string& overflow_reason) {
+    BufferPtr output = array::allocate(ctx, out_bytes), typed;
+    BufferPtr source;
+    std::unique_ptr<gpu::Input> direct; // an earlier result, or integers the GPU expands
+    const uint64_t in_bytes = spec.in_shape.elements * array::dtype_size(input.dtype);
+    if (raw) source = find_owned(ctx, input.data, in_bytes);
+    else if (array::is_small_int(input.dtype) || find_owned(ctx, input.data, in_bytes))
+        direct = std::make_unique<gpu::Input>(ctx, input, spec.in_shape, /*raw_bool=*/true);
+    std::vector<std::unique_ptr<gpu::Batch>> batches; // after the buffers they bind
+    const auto store = [&](gpu::Batch& batch) {
+        if (cast)
+            typed = gpu::encode_store(ctx, batch, output.get(), spec.out_dtype, spec.out_shape.elements, /*dense_safe=*/true);
+    };
+    const auto begin_batch = [&]() -> gpu::Batch& {
+        batches.push_back(std::make_unique<gpu::Batch>(ctx));
+        return *batches.back();
+    };
+
+    // Axis 0 in input rows `in_rows` and output rows `rows`. Output rows whose
+    // window wraps around the top read the far end of the input: `head` of
+    // them are computed last.
+    const uint64_t rows = plan.rows(), step = plan.row_step(), in_rows = spec.in_shape.dims[0];
+    const uint64_t above = static_cast<uint64_t>(std::max<int64_t>(0, -plan.first_row_read()));
+    const uint64_t below = static_cast<uint64_t>(std::max<int64_t>(0, plan.last_row_read()));
+    const uint64_t reach = std::max(above, below);
+    const uint64_t head = spec.mode[0] == Wrap ? std::min(rows, (above + step - 1) / step * step) : 0;
+    static const int band_setting = [] { const char* v = std::getenv("SM_DENSE_BANDS"); return v ? std::atoi(v) : 4; }();
+    const uint32_t bands = static_cast<uint32_t>(band_setting);
+    const bool in_place = source || direct;
+    const bool banded = !in_place && bands > 1 && spec.in_shape.ndim >= 2 && spec.in_shape.elements >= (uint64_t{1} << 20) &&
+                        in_rows >= 8 * bands && in_rows > 2 * uint64_t{bands} * reach;
+
+    array::ConvertReport report;
+    if (banded) {
+        uint64_t next = head;
+        const Ready ready = [&](const sm_buffer* buffer, uint64_t loaded) {
+            const bool last = loaded == in_rows;
+            uint64_t end = rows;
+            if (!last) end = std::min<uint64_t>(rows, loaded - std::min(loaded, below)) / step * step;
+            if (end <= next && !last) return;
+            gpu::Batch& batch = begin_batch();
+            plan.encode(batch, buffer, output.get(), next, end);
+            if (last) {
+                plan.encode(batch, buffer, output.get(), 0, head);
+                store(batch);
+            }
+            next = std::max(next, end);
+            batch.commit();
+        };
+        source = raw ? copy_banded(ctx, input, spec.in_shape, in_rows, bands, ready)
+                     : array::load_single_banded(ctx, input, spec.in_shape, need_report ? &report : nullptr,
+                                                 /*raw_bool=*/true, in_rows, bands, ready);
+    } else if (in_place) {
+    } else if (raw) {
+        source = copy_banded(ctx, input, spec.in_shape, in_rows, 1, [](const sm_buffer*, uint64_t) {});
+    } else {
+        source = array::load_single(ctx, input, spec.in_shape, need_report ? &report : nullptr, /*raw_bool=*/true);
+    }
+    trace_mark("loaded");
+
+    if (!raw && !direct) overflow_reason = check(report);
+    if (!overflow_reason.empty()) return output; // the batches wait before it goes
+    if (!banded) {
+        gpu::Batch& batch = begin_batch();
+        if (direct) direct->encode(batch);
+        plan.encode(batch, direct ? direct->get() : source.get(), output.get(), 0, rows);
+        store(batch);
+        if (direct) overflow_reason = direct->run(batch, check);
+        else batch.commit();
+    }
+    for (auto& batch : batches) batch->wait();
+    trace_mark("waited");
+    return cast ? std::move(typed) : std::move(output);
+}
+} // namespace
+
 BufferPtr run_gpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps,
                   const sm_array& input, bool allow_cpu_fallback, std::string& overflow_reason) {
+    trace_mark("enter");
     overflow_reason = check_parameters_range(spec, taps);
     if (!overflow_reason.empty()) {
         if (!allow_cpu_fallback) {
@@ -205,8 +343,6 @@ BufferPtr run_gpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps
     const bool need_report = (spec.in_dtype != SM_FLOAT32 && spec.in_dtype != SM_COMPLEX64);
     const bool need_gain_check =
         need_report || output_is_double || needs_post_cast || spec.cpu_accum == AccumMode::Double;
-    gpu::doorbell();
-    const gpu::Input single_in(ctx, input, spec.in_shape, /*raw_bool=*/true);
 
     StencilSpec gpu_spec = spec;
     if (needs_post_cast) gpu_spec.out_dtype = SM_FLOAT32;
@@ -219,28 +355,54 @@ BufferPtr run_gpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps
         sm_checked_mul(spec.out_shape.elements, array::dtype_size(spec.out_dtype), &final_out_bytes) != SM_OK)
         throw Error(SM_EOVERFLOW, "dense_correlate: output byte size overflows");
 
-    GpuOperationScope operation(ctx, true);
-    BufferPtr output = array::allocate(ctx, gpu_out_bytes), tap_buf, typed_out;
-    gpu::Batch batch(ctx);
-    single_in.encode(batch);
-    tap_buf = encode_gpu(ctx, batch, gpu_spec, taps, single_in.get(), output.get());
-    if (needs_post_cast)
-        typed_out = gpu::encode_store(ctx, batch, output.get(), spec.out_dtype, spec.out_shape.elements, /*dense_safe=*/true);
+    // The values decide last whether single precision can carry this call. By
+    // then the GPU may be at work on it: a refused result is dropped.
     bool bad_input = false;
-    overflow_reason = single_in.run(batch, [&](const array::ConvertReport& values) -> std::string {
+    const auto check = [&](const array::ConvertReport& values) -> std::string {
         if (!need_gain_check) return {};
         const char* error = values.filter_input_range_error();
         bad_input = error != nullptr;
         return error ? error : check_gain_range(spec, taps, values);
-    });
-    if (!overflow_reason.empty()) {
+    };
+    const auto refused = [&]() {
         if (!allow_cpu_fallback) {
             throw Error(SM_ENOTSUP, bad_input
                                         ? overflow_reason
                                         : "values exceed single-precision range; forced GPU cannot fall back to CPU");
         }
         return BufferPtr{};
+    };
+
+    GpuOperationScope operation(ctx, true);
+    gpu::doorbell();
+    {
+        // The tiled kernels read and write small integers directly; the largest
+        // value of the type stands in for the largest one present.
+        const uint32_t own_type = tile_source_type(spec.in_dtype);
+        const bool raw = own_type != SM_TILE_TYPES && own_type != SM_TILE_F32 &&
+                         check_gain_range(spec, taps, small_integer_report(spec.in_dtype)).empty();
+        const uint32_t target = tile_target_type(spec.out_dtype);
+        const TilePlan plan(ctx, spec, taps, raw ? own_type : SM_TILE_F32,
+                            target == SM_TILE_TYPES ? SM_TILE_F32 : target);
+        if (plan.valid()) {
+            BufferPtr output = run_tiled(ctx, spec, plan, input, raw, target == SM_TILE_TYPES,
+                                         target == SM_TILE_TYPES ? gpu_out_bytes : final_out_bytes, need_gain_check, check,
+                                         overflow_reason);
+            if (!overflow_reason.empty()) return refused();
+            operation.complete();
+            return output;
+        }
     }
+
+    const gpu::Input single_in(ctx, input, spec.in_shape, /*raw_bool=*/true);
+    BufferPtr output = array::allocate(ctx, gpu_out_bytes), tap_buf, typed_out;
+    gpu::Batch batch(ctx);
+    single_in.encode(batch);
+    tap_buf = encode_gpu(ctx, batch, gpu_spec, taps, single_in.get(), output.get());
+    if (needs_post_cast)
+        typed_out = gpu::encode_store(ctx, batch, output.get(), spec.out_dtype, spec.out_shape.elements, /*dense_safe=*/true);
+    overflow_reason = single_in.run(batch, check);
+    if (!overflow_reason.empty()) return refused();
     operation.complete();
     return needs_post_cast ? std::move(typed_out) : std::move(output);
 }
