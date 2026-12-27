@@ -22,11 +22,13 @@ struct Params { // mirrored in the kernel text; three axes, slowest first
     int32_t last[3];   // the array's last tile: tiles beyond it move back onto it
     int32_t row;       // the input's strides
     int32_t plane;
+    uint32_t negative_zero; // whether the input may contain -0
+    uint32_t unused;
 };
-static_assert(sizeof(Params) == 56 && sizeof(Params) % 8 == 0);
+static_assert(sizeof(Params) == 64);
 
 // Kernel `filter`. Buffers: 0 Params, 1 the input, 2 the output, 3 a word set
-// to 1 when zeros of both signs met in a tile with a zero result.
+// to 1 when -0 occurs in a tile with a zero result.
 std::string kernel_source(const Program&, Value, Store);
 
 } // namespace sm::detail::ndimage::tiles

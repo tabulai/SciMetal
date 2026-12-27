@@ -15,6 +15,8 @@ struct Params {
     int last[3];
     int row;
     int plane;
+    uint negative_zero;
+    uint unused;
 };
 // Signed integers in the order of the numbers, -0 (as -1) just below +0; and back.
 static inline int key(int bits) { return bits ^ ((bits >> 31) & 0x7FFFFFFF); }
@@ -152,7 +154,7 @@ std::string kernel_source(const Program& program, Value value, Store store) {
     // Of zeros with different signs the general kernels return whichever their
     // order of comparisons leaves: report a tile where that can matter.
     if (value == Value::Float32)
-        text << "    if (zero) {\n        bool negative = false;\n        for (int i = 0; i < " << program.box[0]
+        text << "    if (zero && p.negative_zero != 0u) {\n        bool negative = false;\n        for (int i = 0; i < " << program.box[0]
              << "; ++i)\n            for (int j = 0; j < " << program.box[1] << "; ++j)\n                for (int k = 0; k < "
              << program.box[2] << "; ++k) negative |= q[i * p.plane + j * p.row + k] == int(0x80000000u);\n"
              << "        if (negative) atomic_store_explicit(mixed, 1u, memory_order_relaxed);\n    }\n";

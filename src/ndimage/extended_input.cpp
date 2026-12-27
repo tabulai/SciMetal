@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -19,12 +20,6 @@ namespace {
 constexpr uint32_t infinity_bits = 0x7F800000u, least_normal_bits = 0x00800000u;
 constexpr uint32_t max_bands = 16;
 constexpr int64_t long_run = 2048; // values
-
-uint32_t magnitude_bits(float x) noexcept {
-    uint32_t bits;
-    std::memcpy(&bits, &x, sizeof bits);
-    return bits & 0x7FFFFFFFu;
-}
 
 #if defined(__ARM_NEON) && defined(__aarch64__)
 // Pairs of vectors past the caches, as memcpy moves long blocks: neither side
@@ -47,58 +42,84 @@ uint32x4_t narrow(uint32x4_t a, uint32x4_t b) noexcept {
 #define SM_EXTENDED_NEON 1
 #endif
 
-// Copy n values and return the largest magnitude seen, as float32 bits: these
-// order like the numbers, with infinity and then NaN on top.
-template<bool past_caches>
-uint32_t copy_values(const float* in, float* out, int64_t n) noexcept {
-    int64_t i = 0;
-    uint32_t largest = 0;
+// What a run of copied values contained, as float32 bits: these order like the
+// numbers within a sign, with infinity and then NaN on top.
+struct Extent {
+    uint32_t largest = 0;       // magnitude
+    int32_t least = INT32_MAX;  // as a signed integer; INT32_MIN is -0
+    void add(uint32_t bits) noexcept {
+        largest = std::max(largest, bits & 0x7FFFFFFFu);
+        least = std::min(least, static_cast<int32_t>(bits));
+    }
+    void add(const Extent& other) noexcept {
+        largest = std::max(largest, other.largest);
+        least = std::min(least, other.least);
+    }
+};
 #ifdef SM_EXTENDED_NEON
-    uint32x4_t most0 = vdupq_n_u32(0), most1 = most0;
+struct VectorExtent {
+    uint32x4_t twice = vdupq_n_u32(0); // doubling drops the sign and keeps the order
+    int32x4_t least = vdupq_n_s32(INT32_MAX);
+    void add(uint32x4_t bits) noexcept {
+        twice = vmaxq_u32(twice, vshlq_n_u32(bits, 1));
+        least = vminq_s32(least, vreinterpretq_s32_u32(bits));
+    }
+    Extent get() const noexcept { return {vmaxvq_u32(twice) >> 1, vminvq_s32(least)}; }
+};
+#endif
+
+template<bool past_caches>
+Extent copy_values(const float* in, float* out, int64_t n) noexcept {
+    Extent seen;
+    int64_t i = 0;
+#ifdef SM_EXTENDED_NEON
+    VectorExtent low, high;
     for (; i + 16 <= n; i += 16) {
         uint32x4_t a, b, c, d;
         load_pair(in + i, a, b);
         load_pair(in + i + 8, c, d);
         store_pair<past_caches>(out + i, a, b);
         store_pair<past_caches>(out + i + 8, c, d);
-        // Doubling drops the sign and keeps the order.
-        most0 = vmaxq_u32(most0, vmaxq_u32(vshlq_n_u32(a, 1), vshlq_n_u32(b, 1)));
-        most1 = vmaxq_u32(most1, vmaxq_u32(vshlq_n_u32(c, 1), vshlq_n_u32(d, 1)));
+        low.add(a);
+        high.add(b);
+        low.add(c);
+        high.add(d);
     }
-    largest = vmaxvq_u32(vmaxq_u32(most0, most1)) >> 1;
+    seen = low.get();
+    seen.add(high.get());
 #endif
     for (; i < n; ++i) {
         out[i] = in[i];
-        largest = std::max(largest, magnitude_bits(in[i]));
+        seen.add(std::bit_cast<uint32_t>(in[i]));
     }
-    return largest;
+    return seen;
 }
 template<bool past_caches>
-uint32_t copy_values(const double* in, float* out, int64_t n) noexcept {
+Extent copy_values(const double* in, float* out, int64_t n) noexcept {
+    Extent seen;
     int64_t i = 0;
-    uint32_t largest = 0;
 #ifdef SM_EXTENDED_NEON
-    uint32x4_t most0 = vdupq_n_u32(0), most1 = most0;
+    VectorExtent low, high;
     for (; i + 8 <= n; i += 8) {
         uint32x4_t a, b, c, d;
         load_pair(in + i, a, b);
         load_pair(in + i + 4, c, d);
-        const uint32x4_t low = narrow(a, b), high = narrow(c, d);
-        store_pair<past_caches>(out + i, low, high);
-        most0 = vmaxq_u32(most0, vshlq_n_u32(low, 1));
-        most1 = vmaxq_u32(most1, vshlq_n_u32(high, 1));
+        const uint32x4_t first = narrow(a, b), second = narrow(c, d);
+        store_pair<past_caches>(out + i, first, second);
+        low.add(first);
+        high.add(second);
     }
-    largest = vmaxvq_u32(vmaxq_u32(most0, most1)) >> 1;
+    seen = low.get();
+    seen.add(high.get());
 #endif
     for (; i < n; ++i) {
         out[i] = static_cast<float>(in[i]);
-        largest = std::max(largest, magnitude_bits(out[i]));
+        seen.add(std::bit_cast<uint32_t>(out[i]));
     }
-    return largest;
+    return seen;
 }
-
 template<class T>
-uint32_t copy_run(const uint8_t* from, uint8_t* to, int64_t n) noexcept {
+Extent copy_run(const uint8_t* from, uint8_t* to, int64_t n) noexcept {
     const T* const in = reinterpret_cast<const T*>(from);
     float* const out = reinterpret_cast<float*>(to);
     return n >= long_run ? copy_values<true>(in, out, n) : copy_values<false>(in, out, n);
@@ -110,7 +131,7 @@ int64_t reach(int64_t position, int64_t length, uint32_t mode) noexcept {
 }
 
 struct Seen {
-    uint32_t largest = 0;
+    Extent values;
     bool refused = false;
 };
 
@@ -120,16 +141,16 @@ struct Loader {
     uint32_t src_dtype, dst_dtype;
     uint64_t src_width, dst_width;
     const void* cval;
-    uint8_t* target = nullptr;
+    uint8_t* target;
 
     void convert(const uint8_t* from, uint8_t* to, int64_t n, Seen& seen) const {
         if (n <= 0) return;
         if (src_dtype == dst_dtype && dst_dtype != SM_FLOAT32) {
             std::memcpy(to, from, static_cast<size_t>(n) * dst_width);
         } else if (src_dtype == SM_FLOAT32) {
-            seen.largest = std::max(seen.largest, copy_run<float>(from, to, n));
+            seen.values.add(copy_run<float>(from, to, n));
         } else if (src_dtype == SM_FLOAT64) {
-            seen.largest = std::max(seen.largest, copy_run<double>(from, to, n));
+            seen.values.add(copy_run<double>(from, to, n));
         } else {
             array::ConvertReport report;
             array::convert(from, src_dtype, to, dst_dtype, static_cast<uint64_t>(n), &report);
@@ -175,17 +196,15 @@ struct Loader {
 
 } // namespace
 
-ExtendedInput load_extended(sm_context* context, const sm_array& input, const ExtendedLayout& layout, bool native,
-                            const void* cval, uint32_t bands,
-                            const std::function<void(const sm_buffer*, int64_t)>& ready) {
+bool load_extended(const sm_array& input, const ExtendedLayout& layout, bool native, const void* cval, sm_buffer* target,
+                   uint32_t bands, const std::function<void(int64_t, bool)>& ready) {
     // As in SciPy, the bytes of a bool array are numbers.
     const uint32_t src_dtype = input.dtype == SM_BOOL ? uint32_t{SM_UINT8} : input.dtype;
     const uint32_t dst_dtype = native ? src_dtype : uint32_t{SM_FLOAT32};
-    Loader loader{input, layout, src_dtype, dst_dtype, array::dtype_size(src_dtype), array::dtype_size(dst_dtype), cval};
+    // The address is taken before the first commit: afterwards that would wait for the GPU.
+    const Loader loader{input, layout, src_dtype, dst_dtype, array::dtype_size(src_dtype), array::dtype_size(dst_dtype),
+                        cval, mutable_data(target)};
     const int64_t elements = layout.elements();
-    ExtendedInput out;
-    out.buffer = array::allocate(context, static_cast<uint64_t>(elements) * loader.dst_width);
-    loader.target = mutable_data(out.buffer.get()); // before the first commit: afterwards it would wait for the GPU
 
     const int slow = layout.dims[0] > 1 ? 0 : 1;
     const int64_t slices = layout.length(slow), slice = elements / slices;
@@ -201,42 +220,62 @@ ExtendedInput load_extended(sm_context* context, const sm_array& input, const Ex
         first_chunk[band + 1] = first_chunk[band] + chunks;
         left[band].store(chunks, std::memory_order_relaxed);
     }
+    // Of float64 values an infinity may be a number out of range.
+    const uint32_t most = src_dtype == SM_FLOAT64 ? infinity_bits - 1 : infinity_bits;
     std::array<Seen, parallel::max_lanes> seen{};
     std::atomic<int64_t> next{0};
+    std::atomic<bool> negative_zero{false}, stop{false};
+    if (dst_dtype == SM_FLOAT32 && layout.mode == SM_NDIMAGE_CONSTANT) {
+        uint32_t bits;
+        std::memcpy(&bits, cval, sizeof bits);
+        negative_zero = bits == 0x80000000u;
+    }
     std::mutex ready_mutex;
     uint32_t announced = 0;
-    std::atomic<bool> failed{false};
     parallel::run_lanes(parallel::choose_lanes(static_cast<uint64_t>(elements)), [&](unsigned lane) {
         Seen mine;
-        for (uint32_t band = 0; !failed.load(std::memory_order_relaxed);) {
+        for (uint32_t band = 0; !stop.load(std::memory_order_relaxed);) {
             const int64_t index = next.fetch_add(1, std::memory_order_relaxed);
             if (index >= first_chunk[bands]) break;
             while (index >= first_chunk[band + 1]) ++band;
             const int64_t begin = band_begin(band) * slice + (index - first_chunk[band]) * chunk;
             loader.run(begin, std::min(begin + chunk, band_begin(band + 1) * slice), mine);
+            if (mine.values.least == INT32_MIN) negative_zero.store(true, std::memory_order_relaxed);
+            if (mine.refused || mine.values.largest > most) stop.store(true, std::memory_order_relaxed);
             if (left[band].fetch_sub(1, std::memory_order_acq_rel) != 1) continue;
             std::lock_guard lock(ready_mutex);
             uint32_t complete = announced;
             while (complete < bands && left[complete].load(std::memory_order_acquire) == 0) ++complete;
-            if (complete == announced) continue;
+            if (complete == announced || stop.load(std::memory_order_relaxed)) continue;
             announced = complete;
             try {
-                ready(out.buffer.get(), band_begin(complete));
+                ready(band_begin(complete), negative_zero.load(std::memory_order_relaxed));
             } catch (...) {
-                failed.store(true, std::memory_order_relaxed);
+                stop.store(true, std::memory_order_relaxed);
                 throw;
             }
         }
         seen[lane] = mine;
     });
-    uint32_t largest = 0;
+    Extent all;
+    bool refused = false;
     for (const Seen& mine : seen) {
-        largest = std::max(largest, mine.largest);
-        out.ordinary &= !mine.refused;
+        all.add(mine.values);
+        refused |= mine.refused;
     }
-    if (src_dtype == SM_FLOAT32 || src_dtype == SM_FLOAT64)
-        out.ordinary &= largest > least_normal_bits && largest < infinity_bits;
-    return out;
+    if (src_dtype != SM_FLOAT32 && src_dtype != SM_FLOAT64) return !refused;
+    if (all.largest > least_normal_bits) return all.largest <= most;
+    if (all.largest != 0 || src_dtype == SM_FLOAT32) return all.largest == 0;
+    // A zero may be a float64 number too small.
+    const double* const values = static_cast<const double*>(input.data);
+    std::atomic<bool> zeros{true};
+    parallel::parallel_for(static_cast<uint64_t>(layout.dims[0] * layout.dims[1] * layout.dims[2]), 1 << 16,
+                           [&](unsigned, uint64_t begin, uint64_t end) {
+                               bool none = true;
+                               for (uint64_t i = begin; i < end; ++i) none &= values[i] == 0.0;
+                               if (!none) zeros.store(false, std::memory_order_relaxed);
+                           });
+    return zeros.load(std::memory_order_relaxed);
 }
 
 } // namespace sm::detail::ndimage
