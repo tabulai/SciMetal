@@ -33,7 +33,7 @@ public:
 private:
     Impl* impl_ = nullptr;
     friend BufferPtr allocate_reserved(sm_context*, Reservation&, uint64_t, Fill);
-    friend BufferPtr wrap_immutable(sm_context*, const void*, uint64_t, const void*, uint64_t, std::shared_ptr<void>);
+    friend BufferPtr wrap_immutable(sm_context*, const void*, uint64_t, const void*, uint64_t, std::shared_ptr<void>, bool);
 };
 
 uint64_t padded_capacity(uint64_t logical, sm_context* context = nullptr);
@@ -51,8 +51,10 @@ bool binds_at_offset(const sm_buffer*);
 // Only entire VM pages within the producer's witnessed immutable allocation
 // may be exposed to Metal. The logical view can start at an interior byte.
 BufferPtr wrap_immutable(sm_context*, const void* bytes, uint64_t length, const void* owner_base,
-                         uint64_t owner_size, std::shared_ptr<void> producer);
-// The live owned Metal storage of this context that holds [data, data + bytes),
+                         uint64_t owner_size, std::shared_ptr<void> producer, bool adopt = false);
+// A caller's malloc block as a buffer that find_owned finds (see sm_buffer_adopt).
+BufferPtr adopt_host(sm_context*, const void* data, uint64_t bytes);
+// The live owned or adopted Metal storage of this context that holds [data, data + bytes),
 // as a new reference to exactly that range, or null. A call whose input is an
 // earlier result, or a part of one, can then bind it in place. The range must
 // start on a 16-byte boundary.

@@ -188,6 +188,19 @@ RawAllocation allocate_metal(uint64_t capacity) {
     return {owner, host, owner->buffer, owner->device->registry_id, capacity, nullptr, 0, nullptr};
 }
 
+void map_for_gpu(void* metal) {
+    AutoreleasePool pool;
+    static MTL::CommandQueue* const queue = shared_device()->device->newCommandQueue();
+    static MTL::Buffer* const sink = shared_device()->device->newBuffer(NS::UInteger(256), MTL::ResourceStorageModePrivate);
+    if (MTL::CommandBuffer* command = queue && sink ? queue->commandBuffer() : nullptr) {
+        MTL::BlitCommandEncoder* encoder = command->blitCommandEncoder();
+        encoder->copyFromBuffer(static_cast<MTL::Buffer*>(metal), 0, sink, 0, 16);
+        encoder->endEncoding();
+        command->commit();
+        command->waitUntilCompleted();
+    }
+}
+
 RawAllocation allocate_ready_metal(uint64_t capacity) {
     RawAllocation raw = allocate_metal(capacity);
     // Two threads: a fresh buffer is one VM object, whose lock more would only
@@ -198,16 +211,7 @@ RawAllocation allocate_ready_metal(uint64_t capacity) {
         const Range& r = *static_cast<Range*>(context);
         for (uint64_t i = half ? r.pages / 2 : 0; i < (half ? r.pages : r.pages / 2); ++i) r.host[i * page] = 0;
     });
-    // Using a few bytes on the GPU maps the whole buffer for it.
-    AutoreleasePool pool;
-    static MTL::CommandQueue* queue = shared_device()->device->newCommandQueue();
-    if (MTL::CommandBuffer* command = queue ? queue->commandBuffer() : nullptr) {
-        MTL::BlitCommandEncoder* encoder = command->blitCommandEncoder();
-        encoder->fillBuffer(static_cast<MTL::Buffer*>(raw.metal), NS::Range::Make(0, 16), 0);
-        encoder->endEncoding();
-        command->commit();
-        command->waitUntilCompleted();
-    }
+    map_for_gpu(raw.metal);
     return raw;
 }
 

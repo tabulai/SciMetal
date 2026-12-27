@@ -65,3 +65,22 @@ def test_size_warning_is_raised_once_for_small_inputs():
     with pytest.warns(UserWarning, match="ignoring size") as caught:
         ndimage.minimum_filter(x, size=3, footprint=np.eye(3, dtype=bool))
     assert len([w for w in caught if "ignoring size" in str(w.message)]) == 1
+
+
+def test_repeated_arrays_are_read_in_place_and_stay_ordinary():
+    from scimetal import _adopt, _native
+    if not (_adopt.ENABLED and _native.has_metal()):
+        pytest.skip("needs Metal")
+    import time
+    x = np.random.default_rng(3).random((1500, 1500), "f4")
+    want = ndimage.median_filter(x.copy(), 3)
+    for _ in range(3):
+        np.testing.assert_array_equal(ndimage.median_filter(x, 3), want)
+        time.sleep(0.02)
+    assert _adopt._seen[id(x)].handle is not None
+    x[100:200] = 7          # written in place: the next call must see it
+    np.testing.assert_array_equal(ndimage.median_filter(x, 3), ndimage.median_filter(x.copy(), 3))
+    np.testing.assert_array_equal(ndimage.median_filter(x[5:], 3), ndimage.median_filter(x[5:].copy(), 3))
+    key = id(x)
+    del x
+    assert key not in _adopt._seen

@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 #include <dispatch/dispatch.h>
+#include <malloc/malloc.h>
 #include <unistd.h>
 
 namespace {
@@ -204,7 +205,7 @@ struct Allocation {
     std::shared_ptr<ArenaSlab> arena_slab;
     uint64_t arena_offset = 0, arena_slice_bytes = 0;
     std::unique_ptr<ForeignHold> foreign;
-    bool owned = false, charged = false, host_readable = true;
+    bool owned = false, adopted = false, charged = false, host_readable = true;
 
     mutable std::mutex sync_mutex;
     std::atomic<bool> host_ready{true};
@@ -229,7 +230,10 @@ struct Allocation {
             if (entry != state->allocations.end() && entry->second.generation == generation)
                 state->allocations.erase(entry);
             erase_live_metal(*state, metal, this);
-            if (owned && metal && !arena_slab) state->owned_hosts.erase(reinterpret_cast<uintptr_t>(host));
+            if ((owned || adopted) && metal && !arena_slab) {
+                const auto entry = state->owned_hosts.find(reinterpret_cast<uintptr_t>(host));
+                if (entry != state->owned_hosts.end() && entry->second == this) state->owned_hosts.erase(entry);
+            }
             if (arena_slab) {
                 if (--arena_slab->active_slices == 0) {
                     state->owned -= arena_slab->raw.capacity;
@@ -714,7 +718,7 @@ void register_native(State& state, const std::shared_ptr<Allocation>& allocation
     }
     state.allocations.insert_or_assign(allocation->key, Entry{allocation, allocation->generation});
     insert_live_metal(state, allocation->metal, allocation.get());
-    if (allocation->owned && allocation->metal && !allocation->arena_slab)
+    if ((allocation->owned || allocation->adopted) && allocation->metal && !allocation->arena_slab)
         state.owned_hosts.insert_or_assign(reinterpret_cast<uintptr_t>(allocation->host), allocation.get());
 }
 
@@ -1055,11 +1059,11 @@ bool is_scratch_slice(const sm_buffer* buffer) {
 }
 bool binds_at_offset(const sm_buffer* buffer) {
     check_buffer(buffer);
-    return buffer->allocation->owned;
+    return buffer->allocation->owned || buffer->allocation->adopted;
 }
 
 BufferPtr wrap_immutable(sm_context* context, const void* bytes, uint64_t length, const void* owner_base,
-                         uint64_t owner_size, std::shared_ptr<void> producer) {
+                         uint64_t owner_size, std::shared_ptr<void> producer, bool adopt) {
     if (storage_kind(context) != SM_BUFFER_METAL || !bytes || !length || !owner_base || !producer)
         throw Error(SM_ENOTSUP, "no-copy import requires Metal and an immutable buffer owner");
     const auto page_size = sysconf(_SC_PAGESIZE);
@@ -1083,6 +1087,11 @@ BufferPtr wrap_immutable(sm_context* context, const void* bytes, uint64_t length
     allocation->host = allocation->raw.host;
     allocation->metal = allocation->raw.metal;
     allocation->identity = {allocation.get(), export_retain, export_release};
+    if (adopt) {
+        allocation->adopted = true;
+        allocation->owned_logical_bytes = first - base + length;
+        map_for_gpu(allocation->metal);
+    }
     BufferPtr buffer(new sm_buffer(allocation, first - base, length));
     auto& state = *context->state;
     {
@@ -1096,6 +1105,14 @@ BufferPtr wrap_immutable(sm_context* context, const void* bytes, uint64_t length
     }
     return buffer;
 }
+BufferPtr adopt_host(sm_context* context, const void* data, uint64_t bytes) {
+    check_context(context);
+    // What lies between the array's end and the page's belongs to its block too.
+    const uint64_t block = data ? malloc_size(data) : 0;
+    if (!bytes || block < bytes) throw Error(SM_ENOTSUP, "only whole malloc blocks can be adopted");
+    return wrap_immutable(context, data, bytes, data, block, std::make_shared<char>(), true);
+}
+
 BufferPtr find_owned(sm_context* context, const void* data, uint64_t bytes) {
     check_context(context);
     const auto first = reinterpret_cast<uintptr_t>(data);
@@ -1645,6 +1662,12 @@ sm_status sm_buffer_slice(const sm_buffer* buffer, uint64_t offset, uint64_t len
         if (checked_add(offset, length) > buffer->size) throw Error(SM_EINVAL, "slice exceeds logical bounds");
         auto result = std::make_unique<sm_buffer>(buffer->allocation, checked_add(buffer->offset, offset), length);
         *out = result.release();
+    });
+}
+sm_status sm_buffer_adopt(sm_context* context, const void* data, uint64_t bytes, sm_buffer** out) {
+    return sm::detail::api(context, [&] {
+        if (!data || !bytes || !out) throw Error(SM_EINVAL, "invalid adoption arguments");
+        *out = sm::detail::adopt_host(context, data, bytes).release();
     });
 }
 sm_status sm_buffer_import(sm_context* context, const sm_buffer_view* source, sm_copy_policy policy, sm_import_result* out) {

@@ -17,7 +17,7 @@ import threading
 
 import numpy as np
 
-from . import _config
+from . import _adopt, _config
 from ._dispatch import NotAccelerated, Route, record, warn_precision_once
 
 _CPU_COUNT = os.cpu_count() or 1
@@ -130,6 +130,7 @@ def library() -> ctypes.CDLL:
                 lib.sm_status_message.restype = ctypes.c_char_p
                 lib.sm_buffer_release.argtypes = [ctypes.c_void_p]
                 lib.sm_buffer_release.restype = None
+                lib.sm_buffer_adopt.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, c_void_pp]
                 lib.sm_buffer_data.argtypes = [ctypes.c_void_p, c_void_pp, ctypes.POINTER(ctypes.c_uint64)]
                 lib.sm_array_astype.argtypes = [ctypes.c_void_p, ctypes.POINTER(Array), ctypes.c_uint32,
                                                 ctypes.POINTER(ArrayResult)]
@@ -201,6 +202,11 @@ def context() -> int:
         return handle.value
 
 
+def owns_context() -> bool:
+    """Whether this process has a native context of its own."""
+    return _context_state is not None and _context_state[1] == os.getpid()
+
+
 def check(status: int) -> None:
     """Raise for a failed native call; unsupported requests fall through to SciPy."""
     if status == SM_OK:
@@ -251,8 +257,10 @@ def as_native(array: np.ndarray) -> tuple[Array, np.ndarray]:
         if held.dtype != array.dtype or not 1 <= held.ndim <= SM_MAX_NDIM:
             raise NotAccelerated("array could not be normalized to native C-contiguous aligned storage")
     shape = held.shape
-    descriptor = Array(_ARRAY_SIZE, SM_ARRAY_ABI_VERSION, held.__array_interface__["data"][0], code, len(shape),
-                       shape)
+    data = held.__array_interface__["data"][0]
+    if _adopt.ENABLED and held is array and held.nbytes >= _adopt.MIN_BYTES:
+        _adopt.note(held, data)
+    descriptor = Array(_ARRAY_SIZE, SM_ARRAY_ABI_VERSION, data, code, len(shape), shape)
     return descriptor, held
 
 
