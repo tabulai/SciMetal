@@ -7,6 +7,7 @@
 // the widened result directly, so no pass ever reads a float64 and no separate
 // conversion pass runs (probes/README.md, rules 1 and 2).
 #include "filters.hpp"
+#include "minmax_tiles.hpp"
 #include "ndimage_kernels.h"
 #include "core/device_io.hpp"
 #include "sm/detail/trace.hpp"
@@ -337,6 +338,10 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
     const uint32_t out_dtype = plan.out_dtype ? plan.out_dtype : plan.dtype;
     const bool direct_f64_store = out_dtype == SM_FLOAT64;
     const bool needs_post_cast = array::is_int_or_bool(out_dtype);
+    if (const auto tiles = plan_minmax_tiles(plan)) {
+        const auto refuse = [&](const array::ConvertReport& report) { return check_gain_range(plan, report, input_is_double); };
+        return run_minmax_tiles(context, *tiles, input, refuse, allow_cpu_fallback, overflow_reason);
+    }
 
     GpuOperationScope operation(context, true);
     gpu::doorbell();
@@ -517,6 +522,12 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
     const bool input_is_double = plan.in_dtype == SM_FLOAT64;
     const bool direct_f64_store = plan.out_dtype == SM_FLOAT64;
     const bool needs_post_cast = array::is_int_or_bool(plan.out_dtype);
+    if (const auto tiles = plan_minmax_tiles(plan)) {
+        const auto refuse = [&](const array::ConvertReport& report) {
+            return check_composite_gain_range(plan, report, input_is_double);
+        };
+        return run_minmax_tiles(context, *tiles, input, refuse, allow_cpu_fallback, overflow_reason);
+    }
 
     gpu::doorbell();
     const gpu::Input single_in(context, input, plan.shape, /*raw_bool=*/true);
