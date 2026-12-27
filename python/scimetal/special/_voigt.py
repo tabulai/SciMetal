@@ -62,14 +62,14 @@ def voigt_profile(*args, **kwargs):
     elements = math.prod(shape)
     if not 0 < elements <= (1 << 32) - 1:
         raise NotAccelerated("Voigt shape outside the Metal grid")
-    _native.decline_small(elements, 16384)
+    # One pair of widths is cheap to prepare; otherwise the GPU round trip has to pay.
+    fixed_widths = math.prod(shapes[1]) == 1 == math.prod(shapes[2])
+    _native.decline_small(elements, 512 if fixed_widths else 16384)
     if np.geterr() != _default_numpy_errors or any(
         value != ("raise" if key == "memory" else "ignore") for key, value in special.geterr().items()
     ):
         raise NotAccelerated("SciPy handles the requested floating-point error mode")
     entry = _entry()
-    if not _native.has_metal():
-        raise NotAccelerated("Voigt acceleration requires a Metal build")
     # Keep the source buffers alive until the synchronous native call finishes.
     packed = [_native.as_native(np.atleast_1d(np.asarray(a, dtype=_float32))) for a in args]
     result = _native.ArrayResult()

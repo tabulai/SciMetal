@@ -118,6 +118,30 @@ sm_status sm_signal_fftconvolve(sm_context* context, const sm_array* in1, const 
 sm_status sm_signal_freqz_sos(sm_context* context, const sm_array* sos, const sm_array* phase,
                               const sm_route_options* options, sm_array_result* out, sm_route_info* info);
 
+/* The frequencies of a response sweep: `points` values in the dtype of the
+ * sections, in the caller's units of `sample_rate`, or, when `values` is null,
+ * the even grid i * step in radians. */
+typedef struct sm_sos_grid {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint64_t points;
+    const void* values;
+    double step;
+    double sample_rate;
+    uint64_t reserved[2];
+} sm_sos_grid;
+
+/* scipy.signal.freqz_sos for float32 or float64 sections (1..128, 6): the
+ * reported frequencies (same dtype) and the complex response (complex64 or
+ * complex128). The CPU engine performs NumPy's own sequence of rounded
+ * operations, so its results equal SciPy's on the NumPy builds it was written
+ * against (2.x arm64 wheels); callers compare a sample before relying on it.
+ * SM_EXECUTION_GPU selects the single-precision kernel of sm_signal_freqz_sos
+ * with its guards. Non-finite responses decline with SM_ENOTSUP. */
+sm_status sm_signal_sos_sweep(sm_context* context, const sm_array* sos, const sm_sos_grid* grid,
+                              const sm_route_options* options, sm_array_result* frequencies,
+                              sm_array_result* response, sm_route_info* info);
+
 sm_status sm_signal_choose_conv_method(sm_context* context, uint32_t dtype1, uint32_t ndim1, const uint64_t* shape1,
                                        uint32_t dtype2, uint32_t ndim2, const uint64_t* shape2, uint32_t mode,
                                        uint32_t host_threads, const sm_route_options* route_options,

@@ -5,7 +5,7 @@ import functools
 import math
 
 import numpy as np
-from scipy.signal import freqz, savgol_coeffs, savgol_filter as _scipy_savgol
+from scipy.signal import freqz, freqz_sos as _scipy_freqz_sos, savgol_coeffs, savgol_filter as _scipy_savgol
 
 from .. import _config, _native
 from .._dispatch import NotAccelerated, accelerated
@@ -109,14 +109,50 @@ def savgol_filter(x, window_length, polyorder, deriv=0, delta=1.0, axis=-1,
 _DELAY = np.array([0, 1], dtype=np.float32)
 _UNIT_DENOMINATOR = np.array([1, 0, 0], dtype=np.float32)
 
+_DEFAULT_ERRSTATE = {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
+
+
+def _native_sweep(sos, worN, whole, fs, execution=None):
+    """The response by the native sweep, which builds SciPy's frequency grid itself."""
+    if type(worN) is np.ndarray:
+        with np.errstate(over="ignore"):    # an infinite frequency makes the sweep decline
+            values = np.ascontiguousarray(worN, dtype=sos.dtype)
+        return _native_signal.sos_sweep(sos, values.size, values, 0.0, fs, execution=execution)
+    step = (2 * math.pi if whole else math.pi) / int(worN)
+    return _native_signal.sos_sweep(sos, int(worN), None, step, fs, execution=execution)
+
+
+@functools.cache
+def _sweep_reproduces_scipy(dtype: str) -> bool:
+    """Whether the native sweep returns the bits of the installed SciPy, NumPy, and C library.
+
+    The sweep repeats NumPy's sequence of rounded operations. Another build of
+    any of the three could fuse or order them differently, which changes some
+    of the bits of almost every response, so a sample settles it.
+    """
+    rng = np.random.default_rng(1181)
+    radius, angle = rng.uniform(0.3, 0.999, 5), rng.uniform(0, np.pi, 5)
+    sections = rng.standard_normal((5, 6))
+    sections[:, 3:] = np.column_stack((np.ones(5), -2 * radius * np.cos(angle), radius**2))
+    sections[0, 2] = sections[0, 5] = 0.0
+    sections = sections.astype(dtype)
+    try:
+        for worN, whole, fs in ((770, False, 2 * np.pi), (1021, True, 48000.0),
+                                (rng.uniform(-9, 9, 1500).astype(dtype), False, 3.7)):
+            native = _native_sweep(sections, worN, whole, fs, _native.SM_EXECUTION_CPU)
+            for ours, reference in zip(native, _scipy_freqz_sos(sections, worN, whole, fs)):
+                if ours.dtype != reference.dtype or ours.tobytes() != reference.tobytes():
+                    return False
+    except NotAccelerated:
+        return False
+    return True
+
 
 @accelerated("signal.freqz_sos")
 def freqz_sos(sos, worN=512, whole=False, fs=2*np.pi):
-    if _config.get_precision() == "strict" or _config.get_device() == "cpu" or not _native.has_metal():
-        raise NotAccelerated("the SOS response kernel requires Metal and fast or refined precision")
-    if (type(sos) is not np.ndarray or sos.dtype != np.float32 or sos.ndim != 2 or
+    if (type(sos) is not np.ndarray or sos.dtype not in (np.float32, np.float64) or sos.ndim != 2 or
             sos.shape[1] != 6 or not 1 <= sos.shape[0] <= 128):
-        raise NotAccelerated("the Metal response accepts 1–128 real float32 biquads")
+        raise NotAccelerated("the native response accepts 1–128 real float32 or float64 biquads")
     if type(whole) not in (bool, np.bool_) or not _ordinary_real(fs):
         raise NotAccelerated("unsupported frequency grid options")
     if isinstance(worN, (int, np.integer)) and not isinstance(worN, (bool, np.bool_)):
@@ -124,18 +160,26 @@ def freqz_sos(sos, worN=512, whole=False, fs=2*np.pi):
     elif type(worN) is np.ndarray and worN.ndim == 1 and worN.dtype in (np.float32, np.float64):
         frequencies = worN.size
     else:
-        raise NotAccelerated("the Metal response requires an integer or one-dimensional real frequency grid")
+        raise NotAccelerated("the native response requires an integer or one-dimensional real frequency grid")
     if not 0 < frequencies <= np.iinfo(np.uint32).max:
         raise NotAccelerated("empty or oversized frequency grid")
-    if _config.get_device() == "auto":
-        _native.decline_small(frequencies * sos.shape[0], 1 << 15)
-    if (fs <= 0 or
-            np.geterr() != {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}):
+    if fs <= 0 or np.geterr() != _DEFAULT_ERRSTATE:
         raise NotAccelerated("exceptional frequency scale or floating-point settings use SciPy")
+    fs, device = float(fs), _config.get_device()
+    exact = _sweep_reproduces_scipy(sos.dtype.char)
+    if device != "gpu" and exact:
+        return _native_sweep(sos, worN, whole, fs)
+    if (sos.dtype != np.float32 or device == "cpu" or _config.get_precision() == "strict" or
+            not _native.has_metal()):
+        raise NotAccelerated("the Metal response takes float32 sections in fast or refined precision")
     if not np.all(sos[:, 3] == 1) or not np.isfinite(sos).all():
         raise NotAccelerated("SOS denominator normalization and finite coefficients are required")
     if type(worN) is np.ndarray and not np.isfinite(worN).all():
         raise NotAccelerated("nonfinite frequencies use SciPy")
+    if exact:
+        return _native_sweep(sos, worN, whole, fs)
+    if device == "auto":
+        _native.decline_small(frequencies * sos.shape[0], 1 << 15)
     w, phase = freqz(_DELAY, _UNIT_DENOMINATOR, worN=worN, whole=whole, fs=fs)
     if phase.dtype != np.complex64:
         raise NotAccelerated("this SciPy frequency grid needs double-precision evaluation")
