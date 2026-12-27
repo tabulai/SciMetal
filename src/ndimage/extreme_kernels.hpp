@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 
 namespace sm::detail::ndimage::extreme {
 
@@ -75,6 +76,82 @@ template<class T, bool Max> struct Kernels {
             std::copy_n(in + i, more, some + 1);
             reduces[more + 1](some, out, n);
             i += more;
+        }
+    }
+
+    // The extreme of in[i][x] + add[i] over i, and of out[x] unless this is the first part.
+    template<int Count, bool First> static void reduce_sums(const T* const* in, const T* add, T* out, size_t n) noexcept {
+        if (n < L::count) {
+            T padded[Count][L::count] = {}, result[L::count] = {};
+            const T* rows[Count];
+            for (int i = 0; i < Count; ++i) {
+                std::memcpy(padded[i], in[i], n * sizeof(T));
+                rows[i] = padded[i];
+            }
+            if (!First) std::memcpy(result, out, n * sizeof(T));
+            reduce_sums<Count, First>(rows, add, result, L::count);
+            std::memcpy(out, result, n * sizeof(T));
+            return;
+        }
+        const T* p[Count];
+        V a[Count];
+        for (int i = 0; i < Count; ++i) p[i] = in[i], a[i] = L::splat(add[i]);
+        sweep(n, [&](size_t x) __attribute__((always_inline)) {
+            V v[Count];
+            for (int i = 0; i < Count; ++i) v[i] = L::add(L::load(p[i] + x), a[i]);
+            for (int left = Count; left > 1; left = (left + 1) / 2) {
+                for (int i = 0; i < left / 2; ++i) v[i] = best(v[2 * i], v[2 * i + 1]);
+                if (left % 2) v[left / 2] = v[left - 1];
+            }
+            L::store(out + x, First ? v[0] : best(v[0], L::load(out + x)));
+        });
+    }
+    using ReduceSums = void (*)(const T* const*, const T*, T*, size_t) noexcept;
+    template<bool First> static constexpr std::array<ReduceSums, max_inputs + 1> sums{
+        nullptr, &reduce_sums<1, First>, &reduce_sums<2, First>, &reduce_sums<3, First>, &reduce_sums<4, First>,
+        &reduce_sums<5, First>, &reduce_sums<6, First>, &reduce_sums<7, First>, &reduce_sums<8, First>};
+    static void reduce_all_sums(const T* const* in, const T* add, size_t count, T* out, size_t n, bool first) noexcept {
+        for (size_t i = 0; i < count; i += max_inputs, first = false) {
+            const size_t some = std::min<size_t>(count - i, max_inputs);
+            (first ? sums<true> : sums<false>)[some](in + i, add + i, out, n);
+        }
+    }
+
+    // The value that changes no extreme.
+    static constexpr T neutral() noexcept {
+        if constexpr (std::numeric_limits<T>::has_infinity)
+            return Max ? -std::numeric_limits<T>::infinity() : std::numeric_limits<T>::infinity();
+        else return Max ? std::numeric_limits<T>::min() : std::numeric_limits<T>::max();
+    }
+    // Within every group of N samples, sample j becomes the extreme of the
+    // samples whose bit is set in members[j] and of extra[j]. n is a multiple of N.
+    template<int N> static void mix(T* row, size_t n, const uint8_t* members, const T* extra) noexcept {
+        V more[N];
+        T masks[N][N];
+        for (int j = 0; j < N; ++j) {
+            more[j] = L::splat(extra[j]);
+            for (int k = 0; k < N; ++k) std::memset(&masks[j][k], members[j] >> k & 1 ? 0xff : 0, sizeof(T));
+        }
+        V keep[N][N];
+        for (int j = 0; j < N; ++j)
+            for (int k = 0; k < N; ++k) keep[j][k] = L::splat(masks[j][k]);
+        const V none = L::splat(neutral());
+        const auto group = [&](T* p) __attribute__((always_inline)) {
+            V v[N], out[N];
+            simd::Interleaved<N>::load(p, v);
+            for (int j = 0; j < N; ++j) {
+                out[j] = more[j];
+                for (int k = 0; k < N; ++k) out[j] = best(out[j], L::select(keep[j][k], v[k], none));
+            }
+            simd::Interleaved<N>::store(p, out);
+        };
+        size_t x = 0;
+        for (; x + N * L::count <= n; x += N * L::count) group(row + x);
+        if (x < n) {
+            T rest[N * L::count] = {};
+            std::memcpy(rest, row + x, (n - x) * sizeof(T));
+            group(rest);
+            std::memcpy(row + x, rest, (n - x) * sizeof(T));
         }
     }
 

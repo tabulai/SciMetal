@@ -369,6 +369,7 @@ BufferPtr run_cpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan,
     BufferPtr result = array::allocate(context, bytes);
     if (!plan.shape.elements) return result;
     void* out_ptr = mutable_data(result.get());
+    if (run_cpu_dense_rows(plan, input, out_ptr)) return result;
     switch (plan.in_dtype) {
     case SM_FLOAT64: dispatch_dense_minmax_in<double>(plan, input, out_ptr); break;
     case SM_FLOAT32: dispatch_dense_minmax_in<float>(plan, input, out_ptr); break;

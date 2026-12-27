@@ -12,6 +12,10 @@
 
 namespace sm::detail::ndimage::simd {
 
+template<class V> SM_SIMD_INLINE V select_bits(V mask, V x, V y) noexcept {
+    return (V)vbslq_u8((uint8x16_t)mask, (uint8x16_t)x, (uint8x16_t)y);
+}
+
 template<class T> struct Lanes;
 // Floating-point min and max are FMIN and FMAX: a NaN operand gives NaN, and
 // -0.0 orders below +0.0.
@@ -24,6 +28,7 @@ template<class T> struct Lanes;
         static SM_SIMD_INLINE V splat(T x) noexcept { return vdupq_n_##S(x); }                          \
         static SM_SIMD_INLINE V min(V a, V b) noexcept { return vminq_##S(a, b); }                      \
         static SM_SIMD_INLINE V max(V a, V b) noexcept { return vmaxq_##S(a, b); }                      \
+        static SM_SIMD_INLINE V add(V a, V b) noexcept { return vaddq_##S(a, b); } /* integers wrap */  \
         static SM_SIMD_INLINE V uzp1(V a, V b) noexcept { return vuzp1q_##S(a, b); }                    \
         static SM_SIMD_INLINE V uzp2(V a, V b) noexcept { return vuzp2q_##S(a, b); }                    \
         static SM_SIMD_INLINE V zip1(V a, V b) noexcept { return vzip1q_##S(a, b); }                    \
@@ -31,6 +36,8 @@ template<class T> struct Lanes;
         /* a > b ? x : y, a < b ? x : y */                                                              \
         static SM_SIMD_INLINE V pick_gt(V a, V b, V x, V y) noexcept { return vbslq_##S(vcgtq_##S(a, b), x, y); } \
         static SM_SIMD_INLINE V pick_lt(V a, V b, V x, V y) noexcept { return vbslq_##S(vcltq_##S(a, b), x, y); } \
+        /* x where the bits of mask are set, else y */                                                  \
+        static SM_SIMD_INLINE V select(V mask, V x, V y) noexcept { return select_bits(mask, x, y); }   \
     };
 SM_DEFINE_LANES(uint8_t, uint8x16_t, 16, u8)
 SM_DEFINE_LANES(int8_t, int8x16_t, 16, s8)
@@ -51,10 +58,38 @@ SM_DEFINE_LANES(double, float64x2_t, 2, f64)
         static SM_SIMD_INLINE V splat(T x) noexcept { return vdupq_n_##S(x); }                          \
         static SM_SIMD_INLINE V min(V a, V b) noexcept { return vbslq_##S(vcltq_##S(a, b), a, b); }     \
         static SM_SIMD_INLINE V max(V a, V b) noexcept { return vbslq_##S(vcgtq_##S(a, b), a, b); }     \
+        static SM_SIMD_INLINE V add(V a, V b) noexcept { return vaddq_##S(a, b); }                      \
+        static SM_SIMD_INLINE V select(V mask, V x, V y) noexcept { return select_bits(mask, x, y); }   \
     };
 SM_DEFINE_LANES(int64_t, int64x2_t, s64)
 SM_DEFINE_LANES(uint64_t, uint64x2_t, u64)
 #undef SM_DEFINE_LANES
+
+// Loads and stores of N interleaved sequences, N from 2 to 4.
+template<int N> struct Interleaved;
+#define SM_DEFINE_INTERLEAVED(N, T, S)                                                                  \
+    static SM_SIMD_INLINE void load(const T* p, typename Lanes<T>::V* v) noexcept {                     \
+        const auto all = vld##N##q_##S(p);                                                              \
+        for (int i = 0; i < N; ++i) v[i] = all.val[i];                                                  \
+    }                                                                                                   \
+    static SM_SIMD_INLINE void store(T* p, const typename Lanes<T>::V* v) noexcept {                    \
+        decltype(vld##N##q_##S(p)) all;                                                                 \
+        for (int i = 0; i < N; ++i) all.val[i] = v[i];                                                  \
+        vst##N##q_##S(p, all);                                                                          \
+    }
+#define SM_DEFINE_INTERLEAVED_TYPES(N)                                                                  \
+    template<> struct Interleaved<N> {                                                                  \
+        SM_DEFINE_INTERLEAVED(N, uint8_t, u8) SM_DEFINE_INTERLEAVED(N, int8_t, s8)                      \
+        SM_DEFINE_INTERLEAVED(N, uint16_t, u16) SM_DEFINE_INTERLEAVED(N, int16_t, s16)                  \
+        SM_DEFINE_INTERLEAVED(N, uint32_t, u32) SM_DEFINE_INTERLEAVED(N, int32_t, s32)                  \
+        SM_DEFINE_INTERLEAVED(N, uint64_t, u64) SM_DEFINE_INTERLEAVED(N, int64_t, s64)                  \
+        SM_DEFINE_INTERLEAVED(N, float, f32) SM_DEFINE_INTERLEAVED(N, double, f64)                      \
+    };
+SM_DEFINE_INTERLEAVED_TYPES(2)
+SM_DEFINE_INTERLEAVED_TYPES(3)
+SM_DEFINE_INTERLEAVED_TYPES(4)
+#undef SM_DEFINE_INTERLEAVED_TYPES
+#undef SM_DEFINE_INTERLEAVED
 
 // True when every one of the n values is a nonzero number: no NaN, no zero of either sign.
 inline bool all_nonzero_numbers(const float* p, size_t n) noexcept {
