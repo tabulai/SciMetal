@@ -122,6 +122,12 @@ struct Loader {
     const void* cval;
     uint8_t* target = nullptr;
 
+    Loader(const sm_array& array, const ExtendedLayout& extended, bool native, const void* constant_value)
+        : input(array), layout(extended),
+          src_dtype(array.dtype == SM_BOOL ? uint32_t{SM_UINT8} : array.dtype), // as in SciPy, bool bytes are numbers
+          dst_dtype(native ? src_dtype : uint32_t{SM_FLOAT32}), src_width(array::dtype_size(src_dtype)),
+          dst_width(array::dtype_size(dst_dtype)), cval(constant_value) {}
+
     void convert(const uint8_t* from, uint8_t* to, int64_t n, Seen& seen) const {
         if (n <= 0) return;
         if (src_dtype == dst_dtype && dst_dtype != SM_FLOAT32) {
@@ -144,17 +150,17 @@ struct Loader {
             const int64_t row = begin / row_length, column = begin - row * row_length;
             const int64_t stop = std::min(row_length, column + end - begin);
             uint8_t* const out = target + static_cast<uint64_t>(row * row_length) * dst_width;
-            const int64_t z = reach(row / rows + layout.start[0], layout.dims[0], layout.mode);
-            const int64_t y = reach(row % rows + layout.start[1], layout.dims[1], layout.mode);
+            const int64_t z = reach(row / rows + layout.position(0), layout.dims[0], layout.mode);
+            const int64_t y = reach(row % rows + layout.position(1), layout.dims[1], layout.mode);
             if (z < 0 || y < 0) {
                 constant(out, column, stop);
             } else {
                 const uint8_t* const line = static_cast<const uint8_t*>(input.data) +
                                             static_cast<uint64_t>((z * layout.dims[1] + y) * width) * src_width;
-                const int64_t from = std::clamp(-layout.start[2], column, stop);
-                const int64_t to = std::clamp(width - layout.start[2], from, stop);
+                const int64_t from = std::clamp(-layout.position(2), column, stop);
+                const int64_t to = std::clamp(width - layout.position(2), from, stop);
                 edge(line, out, column, from, seen);
-                convert(line + static_cast<uint64_t>(from + layout.start[2]) * src_width,
+                convert(line + static_cast<uint64_t>(from + layout.position(2)) * src_width,
                         out + static_cast<uint64_t>(from) * dst_width, to - from, seen);
                 edge(line, out, to, stop, seen);
             }
@@ -166,7 +172,7 @@ struct Loader {
     }
     void edge(const uint8_t* line, uint8_t* out, int64_t from, int64_t to, Seen& seen) const {
         for (int64_t i = from; i < to; ++i) {
-            const int64_t x = reach(i + layout.start[2], layout.dims[2], layout.mode);
+            const int64_t x = reach(i + layout.position(2), layout.dims[2], layout.mode);
             if (x < 0) constant(out, i, i + 1);
             else convert(line + static_cast<uint64_t>(x) * src_width, out + static_cast<uint64_t>(i) * dst_width, 1, seen);
         }
@@ -175,13 +181,35 @@ struct Loader {
 
 } // namespace
 
+BufferPtr load_boxes(sm_context* context, const sm_array& input, const std::vector<ExtendedLayout>& boxes, bool native,
+                     const void* cval) {
+    std::vector<uint64_t> elements{0}, rows{0}; // before each box
+    for (const ExtendedLayout& box : boxes) {
+        elements.push_back(elements.back() + static_cast<uint64_t>(box.elements()));
+        rows.push_back(rows.back() + static_cast<uint64_t>(box.length(0) * box.length(1)));
+    }
+    const uint64_t width = array::dtype_size(native ? input.dtype : uint32_t{SM_FLOAT32});
+    BufferPtr out = array::allocate(context, elements.back() * width);
+    uint8_t* const target = mutable_data(out.get());
+    parallel::parallel_for(rows.back(), 512, [&](unsigned, uint64_t begin, uint64_t end) {
+        Seen unused;
+        for (size_t i = 0; i < boxes.size(); ++i) {
+            const uint64_t from = std::max(begin, rows[i]), to = std::min(end, rows[i + 1]);
+            if (from >= to) continue;
+            Loader loader(input, boxes[i], native, cval);
+            loader.target = target + elements[i] * width;
+            const int64_t row = boxes[i].length(2);
+            loader.run(static_cast<int64_t>(from - rows[i]) * row, static_cast<int64_t>(to - rows[i]) * row, unused);
+        }
+    });
+    return out;
+}
+
 ExtendedInput load_extended(sm_context* context, const sm_array& input, const ExtendedLayout& layout, bool native,
                             const void* cval, uint32_t bands,
                             const std::function<void(const sm_buffer*, int64_t)>& ready) {
-    // As in SciPy, the bytes of a bool array are numbers.
-    const uint32_t src_dtype = input.dtype == SM_BOOL ? uint32_t{SM_UINT8} : input.dtype;
-    const uint32_t dst_dtype = native ? src_dtype : uint32_t{SM_FLOAT32};
-    Loader loader{input, layout, src_dtype, dst_dtype, array::dtype_size(src_dtype), array::dtype_size(dst_dtype), cval};
+    Loader loader(input, layout, native, cval);
+    const uint32_t src_dtype = loader.src_dtype;
     const int64_t elements = layout.elements();
     ExtendedInput out;
     out.buffer = array::allocate(context, static_cast<uint64_t>(elements) * loader.dst_width);

@@ -2,6 +2,7 @@
 // written at run time for the call's footprint, rank and types, compiled on a
 // thread of their own, and kept for the life of the process.
 #include "tile_network_gpu.hpp"
+#include "core/device_io.hpp"
 #include "extended_input.hpp"
 #include "tile_network_metal.hpp"
 #include "runtime/metal_compute.hpp"
@@ -16,6 +17,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -188,6 +190,100 @@ bool describe(const NetworkFilter& filter, Job& job, ExtendedLayout& layout, std
     return true;
 }
 
+void encode(sm_context* context, gpu::Batch& batch, const Kernel& kernel, const Params& params, const sm_buffer* source,
+            const sm_buffer* output, const sm_buffer* mixed) {
+    const uint32_t capacity = static_cast<uint32_t>(kernel.pipeline->maxTotalThreadsPerThreadgroup());
+    uint32_t wide = 16, high = 16;
+    while (wide * high > capacity && high > 1) high /= 2;
+    while (wide * high > capacity && wide > 1) wide /= 2;
+    gpu::Grid grid;
+    grid.threads[0] = wide;
+    grid.threads[1] = high;
+    grid.groups[0] = (params.tiles[2] + wide - 1) / wide;
+    grid.groups[1] = (params.tiles[1] + high - 1) / high;
+    grid.groups[2] = params.tiles[0];
+    const gpu::Binding buffers[] = {gpu::bind(source, context), gpu::bind(output, context), gpu::bind(mixed, context)};
+    batch.dispatch(kernel.pipeline, &params, sizeof params, buffers, 3, grid);
+}
+
+// Runs an input that lies in device memory already, such as an earlier result:
+// windows inside the array read it in place, and only the outputs near its
+// edges need extended copies. False when the values need the general kernels;
+// nothing when the array is too small to have an inside.
+std::optional<bool> run_in_place(sm_context* context, const NetworkFilter& filter, const sm_array& input,
+                                 const BufferPtr& owned, const ExtendedLayout& layout, const Kernel& kernel, bool native,
+                                 const void* constant, const sm_buffer* output, const sm_buffer* mixed) {
+    std::array<int64_t, 3> low{}, high{}; // the outputs whose windows stay inside
+    for (int d = 0; d < 3; ++d) {
+        low[d] = std::max<int64_t>(0, -layout.start[d]);
+        high[d] = layout.dims[d] - std::max<int64_t>(0, layout.start[d] + layout.extent[d] - 1);
+        if (high[d] - low[d] < kernel.tile[d]) return std::nullopt;
+    }
+    std::vector<ExtendedLayout> boxes; // all the others
+    for (int d = 0; d < 3; ++d) {
+        ExtendedLayout box = layout;
+        for (int e = 0; e < 3; ++e) {
+            box.first[e] = e < d ? low[e] : 0;
+            box.count[e] = e < d ? high[e] - low[e] : layout.dims[e];
+        }
+        const int64_t tile = kernel.tile[d];
+        if (low[d] > 0) {
+            box.count[d] = std::max(low[d], tile);
+            boxes.push_back(box);
+        }
+        if (high[d] < layout.dims[d]) {
+            box.count[d] = std::max(layout.dims[d] - high[d], tile);
+            box.first[d] = layout.dims[d] - box.count[d];
+            boxes.push_back(box);
+        }
+    }
+    const auto region = [&](const std::array<int64_t, 3>& first, const std::array<int64_t, 3>& count, int64_t row,
+                            int64_t plane, int64_t base) {
+        Params params{};
+        for (int d = 0; d < 3; ++d) {
+            const int64_t tile = kernel.tile[d];
+            params.dims[d] = static_cast<uint32_t>(layout.dims[d]);
+            params.tiles[d] = static_cast<uint32_t>((count[d] + tile - 1) / tile);
+            params.first[d] = static_cast<int32_t>(first[d]);
+            params.last[d] = static_cast<int32_t>(first[d] + count[d] - tile);
+        }
+        params.row = static_cast<int32_t>(row);
+        params.plane = static_cast<int32_t>(plane);
+        params.base = static_cast<int32_t>(base);
+        return params;
+    };
+
+    std::unique_ptr<gpu::Input> single;
+    if (!native) single = std::make_unique<gpu::Input>(context, input, filter.shape, /*raw_bool=*/true);
+    BufferPtr edges;
+    gpu::Batch inside(context), border(context); // destroyed first: they wait
+    if (single) single->encode(inside);
+    const int64_t row = layout.dims[2], plane = layout.dims[1] * row;
+    encode(context, inside, kernel,
+           region(low, {high[0] - low[0], high[1] - low[1], high[2] - low[2]}, row, plane,
+                  layout.start[0] * plane + layout.start[1] * row + layout.start[2]),
+           single ? single->get() : owned.get(), output, mixed);
+    inside.commit();
+    if (!boxes.empty()) {
+        edges = load_boxes(context, input, boxes, native, constant);
+        int64_t offset = 0;
+        for (const ExtendedLayout& box : boxes) {
+            const int64_t box_row = box.length(2), box_plane = box.length(1) * box_row;
+            encode(context, border, kernel,
+                   region(box.first, box.count, box_row, box_plane,
+                          offset - box.first[0] * box_plane - box.first[1] * box_row - box.first[2]),
+                   edges.get(), output, mixed);
+            offset += box.elements();
+        }
+        border.commit_and_wait();
+    }
+    inside.wait();
+    return !single || single->refusal([](const array::ConvertReport& report) -> std::string {
+        const char* error = report.filter_input_range_error();
+        return error ? error : report.has_nonfinite ? "not finite" : "";
+    }, true).empty();
+}
+
 } // namespace
 
 BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, const sm_array& input) {
@@ -225,6 +321,23 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
     std::memset(mutable_data(mixed.get()), 0, 16);
     trace_mark("allocated");
 
+    int64_t constant = 0; // cval in the type the kernel reads (little-endian)
+    if (native) constant = static_cast<int64_t>(filter.cval);
+    else std::memcpy(&constant, &filter.cval, sizeof filter.cval);
+    const auto finish = [&](bool ordinary) -> BufferPtr {
+        if (!ordinary || *reinterpret_cast<const uint32_t*>(read(mixed.get(), context).data)) return {};
+        if (store != Store::Float32 || filter.out_dtype == SM_FLOAT32) return std::move(output);
+        BufferPtr typed = array::allocate(context, elements * array::dtype_size(filter.out_dtype));
+        array::ndimage_cast_from_float(reinterpret_cast<const float*>(read(output.get(), context).data), filter.out_dtype,
+                                       mutable_data(typed.get()), elements, /*dense_safe=*/true);
+        return typed;
+    };
+    if (native || !array::is_int_or_bool(input.dtype))
+        if (const BufferPtr owned = find_owned(context, input.data, elements * array::dtype_size(input.dtype)))
+            if (const auto ordinary = run_in_place(context, filter, input, owned, layout, *kernel, native, &constant,
+                                                   output.get(), mixed.get()))
+                return finish(*ordinary);
+
     // Tile rows (planes in 3-D) start as soon as their input is there, while
     // the rest is still being loaded.
     const int slow = layout.dims[0] > 1 ? 0 : 1;
@@ -242,40 +355,17 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
         band.first[slow] = static_cast<int32_t>(done * tile);
         band.tiles[slow] = end - done;
         done = end;
-        const uint32_t capacity = static_cast<uint32_t>(kernel->pipeline->maxTotalThreadsPerThreadgroup());
-        uint32_t wide = 16, high = 16;
-        while (wide * high > capacity && high > 1) high /= 2;
-        while (wide * high > capacity && wide > 1) wide /= 2;
-        gpu::Grid grid;
-        grid.threads[0] = wide;
-        grid.threads[1] = high;
-        grid.groups[0] = (band.tiles[2] + wide - 1) / wide;
-        grid.groups[1] = (band.tiles[1] + high - 1) / high;
-        grid.groups[2] = band.tiles[0];
-        const gpu::Binding buffers[] = {gpu::bind(source, context), gpu::bind(output.get(), context),
-                                        gpu::bind(mixed.get(), context)};
         batches.push_back(std::make_unique<gpu::Batch>(context));
-        batches.back()->dispatch(kernel->pipeline, &band, sizeof band, buffers, 3, grid);
+        encode(context, *batches.back(), *kernel, band, source, output.get(), mixed.get());
         batches.back()->commit();
     };
-    int64_t constant = 0; // cval in the type the kernel reads (little-endian)
-    if (native) constant = static_cast<int64_t>(filter.cval);
-    else std::memcpy(&constant, &filter.cval, sizeof filter.cval);
     const ExtendedInput loaded = load_extended(context, input, layout, native, &constant, bands, ready);
     trace_mark("loaded");
     if (loaded.ordinary)
         for (auto& batch : batches) batch->wait();
     trace_mark("waited");
     batches.clear(); // waits
-    if (!loaded.ordinary || *reinterpret_cast<const uint32_t*>(read(mixed.get(), context).data)) return {};
-    if (store == Store::Float32 && filter.out_dtype != SM_FLOAT32) {
-        BufferPtr typed = array::allocate(context, elements * array::dtype_size(filter.out_dtype));
-        array::ndimage_cast_from_float(reinterpret_cast<const float*>(read(output.get(), context).data), filter.out_dtype,
-                                       mutable_data(typed.get()), elements, /*dense_safe=*/true);
-        return typed;
-    }
-    trace_mark("done");
-    return output;
+    return finish(loaded.ordinary);
 }
 
 } // namespace sm::detail::ndimage

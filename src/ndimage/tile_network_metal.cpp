@@ -15,6 +15,8 @@ struct Params {
     int last[3];
     int row;
     int plane;
+    int base;
+    int unused;
 };
 // Signed integers in the order of the numbers, -0 (as -1) just below +0; and back.
 static inline int key(int bits) { return bits ^ ((bits >> 31) & 0x7FFFFFFF); }
@@ -131,7 +133,7 @@ std::string kernel_source(const Program& program, Value value, Store store) {
         text << "    const int " << names[d] << " = min(p.first[" << d << "] + int(g." << names[d] << ") * " << tile[d]
              << ", p.last[" << d << "]);\n";
     text << "    const int W = int(p.dims[2]), S = W * int(p.dims[1]);\n"
-         << "    device const Source* q = src + z * p.plane + y * p.row + x;\n"
+         << "    device const Source* q = src + p.base + z * p.plane + y * p.row + x;\n"
          << "    device Target* out = dst + z * S + y * W + x;\n";
     write_steps(text, program, value);
     if (value == Value::Float32) text << "    bool zero = false;\n";

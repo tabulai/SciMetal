@@ -22,8 +22,10 @@ struct Params { // mirrored in the kernel text; three axes, slowest first
     int32_t last[3];   // the array's last tile: tiles beyond it move back onto it
     int32_t row;       // the input's strides
     int32_t plane;
+    int32_t base;      // where the window of output (0, 0, 0) begins, or would begin
+    int32_t unused;
 };
-static_assert(sizeof(Params) == 56 && sizeof(Params) % 8 == 0);
+static_assert(sizeof(Params) == 64);
 
 // Kernel `filter`. Buffers: 0 Params, 1 the input, 2 the output, 3 a word set
 // to 1 when zeros of both signs met in a tile with a zero result.
