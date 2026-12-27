@@ -353,7 +353,7 @@ MTL::ComputePipelineState* pipeline(uint32_t element, size_t shape, const TileSt
 // from 512 x 512 float64 to 2048 x 2048, more than one costs as much as it saves
 // there; at 4096 x 4096 the exact shares matter less than 5 %.)
 constexpr double early_share[] = {0.05}, streamed_shares[] = {0.15, 0.4, 0.7, 0.9};
-constexpr uint64_t least_banded_bytes = uint64_t{1} << 19, least_streamed_bytes = uint64_t{48} << 20;
+constexpr uint64_t least_banded_bytes = uint64_t{1} << 20, least_streamed_bytes = uint64_t{48} << 20;
 constexpr uint32_t loader_bands = 20;
 
 bool contains_nan(const float* values, uint64_t elements) {
