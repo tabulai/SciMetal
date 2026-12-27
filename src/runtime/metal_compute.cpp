@@ -528,8 +528,8 @@ void Batch::wait(Timing* timing) {
         std::fprintf(stderr, "GPU n=%llu commit>gpuS %.0f gpu %.0f total_wait %.0f us\n",
                      static_cast<unsigned long long>(dispatches_), command_->GPUStartTime() * 1e6 - submitted_ns_ * 1e-3,
                      seconds * 1e6, (waited - submitted_ns_) * 1e-3);
-        std::fprintf(stderr, "T commit %llu\nT gpuS %.0f\nT gpuE %.0f\n", static_cast<unsigned long long>(submitted_ns_),
-                     command_->GPUStartTime() * 1e9, command_->GPUEndTime() * 1e9);
+        std::fprintf(stderr, "T commit %llu\nT kernS %.0f\nT kernE %.0f\nT gpuS %.0f\nT gpuE %.0f\n", static_cast<unsigned long long>(submitted_ns_),
+                     command_->kernelStartTime() * 1e9, command_->kernelEndTime() * 1e9, command_->GPUStartTime() * 1e9, command_->GPUEndTime() * 1e9);
     }
     if (command_->status() != MTL::CommandBufferStatusCompleted)
         throw Error(SM_EBACKEND, "Metal command buffer failed: " + describe(command_->error()));

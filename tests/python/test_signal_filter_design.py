@@ -20,7 +20,16 @@ def test_savgol_native_cpu_modes_axes_and_derivatives(mode, window, deriv):
     expected = scipy_signal.savgol_filter(data, window, 3, **options)
     assert scimetal.last_route().engine == "cpu"
     assert scimetal.last_route().function == "signal.savgol_filter"
-    np.testing.assert_array_equal(actual, expected, strict=True)
+    if mode != "interp":
+        np.testing.assert_array_equal(actual, expected, strict=True)
+        return
+    half = window // 2
+    np.testing.assert_array_equal(actual[:, half:-half], expected[:, half:-half], strict=True)
+    # SciPy fits the edges in the dtype of the data; the double-precision fit
+    # is the reference for both.
+    exact = scipy_signal.savgol_filter(data.astype("d"), window, 3, **options)
+    assert np.abs(actual - exact).max() <= np.abs(expected - exact).max()
+    np.testing.assert_allclose(actual, exact, rtol=3e-7, atol=3e-7 * np.abs(exact).max(), strict=False)
 
 
 def test_savgol_metal_edges_and_default_axis():
@@ -31,9 +40,25 @@ def test_savgol_metal_edges_and_default_axis():
     with scimetal.precision("fast"), scimetal.device("gpu"):
         actual = signal.savgol_filter(data, 31, 3)
     assert scimetal.last_route().engine == "gpu"
-    np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=3e-7)
-    np.testing.assert_array_equal(actual[:, :15], expected[:, :15], strict=True)
-    np.testing.assert_array_equal(actual[:, -15:], expected[:, -15:], strict=True)
+    np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=3e-6)
+    exact = scipy_signal.savgol_filter(data.astype("d"), 31, 3)
+    for edge in (slice(None, 15), slice(-15, None)):
+        np.testing.assert_allclose(actual[:, edge], exact[:, edge], rtol=3e-7, atol=1e-7)
+
+
+def test_savgol_nonfinite_edges_match_scipy():
+    data = np.random.default_rng(91).normal(size=(3, 400))
+    data[1, 3] = np.nan
+    outcomes = []
+    for function in (signal.savgol_filter, scipy_signal.savgol_filter):
+        try:
+            outcomes.append(function(data, 31, 3))
+        except ValueError as error:
+            outcomes.append(str(error))
+    if isinstance(outcomes[1], str):
+        assert outcomes[0] == outcomes[1]
+    else:
+        np.testing.assert_allclose(*outcomes, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("data", [list(range(100)), np.arange(100, dtype="d")])

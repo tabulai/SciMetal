@@ -1,4 +1,5 @@
 #pragma once
+#include "sm/detail/trace.hpp"
 #include "sm/detail/backend.hpp"
 #include <cstdint>
 #include <memory>
@@ -143,6 +144,7 @@ template<class Function> sm_status api(sm_context* context, Function&& function)
     try {
         check_context(context);
         std::forward<Function>(function)();
+        trace_mark("abi_done");
         set_error(context, SM_OK, "");
         return SM_OK;
     } catch (const Error& error) {

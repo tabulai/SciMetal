@@ -372,7 +372,7 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
     static const std::vector<double> schedule = [] {
         std::vector<double> parts;
         const char* text = std::getenv("SM_TILE_BANDS");
-        for (const char* at = text ? text : "0.4,0.7,0.9"; *at;) {
+        for (const char* at = text ? text : "0.3,0.65,0.95"; *at;) {
             char* end = nullptr;
             parts.push_back(std::strtod(at, &end));
             if (end == at) break;
@@ -457,6 +457,9 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
     for (auto& batch : batches) batch->wait();
     trace_mark("waited");
     operation.complete();
+    trace_mark("completed");
+    batches.clear();
+    trace_mark("released");
     return cast ? std::move(typed) : std::move(buffers[result_slot]);
 }
 } // namespace sm::detail::ndimage
