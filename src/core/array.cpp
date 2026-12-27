@@ -720,17 +720,16 @@ BufferPtr load_single(sm_context* context, const sm_array& array, const Shape& s
     return buffer;
 }
 
-BufferPtr load_single_banded(sm_context* context, const sm_array& array, const Shape& shape, ConvertReport* report,
-                             bool raw_bool, uint64_t rows, uint32_t bands,
-                             const std::function<void(const sm_buffer*, uint64_t)>& ready) {
+namespace {
+BufferPtr load_banded(sm_context* context, const sm_array& array, const Shape& shape, uint32_t src_dtype,
+                      uint32_t single, ConvertReport* report, uint64_t rows, uint32_t bands,
+                      const std::function<void(const sm_buffer*, uint64_t)>& ready) {
     constexpr uint32_t max_bands = 64;
-    const uint32_t single = single_of(array.dtype);
     uint64_t bytes = 0;
     if (sm_checked_mul(shape.elements, dtype_size(single), &bytes) != SM_OK)
         throw Error(SM_EOVERFLOW, "single-precision buffer byte size overflows");
     BufferPtr buffer = allocate(context, bytes);
     uint8_t* target = mutable_data(buffer.get()); // before the first commit: afterwards it would wait for the GPU
-    const uint32_t src_dtype = (raw_bool && array.dtype == SM_BOOL) ? SM_UINT8 : array.dtype;
     const auto* source = static_cast<const uint8_t*>(array.data);
     const uint64_t row = shape.elements / rows, src_width = dtype_size(src_dtype), dst_width = dtype_size(single);
     bands = static_cast<uint32_t>(std::clamp<uint64_t>(bands, 1, std::min<uint64_t>(rows, max_bands)));
@@ -793,6 +792,20 @@ BufferPtr load_single_banded(sm_context* context, const sm_array& array, const S
         }
     }
     return buffer;
+}
+} // namespace
+
+BufferPtr load_single_banded(sm_context* context, const sm_array& array, const Shape& shape, ConvertReport* report,
+                             bool raw_bool, uint64_t rows, uint32_t bands,
+                             const std::function<void(const sm_buffer*, uint64_t)>& ready) {
+    return load_banded(context, array, shape, raw_bool && array.dtype == SM_BOOL ? uint32_t{SM_UINT8} : array.dtype,
+                       single_of(array.dtype), report, rows, bands, ready);
+}
+
+BufferPtr load_native_banded(sm_context* context, const sm_array& array, const Shape& shape, uint64_t rows,
+                             uint32_t bands, const std::function<void(const sm_buffer*, uint64_t)>& ready) {
+    const uint32_t dtype = array.dtype == SM_BOOL ? uint32_t{SM_UINT8} : array.dtype;
+    return load_banded(context, array, shape, dtype, dtype, nullptr, rows, bands, ready);
 }
 
 void check_route_info(const sm_route_info* info) {
