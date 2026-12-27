@@ -94,6 +94,17 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
     }
 }
 
+// Keeps the low 32 bits; false if some value needs more.
+template<class Wide, class Narrow>
+bool narrow_integers(const Wide* __restrict__ in, Narrow* __restrict__ out, uint64_t count) {
+    Wide lost = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        out[i] = static_cast<Narrow>(in[i]);
+        lost |= in[i] ^ static_cast<Wide>(out[i]);
+    }
+    return lost == 0;
+}
+
 void convert_int_or_bool_to_float32(const void* src, uint32_t src_dtype, float* dst, uint64_t elements,
                                     ConvertReport* report) {
     LaneStats lane_stats[parallel::max_lanes] = {};
@@ -666,6 +677,18 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
         return;
     }
 
+    if ((src_dtype == SM_INT64 && dst_dtype == SM_INT32) || (src_dtype == SM_UINT64 && dst_dtype == SM_UINT32)) {
+        std::atomic<bool> lost{false};
+        parallel::parallel_for(elements, min_scalars_per_lane, [&](unsigned, uint64_t begin, uint64_t end) {
+            const bool fits = src_dtype == SM_INT64
+                ? narrow_integers(static_cast<const int64_t*>(src) + begin, static_cast<int32_t*>(dst) + begin, end - begin)
+                : narrow_integers(static_cast<const uint64_t*>(src) + begin, static_cast<uint32_t*>(dst) + begin, end - begin);
+            if (!fits) lost.store(true, std::memory_order_relaxed);
+        });
+        if (report) report->inexact_int = lost.load(std::memory_order_relaxed);
+        return;
+    }
+
     // Remaining pair: int/bool -> int/bool via 64-bit integer chunks (exact for int64/uint64).
     parallel::parallel_for(elements, min_scalars_per_lane, [&](unsigned, uint64_t begin, uint64_t end) {
         constexpr uint64_t chunk_elems = 1024;
@@ -805,10 +828,11 @@ BufferPtr load_single_banded(sm_context* context, const sm_array& array, const S
                        single_of(array.dtype), report, rows, bands, ready);
 }
 
-BufferPtr load_native_banded(sm_context* context, const sm_array& array, const Shape& shape, uint64_t rows,
-                             uint32_t bands, const std::function<void(const sm_buffer*, uint64_t)>& ready) {
-    const uint32_t dtype = array.dtype == SM_BOOL ? uint32_t{SM_UINT8} : array.dtype;
-    return load_banded(context, array, shape, dtype, dtype, nullptr, rows, bands, ready);
+BufferPtr load_integer_banded(sm_context* context, const sm_array& array, const Shape& shape, uint32_t dtype,
+                              ConvertReport* report, uint64_t rows, uint32_t bands,
+                              const std::function<void(const sm_buffer*, uint64_t)>& ready) {
+    return load_banded(context, array, shape, array.dtype == SM_BOOL ? uint32_t{SM_UINT8} : array.dtype, dtype, report,
+                       rows, bands, ready);
 }
 
 void check_route_info(const sm_route_info* info) {

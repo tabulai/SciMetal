@@ -376,7 +376,8 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
     }
     if (tiles) {
         const auto refuse = [&](const array::ConvertReport& report) { return check_gain_range(plan, report, input_is_double); };
-        return run_minmax_tiles(context, *tiles, input, refuse, allow_cpu_fallback, overflow_reason);
+        BufferPtr result = run_minmax_tiles(context, *tiles, input, refuse, allow_cpu_fallback, overflow_reason);
+        if (result || !overflow_reason.empty()) return result;
     }
 
     GpuOperationScope operation(context, true);
@@ -570,7 +571,8 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
         const auto refuse = [&](const array::ConvertReport& report) {
             return check_composite_gain_range(plan, report, input_is_double);
         };
-        return run_minmax_tiles(context, *tiles, input, refuse, allow_cpu_fallback, overflow_reason);
+        BufferPtr result = run_minmax_tiles(context, *tiles, input, refuse, allow_cpu_fallback, overflow_reason);
+        if (result || !overflow_reason.empty()) return result;
     }
 
     gpu::doorbell();
