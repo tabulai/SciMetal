@@ -527,7 +527,7 @@ void Batch::commit(Timing* timing) {
     const uint64_t entered = timing ? uptime_ns() : 0;
     AutoreleasePool pool;
     std::lock_guard submit_lock(state.submit_mutex);
-    command_ = state.queue->commandBufferWithUnretainedReferences();
+    command_ = retained_ ? state.queue->commandBuffer() : state.queue->commandBufferWithUnretainedReferences();
     if (!command_) throw Error(SM_EBACKEND, "Metal command buffer creation failed");
     command_->retain();
     prepared_ = encode_batch(nullptr, 0);
@@ -563,6 +563,36 @@ void Batch::wait(Timing* timing) {
     if (timing) {
         timing->gpu_ns = gpu_ns;
         timing->host_wait_ns = waited - submitted_ns_;
+        timing->complete_ns = uptime_ns() - waited;
+    }
+}
+void Batch::wait_flag(const volatile uint32_t* flag, uint32_t value, Timing* timing) {
+    if (!committed_) throw Error(SM_ESTATE, "GPU batch waited for before commit");
+    if (waited_) return;
+    if (!retained_) throw Error(SM_ESTATE, "GPU batch polled without keep_resources()");
+    // Polling keeps a core busy, which is worth it for the short waits this is
+    // for; and a command buffer that failed never sets its flag. So look at
+    // its status now and then, and leave long waits to the system.
+    constexpr uint64_t poll_ns = 4'000'000;
+    const uint64_t entered = uptime_ns();
+    for (uint32_t spins = 0; *flag != value; ++spins) {
+        for (int pause = 0; pause < 8; ++pause) __builtin_arm_yield();
+        if (spins % 1024 == 1023 &&
+            (uptime_ns() - entered > poll_ns || command_->status() >= MTL::CommandBufferStatusCompleted))
+            return wait(timing);
+    }
+    if (trace_enabled()) return wait(timing); // the trace reports the GPU's own times
+    waited_ = true;
+    const uint64_t waited = uptime_ns();
+    gpu_last_active_ns.store(waited, std::memory_order_relaxed);
+    record_host_wait(context_, waited - submitted_ns_);
+    // The GPU's times are not known yet; the time since commit bounds them.
+    const uint64_t gpu_ns = waited - submitted_ns_;
+    record_gpu(context_, 0, 1, dispatches_, gpu_ns);
+    complete_sync_gpu_batch(context_, prepared_);
+    if (timing) {
+        timing->gpu_ns = waited - entered;
+        timing->host_wait_ns = waited - entered;
         timing->complete_ns = uptime_ns() - waited;
     }
 }

@@ -187,6 +187,14 @@ public:
     // declare batches after them, since a batch destroyed early waits first.
     void commit(Timing* timing = nullptr);
     void wait(Timing* timing = nullptr);
+    // wait() for a batch whose last dispatch stores `value` in *flag: returns
+    // as soon as the flag shows, 0.1 ms before Metal reports the command
+    // buffer complete. Requires keep_resources() before commit(), so that the
+    // command buffer itself keeps what it binds alive until then. Falls back
+    // to waiting for completion after a few milliseconds (rendezvous.hpp).
+    void wait_flag(const volatile uint32_t* flag, uint32_t value, Timing* timing = nullptr);
+    void keep_resources() { retained_ = true; }
+    bool committed() const { return committed_; }
     // Commits without waiting, signaling the runtime MTLSharedEvent and marking
     // `outputs` with that producer event so downstream GPU batches chain via
     // encodeWait and host reads synchronize automatically.
@@ -197,6 +205,7 @@ private:
     PreparedGpuBatch prepared_;
     uint64_t submitted_ns_ = 0;
     bool waited_ = false;
+    bool retained_ = false;
     template<class Params> static constexpr void check_params() {
         static_assert(std::is_trivially_copyable_v<Params>, "kernel parameters are copied with setBytes");
         static_assert(sizeof(Params) % 8 == 0, "kernel parameter structs are a multiple of 8 bytes");

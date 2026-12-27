@@ -9,6 +9,7 @@
 #include "plan.hpp"
 #if defined(SM_ENABLE_METAL)
 #include "engine.hpp"
+#include "stream_engine.hpp"
 #endif
 
 #include <algorithm>
@@ -438,6 +439,8 @@ void store_rows(const float* __restrict__ device, uint64_t device_row, Target* _
 // largest value. Anything else, infinities and NaNs included, is SciPy's.
 constexpr double narrow_ceiling = 0x1p96;
 constexpr double narrow_floor = 0x1p-100;
+// The ceiling for a transform whose values can grow by up to max_gain.
+double narrow_limit(double max_gain) { return std::min(narrow_ceiling, 0x1p124 / std::max(max_gain, 1.0)); }
 
 uint64_t checked_slot_bytes(uint64_t slot_scalars, uint64_t count, uint64_t tail_scalars = 0) {
     uint64_t scalars = 0;
@@ -497,7 +500,7 @@ BufferPtr load(sm_context* context, const sm_array& input, const Call& call, con
             else if (k == Kernel::rader) max_gain *= 2.0 * n_val * n_val;
             else max_gain *= n_val;
         }
-        const double ceiling = std::min(narrow_ceiling, 0x1p124 / std::max(max_gain, 1.0));
+        const double ceiling = narrow_limit(max_gain);
         if (!(peak <= ceiling) || (peak != 0.0 && peak < narrow_floor)) {
             if (profile) profile->copy_in_ns = elapsed_ns(t1, Clock::now());
             throw Error(SM_ENOTSUP, "the input's magnitudes do not fit single precision; SciPy's FFT is used");
@@ -583,8 +586,39 @@ Staged fit(const Call& call, const Limits& limits, Profile* profile = nullptr, b
     throw Error(SM_ENOTSUP, "could not fit FFT plan to device threadgroup limits");
 }
 
-BufferPtr transform(sm_context* context, const sm_array& input, const Call& call, const Limits& limits,
+// The call for the streamed engine (stream_plan.hpp), which takes everything
+// but strict precision, odd real lengths and lengths with large prime factors.
+std::shared_ptr<const stream::Program> streamed(const Call& call, const Limits& limits) {
+    stream::Request request;
+    request.transform = call.transform;
+    request.inverse = call.inverse;
+    request.wide = array::is_double(call.in_dtype);
+    request.packed = call.transform == Transform::r2c || array::is_complex(call.in_dtype);
+    request.outer.assign(call.in_shape.dims, call.in_shape.dims + call.in_shape.ndim - 1);
+    for (const uint32_t axis : call.inner) request.axes |= 1u << axis;
+    request.last = call.last_axis;
+    request.n = call.n;
+    return stream::program(request, limits);
+}
+BufferPtr transform_streamed(sm_context* context, const sm_array& input, const Call& call, const stream::Program& program,
+                             Profile* profile) {
+    stream::Source source;
+    source.data = input.data;
+    source.wide = array::is_double(call.in_dtype);
+    source.complex_points = call.transform == Transform::r2c || array::is_complex(call.in_dtype);
+    const uint64_t scalars = array::is_complex(call.in_dtype) ? 2 : 1;
+    source.have = call.have * scalars;
+    source.used = std::min(call.have, call.need) * scalars;
+    double max_gain = call.last_axis ? static_cast<double>(call.n) : 1.0;
+    for (const uint32_t axis : call.inner) max_gain *= static_cast<double>(call.in_shape.dims[axis]);
+    return stream::run(context, program, source, call.scale, narrow_floor, narrow_limit(max_gain), profile);
+}
+
+BufferPtr transform(sm_context* context, const sm_array& input, const Call& call, const Limits& limits, bool strict,
                     Profile* profile = nullptr) {
+    if (!strict) {
+        if (const auto program = streamed(call, limits)) return transform_streamed(context, input, call, *program, profile);
+    }
     using Clock = std::chrono::steady_clock;
     const auto elapsed_ns = [](Clock::time_point start, Clock::time_point end) -> uint64_t {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
@@ -818,7 +852,7 @@ sm_status sm_fft_transform(sm_context* context, const sm_array* input, const sm_
         sm::detail::GpuOperationScope operation(context, true);
         sm::detail::BufferPtr result;
         try {
-            result = fft::transform(context, *input, call, limits, prof);
+            result = fft::transform(context, *input, call, limits, route_options->precision == SM_PRECISION_STRICT, prof);
         } catch (const Error& error) {
             // A drop-in must not fail where SciPy would not: without room for
             // the buffers the call is declined instead.
