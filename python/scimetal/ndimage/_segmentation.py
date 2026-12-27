@@ -4,7 +4,6 @@ import ctypes
 import numpy as np
 
 from .. import _native
-from .._config import get_device
 from .._dispatch import NotAccelerated, accelerated
 from ._native_ndimage import library
 
@@ -13,8 +12,6 @@ def _check_mask(mask, min_elements):
     if (type(mask) is not np.ndarray or mask.ndim != 2 or mask.dtype not in (np.bool_, np.uint8)
             or not mask.size):
         raise NotAccelerated("native segmentation takes a nonempty 2-D NumPy bool or uint8 mask")
-    if get_device() == "cpu":
-        raise NotAccelerated("CPU segmentation uses SciPy")
     _native.decline_small(mask.size, min_elements)
 
 
@@ -50,7 +47,7 @@ def _run(operation, mask):
 @accelerated("ndimage.distance_transform_edt")
 def distance_transform_edt(input, sampling=None, return_distances=True, return_indices=False,
                            distances=None, indices=None):
-    _check_mask(input, 1 << 14)
+    _check_mask(input, 1 << 9)
     if return_distances is not True or return_indices is not False or indices is not None:
         raise NotAccelerated("native distance transform returns distances only")
     if sampling is not None:
@@ -74,7 +71,7 @@ def distance_transform_edt(input, sampling=None, return_distances=True, return_i
 
 @accelerated("ndimage.label")
 def label(input, structure=None, output=None):
-    _check_mask(input, 1 << 18)
+    _check_mask(input, 1 << 10)
     if structure is not None:
         if (type(structure) is not np.ndarray or structure.dtype != np.bool_ or structure.shape != (3, 3)
                 or not np.array_equal(structure, [[False, True, False], [True, True, True], [False, True, False]])):
