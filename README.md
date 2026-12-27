@@ -130,16 +130,16 @@ task. The setters `set_precision`, `set_device`, and `set_small_inputs` change p
 |---|---|
 | `ndimage.distance_transform_edt` | Exact float64 distances for 2-D Boolean or uint8 masks with unit spacing. Metal computes integer squared distances and the CPU takes their square roots. |
 | `ndimage.label` | Four-connected components on C-contiguous 2-D Boolean or uint8 masks. Returns the same int32 labels and component count as SciPy. |
-| `signal.savgol_filter` | Smoothing and derivatives of float32 or float64 signals with the native 1-D filter. Default `mode="interp"` uses the installed SciPy's polynomial fits at the edges. |
-| `signal.freqz_sos` | Dense frequency sweeps of up to 128 real float32 second-order sections when the installed SciPy uses a complex64 response. Numerically sensitive cases go through SciPy. |
-| `special.voigt_profile` | Broadcast float32 positions and line widths on Metal. Strict precision, float64 inputs, ufunc options such as `out=` and `where=`, and inputs outside the supported numerical range go through SciPy. |
+| `signal.savgol_filter` | Smoothing and derivatives of float32 or float64 signals with the native 1-D filter. Default `mode="interp"` applies the installed SciPy's polynomial fit at the edges in double precision. |
+| `signal.freqz_sos` | Dense frequency sweeps of up to 128 real float32 or float64 second-order sections. The CPU engine repeats NumPy's sequence of rounded operations, so results equal SciPy's under every policy; it checks this against the installed SciPy on first use. `set_device("gpu")` selects a single-precision Metal kernel. Non-finite responses go through SciPy. |
+| `special.voigt_profile` | Broadcast float32 positions and line widths. Lines of fixed widths are interpolated on the CPU, other shapes are evaluated on Metal. Strict precision, float64 inputs, ufunc options such as `out=` and `where=`, and inputs outside the supported numerical range go through SciPy. |
 
 Use the usual SciPy arguments and inspect `scimetal.explain()` after a call to
 see the engine selected for that input. For example, requesting nearest-site
 indices or anisotropic spacing with `distance_transform_edt` selects SciPy.
 For positive normal float32 Voigt outputs, the largest relative difference
 observed against SciPy on the tested line-center, tail, and transition grids
-was 1.71 × 10⁻⁵. [Numerical method and test inputs](probes/candidate_voigt/README.md)
+was 1.71 × 10⁻⁵ on Metal and 4.0 × 10⁻⁷ on the CPU. [Numerical method and test inputs](probes/candidate_voigt/README.md)
 
 `scimetal.special.voigt_profile` is a Python callable exposing the underlying
 SciPy ufunc's methods and metadata. Code requiring a `numpy.ufunc` object can

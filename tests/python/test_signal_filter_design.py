@@ -20,7 +20,16 @@ def test_savgol_native_cpu_modes_axes_and_derivatives(mode, window, deriv):
     expected = scipy_signal.savgol_filter(data, window, 3, **options)
     assert scimetal.last_route().engine == "cpu"
     assert scimetal.last_route().function == "signal.savgol_filter"
-    np.testing.assert_array_equal(actual, expected, strict=True)
+    if mode != "interp":
+        np.testing.assert_array_equal(actual, expected, strict=True)
+        return
+    half = window // 2
+    np.testing.assert_array_equal(actual[:, half:-half], expected[:, half:-half], strict=True)
+    # SciPy fits the edges in the dtype of the data; the double-precision fit
+    # is the reference for both.
+    exact = scipy_signal.savgol_filter(data.astype("d"), window, 3, **options)
+    assert np.abs(actual - exact).max() <= np.abs(expected - exact).max()
+    np.testing.assert_allclose(actual, exact, rtol=3e-7, atol=3e-7 * np.abs(exact).max(), strict=False)
 
 
 def test_savgol_metal_edges_and_default_axis():
@@ -31,9 +40,65 @@ def test_savgol_metal_edges_and_default_axis():
     with scimetal.precision("fast"), scimetal.device("gpu"):
         actual = signal.savgol_filter(data, 31, 3)
     assert scimetal.last_route().engine == "gpu"
-    np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=3e-7)
-    np.testing.assert_array_equal(actual[:, :15], expected[:, :15], strict=True)
-    np.testing.assert_array_equal(actual[:, -15:], expected[:, -15:], strict=True)
+    np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=3e-6)
+    exact = scipy_signal.savgol_filter(data.astype("d"), 31, 3)
+    for edge in (slice(None, 15), slice(-15, None)):
+        np.testing.assert_allclose(actual[:, edge], exact[:, edge], rtol=3e-7, atol=1e-7)
+
+
+@pytest.mark.parametrize("dtype", ["f", "d"])
+@pytest.mark.parametrize("mode", ["interp", "constant", "nearest", "mirror", "wrap"])
+def test_savgol_lines_keep_scipys_bits(mode, dtype):
+    # Contiguous lines below the size from which AUTO uses single precision.
+    data = np.random.default_rng(23).normal(size=(3, 9001)).astype(dtype)
+    for window, order, deriv in ((1, 0, 0), (2, 1, 1), (5, 2, 0), (16, 3, 0), (21, 3, 1), (31, 3, 0), (64, 4, 2), (101, 5, 0)):
+        options = dict(deriv=deriv, delta=.5, mode=mode, cval=.1)
+        actual = signal.savgol_filter(data, window, order, **options)
+        route = scimetal.last_route()
+        assert (route.engine, route.compute_dtype) == ("cpu", "float64")
+        expected = scipy_signal.savgol_filter(data, window, order, **options)
+        assert actual.dtype == expected.dtype
+        half = window // 2 if mode == "interp" else 0
+        inner = slice(half, data.shape[1] - half)
+        np.testing.assert_array_equal(actual[:, inner], expected[:, inner], strict=True)
+        exact = scipy_signal.savgol_filter(data.astype("d"), window, order, **options)
+        np.testing.assert_allclose(actual, exact, rtol=0, atol=2e-7 * np.abs(exact).max(), strict=False)
+
+
+def test_savgol_single_precision_and_its_guards():
+    # Large enough for single precision, which takes signals it filters
+    # accurately and leaves the others to double precision.
+    length = (100 << 20) // 32
+    time = np.arange(length) / length
+    noise = np.random.default_rng(24).normal(size=length)
+    spoiled = noise.astype("f")
+    spoiled[1000] = np.nan
+    for data, deriv, dtype in ((noise.astype("f"), 0, "float32"), (noise, 0, "float32"), (noise.astype("f"), 1, "float32"),
+                               (np.sin(9 * time).astype("f"), 1, "float64"), (noise.astype("f"), 2, "float64"),
+                               (noise * 1e-30, 0, "float64"), (np.zeros(length), 0, "float64"), (spoiled, 0, "float64")):
+        actual = signal.savgol_filter(data, 63, 3, deriv=deriv, mode="mirror")
+        route = scimetal.last_route()
+        assert (route.engine, route.compute_dtype) == ("cpu", dtype)
+        expected = scipy_signal.savgol_filter(data, 63, 3, deriv=deriv, mode="mirror")
+        if dtype == "float64":
+            np.testing.assert_array_equal(actual, expected, strict=True)
+        else:
+            np.testing.assert_allclose(actual, expected, rtol=0, atol=5e-7 * np.abs(expected).max(), strict=True)
+
+
+def test_savgol_nonfinite_edges_match_scipy():
+    data = np.random.default_rng(91).normal(size=(3, 400))
+    data[1, 3] = np.nan
+    outcomes = []
+    for function in (signal.savgol_filter, scipy_signal.savgol_filter):
+        try:
+            outcomes.append(function(data, 31, 3))
+        except ValueError as error:
+            outcomes.append(str(error))
+    if isinstance(outcomes[1], str):
+        assert outcomes[0] == outcomes[1]
+    else:
+        np.testing.assert_allclose(*outcomes, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("data", [list(range(100)), np.arange(100, dtype="d")])
@@ -79,17 +144,40 @@ def test_sos_falls_back_at_exceptional_frequencies(sections):
 def test_sos_strict_dtype_device_and_invalid_coefficients():
     sections = scipy_signal.butter(5, .15, output="sos")
     grid = np.linspace(0, np.pi, 1024, dtype="f")
-    for dtype, precision, device in (("d", "fast", "gpu"), ("f", "strict", "auto"), ("f", "fast", "cpu")):
+    for dtype, precision, device, engine in (("d", "fast", "gpu", "scipy"), ("d", "strict", "auto", "cpu"),
+                                             ("d", "fast", "auto", "cpu"), ("f", "strict", "auto", "cpu"),
+                                             ("f", "fast", "cpu", "cpu"), ("f", "fast", "auto", "cpu")):
         data = sections.astype(dtype)
         with scimetal.precision(precision), scimetal.device(device):
             actual = signal.freqz_sos(data, grid)
-        assert scimetal.last_route().engine == "scipy"
+        assert scimetal.last_route().engine == engine
         expected = scipy_signal.freqz_sos(data, grid)
         for got, ref in zip(actual, expected):
             np.testing.assert_array_equal(got, ref, strict=True)
     sections[:, 3] = 1.5
     with pytest.raises(ValueError, match="sos"):
         signal.freqz_sos(sections.astype("f"), grid)
+
+
+@pytest.mark.parametrize("dtype", ["f", "d"])
+def test_sos_cpu_sweep_reproduces_scipy(dtype):
+    # Bit for bit, over grids of every kind and cascades from tame to resonant.
+    random = np.random.default_rng(5)
+    for case in range(40):
+        count = int(random.integers(1, 12))
+        poles = random.uniform(.2, .999, count) * np.exp(1j * random.uniform(0, np.pi, count))
+        sections = np.column_stack([random.normal(size=(count, 3)), np.ones(count), -2 * poles.real, abs(poles)**2])
+        sections = sections.astype(dtype)
+        points = int(random.integers(1, 3000))
+        grid = [points, random.uniform(0, 3, points).astype("f"), np.linspace(0, 3, points)][case % 3]
+        options = dict(worN=grid, whole=bool(case % 2), fs=[2 * np.pi, 48000, 1.5][case // 3 % 3])
+        with scimetal.precision(["strict", "fast"][case // 2 % 2]):
+            actual = signal.freqz_sos(sections, **options)
+        assert scimetal.last_route().engine == "cpu"
+        expected = scipy_signal.freqz_sos(sections, **options)
+        for got, ref in zip(actual, expected):
+            np.testing.assert_array_equal(got, ref, strict=True)
+            assert got.tobytes() == ref.tobytes()
 
 
 def test_conditioned_cascade_delegates_even_when_each_section_is_finite():

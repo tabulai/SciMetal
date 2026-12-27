@@ -19,6 +19,57 @@ def _ordinary_real(value):
     return isinstance(value, (float, np.float16, np.float32, np.float64)) and math.isfinite(value)
 
 
+@functools.lru_cache(maxsize=128, typed=True)
+def _savgol_weights(window_length, polyorder, deriv, delta):
+    """The filter's weights in correlation order."""
+    weights = savgol_coeffs(window_length, polyorder, deriv=deriv, delta=delta)[::-1].copy()
+    weights.setflags(write=False)
+    return weights
+
+
+@functools.lru_cache(maxsize=128, typed=True)
+def _savgol_edge_weights(window_length, polyorder, deriv, delta, dtype):
+    """What SciPy's edge fits do to a window, as two (window // 2, window) matrices.
+
+    The fitted values are linear in the samples, so fitting the unit vectors
+    once gives the weights of every later fit. They are exact to double
+    precision, where SciPy fits float32 data in float32. None where SciPy's fit
+    finds the polynomial basis rank deficient in ``dtype``: it then warns on
+    every call.
+    """
+    basis = np.vander(np.arange(window_length, dtype=dtype), polyorder + 1)
+    basis = basis / np.sqrt((basis * basis).sum(axis=0))
+    singular = np.linalg.svd(basis, compute_uv=False)
+    if not singular[-1] > 8 * window_length * np.finfo(dtype).eps * singular[0]:
+        return None
+    fitted = _scipy_savgol(np.eye(window_length), window_length, polyorder, deriv=deriv, delta=delta,
+                           axis=0, mode="interp")
+    half = window_length // 2
+    return fitted[:half].copy(), fitted[-half:].copy()
+
+
+def _fit_savgol_edges(x, out, axis, edges):
+    """Write both fitted edges into ``out``.
+
+    False, with ``out`` incomplete, if a value is not finite or SciPy's fit in
+    the precision of ``x`` could overflow on the way to it.
+    """
+    half, window = edges[0].shape
+    lines = axis == x.ndim - 1
+    limit = 2.0**100 if x.dtype == np.float32 else 2.0**1000
+    if not lines:
+        x, out = np.moveaxis(x, axis, -2), np.moveaxis(out, axis, -2)
+    for weights, taken, put in ((edges[0], slice(None, window), slice(None, half)),
+                                (edges[1], slice(-window, None), slice(-half, None))):
+        samples = x[..., taken] if lines else x[..., taken, :]
+        with np.errstate(all="ignore"):
+            values = np.matmul(samples, weights.T) if lines else np.matmul(weights, samples)
+        if not (np.abs(samples).max() <= limit and np.isfinite(values).all()):
+            return False
+        out[(..., put) if lines else (..., put, slice(None))] = values
+    return True
+
+
 @accelerated("signal.savgol_filter")
 def savgol_filter(x, window_length, polyorder, deriv=0, delta=1.0, axis=-1,
                   mode="interp", cval=0.0):
@@ -26,7 +77,7 @@ def savgol_filter(x, window_length, polyorder, deriv=0, delta=1.0, axis=-1,
         raise NotAccelerated("strict Savitzky–Golay filtering uses SciPy's accumulation and edge fits")
     if type(x) is not np.ndarray or x.dtype not in (np.float32, np.float64):
         raise NotAccelerated("native Savitzky–Golay filtering takes a float32 or float64 NumPy array")
-    x = _nd._input(x)
+    _native.decline_small(x.size, 256)
     if (not all(isinstance(i, (int, np.integer)) for i in (window_length, polyorder, deriv, axis))
             or not -x.ndim <= axis < x.ndim or not 0 <= deriv <= polyorder < window_length
             or type(mode) is not str or mode not in ("mirror", "constant", "nearest", "interp", "wrap")
@@ -37,13 +88,23 @@ def savgol_filter(x, window_length, polyorder, deriv=0, delta=1.0, axis=-1,
     # For short traces, fitting both edges accounts for most of the work.
     if mode == "interp" and x.shape[axis] < 4 * int(window_length):
         raise NotAccelerated("trace is short relative to the interpolation window")
-    coeffs = savgol_coeffs(window_length, polyorder, deriv=deriv, delta=delta)
-    interpolation = mode == "interp"
-    fir = _nd._correlate_pass(x.ndim, coeffs[::-1], axis, "constant" if interpolation else mode,
-                              0.0 if interpolation else cval, -1 if window_length % 2 == 0 else 0)
-    out = _nd._run("signal.savgol_filter", x, [fir], None)
+    window_length, polyorder, deriv, axis = int(window_length), int(polyorder), int(deriv), int(axis) % x.ndim
+    weights = _savgol_weights(window_length, polyorder, deriv, delta)
     half = window_length // 2
-    if interpolation and half:
+    interpolation = mode == "interp"
+    if interpolation:
+        mode, cval = "constant", 0.0
+    interpolation = interpolation and half > 0
+    edges = _savgol_edge_weights(window_length, polyorder, deriv, delta, x.dtype.char) if interpolation else None
+    fir = _nd._correlate_pass(x.ndim, weights, axis, mode, cval, -1 if window_length % 2 == 0 else 0)
+    if (edges is not None or not interpolation) and _config.get_device() != "gpu" and math.prod(x.shape[axis + 1:]) == 1:
+        try:
+            return _native_signal.savgol_filter(x, axis, weights, edges, fir[2], fir[6])
+        except NotAccelerated:
+            pass
+    x = _nd._input(x)
+    out = _nd._run("signal.savgol_filter", x, [fir], None)
+    if interpolation and not (edges is not None and _fit_savgol_edges(x, out, axis, edges)):
         # Joining the two windows preserves both polynomial fits (and their
         # warnings) using the public SciPy API without filtering the full trace.
         selection = [slice(None)] * x.ndim
