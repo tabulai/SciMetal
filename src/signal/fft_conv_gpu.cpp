@@ -2,6 +2,7 @@
 // Executes pad/OA-chunk -> forward FFT(in1) -> forward FFT(in2) ->
 // spectral multiply -> inverse FFT -> OA-combine/crop/widen in ONE gpu::Batch.
 #include "fft_conv.hpp"
+#include "fused_conv.hpp"
 #include "signal_kernels.h"
 #include "core/router.hpp"
 #include "fft/engine.hpp"
@@ -255,6 +256,15 @@ BufferPtr run_fft_conv_gpu(sm_context* context, const sm_array& in1_orig, const 
     }
     if (route_options.execution == SM_EXECUTION_AUTO && plan_in.effective_fft_elements < fft_gpu_min_elements) {
         throw Error(SM_ENOTSUP, "the signal FFT convolution is below the GPU crossover; SciPy's is used");
+    }
+    if (route_options.precision != SM_PRECISION_STRICT) {
+        BufferPtr fused = plan_in.swapped ? run_fused_conv_gpu(context, in2_orig, in1_orig, plan_in)
+                                          : run_fused_conv_gpu(context, in1_orig, in2_orig, plan_in);
+        if (fused) {
+            if (out_nf_flags) *out_nf_flags = 0; // it takes finite values only
+            out_compute_dtype = array::single_of(plan_in.out_dtype);
+            return fused;
+        }
     }
 
     const fft::Limits limits = fft::device_limits();
