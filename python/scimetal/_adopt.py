@@ -4,6 +4,10 @@ Mapping a NumPy array costs more than copying it once, which rules it out for
 an input that is seen a single time. An array that comes back (one image, many
 filters) is mapped in the background during its second call and read in place
 from the next one on. The mapping goes when the array does.
+
+Opt-in, with SCIMETAL_ADOPT=1: knowing when an array dies takes a weak
+reference to it, and NumPy refuses to resize() such an array in place.
+scimetal.asarray() asks for the same thing explicitly and has no such effect.
 """
 from __future__ import annotations
 
@@ -20,7 +24,7 @@ from . import _config
 
 MIN_BYTES = 1 << 22         # below, copying is cheap and most calls stay on the CPU
 MAX_ARRAYS = 32             # remembered at a time
-ENABLED = os.environ.get("SCIMETAL_ADOPT", "1") != "0"
+ENABLED = os.environ.get("SCIMETAL_ADOPT", "0") == "1"
 
 
 class _Seen:

@@ -67,10 +67,19 @@ def test_size_warning_is_raised_once_for_small_inputs():
     assert len([w for w in caught if "ignoring size" in str(w.message)]) == 1
 
 
-def test_repeated_arrays_are_read_in_place_and_stay_ordinary():
+def test_large_inputs_can_still_be_resized():
+    x = np.ones((1500, 1500), "f4")
+    for _ in range(3):
+        ndimage.median_filter(x, 3)
+    x.resize((3000, 1500))
+    assert not x[1500:].any()
+
+
+def test_repeated_arrays_are_read_in_place_and_stay_ordinary(monkeypatch):
     from scimetal import _adopt, _native
-    if not (_adopt.ENABLED and _native.has_metal()):
+    if not _native.has_metal():
         pytest.skip("needs Metal")
+    monkeypatch.setattr(_adopt, "ENABLED", True)
     import time
     x = np.random.default_rng(3).random((1500, 1500), "f4")
     want = ndimage.median_filter(x.copy(), 3)
