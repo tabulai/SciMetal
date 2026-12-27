@@ -129,7 +129,7 @@ task. The setters `set_precision`, `set_device`, and `set_small_inputs` change p
 | Public SciMetal function | Native workload |
 |---|---|
 | `ndimage.distance_transform_edt` | Exact float64 distances for 2-D Boolean or uint8 masks with unit spacing, computed on the CPU's performance cores. `device("gpu")` selects the Metal kernels. |
-| `ndimage.label` | Four-connected components on C-contiguous 2-D Boolean or uint8 masks. Returns the same int32 labels and component count as SciPy. Runs on the performance cores, or on Metal for large masks with few rows or columns. |
+| `ndimage.label` | Four-connected components on C-contiguous 2-D Boolean or uint8 masks. Returns the same int32 labels and component count as SciPy. Runs on the performance cores, or on Metal for very long masks with fewer than 64 columns. |
 | `signal.savgol_filter` | Smoothing and derivatives of float32 or float64 signals with the native 1-D filter. Default `mode="interp"` uses the installed SciPy's polynomial fits at the edges. |
 | `signal.freqz_sos` | Dense frequency sweeps of up to 128 real float32 second-order sections when the installed SciPy uses a complex64 response. Numerically sensitive cases go through SciPy. |
 | `special.voigt_profile` | Broadcast float32 positions and line widths on Metal. Strict precision, float64 inputs, ufunc options such as `out=` and `where=`, and inputs outside the supported numerical range go through SciPy. |

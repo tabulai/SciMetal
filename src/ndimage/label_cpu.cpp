@@ -2,11 +2,12 @@
 //
 // Rows are packed to bits, and their runs of foreground, cut at 64-pixel words, are the "pieces" that get joined. Pieces are
 // numbered in row-major order, so the lowest number in a component belongs to the piece with its first pixel. parent[]
-// links a piece to an earlier piece of its component, or to itself if it is a root. The phases:
-//   scan     links and joins the pieces inside each strip of rows
-//   stitch   joins the strips across their seams, without locks
-//   tally    marks and counts the roots of each strip; a running sum then gives every strip its first label
-//   name     finds the labels of roots that a stitch attached to another strip ("lost" roots)
+// links a piece to an earlier piece of its component, or to itself if it is a root. The lanes share the image in tiles:
+// strips of rows or, if it has too few rows for that, blocks of columns. The phases:
+//   scan     links and joins the pieces inside each tile
+//   stitch   joins the tiles across their seams, without locks
+//   tally    marks and counts the roots; a running sum then tells how many labels come earlier in the image
+//   name     finds the labels of roots that a stitch attached to another tile ("lost" roots)
 //   fill     turns parents into labels, in order, and writes the pixels
 #include "segmentation_cpu.hpp"
 
@@ -58,60 +59,91 @@ uint64_t run_starts(uint64_t bits) { return bits & ~(bits << 1); }
 
 uint32_t count_bits(uint64_t bits) { return vaddv_u8(vcnt_u8(vcreate_u8(bits))); }
 
-uint64_t pack_pixels(const uint8_t* mask, uint32_t count) {
+// The first `count` pixels, up to 64, of which at least that many can be read.
+uint64_t pack_pixels(const uint8_t* mask, uint32_t count, uint64_t readable) {
     uint8_t tail[64] = {};
-    if (count < 64) {
+    if (readable < 64) {
         std::memcpy(tail, mask, count);
         mask = tail;
     }
     const uint8x16_t a = vld1q_u8(mask), b = vld1q_u8(mask + 16), c = vld1q_u8(mask + 32), d = vld1q_u8(mask + 48);
-    return simd::pack_mask64_u8(vtstq_u8(a, a), vtstq_u8(b, b), vtstq_u8(c, c), vtstq_u8(d, d));
+    const uint64_t bits = simd::pack_mask64_u8(vtstq_u8(a, a), vtstq_u8(b, b), vtstq_u8(c, c), vtstq_u8(d, d));
+    return bits & ~uint64_t{0} >> (64 - count);
 }
 
 uint64x2_t pair_of(uint64_t a, uint64_t b) { return vsetq_lane_u64(b, vdupq_n_u64(a), 1); }
 
 class Labeling {
 public:
-    Labeling(const uint8_t* mask, uint32_t height, uint32_t width, uint32_t* out, unsigned lanes)
-        : mask_(mask), out_(out), height_(height), width_(width), words_((width + 63) / 64), lanes_(lanes),
-          strips_(lanes > 1 ? parallel::cut_strips(height, lanes, 64, 32) : std::vector<uint32_t>{0, height}),
-          count_(uint32_t(strips_.size() - 1)), labels_before_(count_ + 1), lost_(count_), lost_room_(width / 2 + 2) {
-        // Every strip gets whole words of root_bits_, and spare numbers at its end because vectors run past the last piece.
+    // blocks: the tiles are blocks of columns, at least two of them. Otherwise strips of rows.
+    Labeling(const uint8_t* mask, uint32_t height, uint32_t width, uint32_t* out, unsigned lanes, bool blocks)
+        : mask_(mask), out_(out), height_(height), width_(width), words_((width + 63) / 64), lanes_(lanes) {
+        if (blocks) { // cut where the cache lines of first_ and bits_ end
+            cuts_ = parallel::cut_strips((words_ + 31) / 32, lanes, std::max(1u, 64 / height), std::max(1u, 16 / height));
+            for (uint32_t& cut : cuts_) cut = std::min(words_, cut * 32);
+        } else {
+            cuts_ = lanes > 1 ? parallel::cut_strips(height, lanes, 64, 32) : std::vector<uint32_t>{0, height};
+        }
+        count_ = uint32_t(cuts_.size() - 1);
+        across_ = blocks ? count_ : 1;
+        bands_ = blocks ? height : count_;
+        // Every segment gets whole words of root_bits_, and spare numbers at its end because vectors run past the last piece.
         const uint64_t per_row = width / 64 * 32 + (width % 64 + 1) / 2;
         uint64_t next = 0;
-        for (uint32_t strip = 0; strip < count_; ++strip) {
-            first_piece_.push_back(uint32_t(next));
-            next = (next + (strips_[strip + 1] - strips_[strip]) * per_row + 16 + 63) & ~uint64_t{63};
-        }
+        first_piece_.reserve(uint64_t(bands_) * across_ + 1);
+        for (uint32_t band = 0; band < bands_; ++band)
+            for (uint32_t column = 0; column < across_; ++column) {
+                first_piece_.push_back(uint32_t(next));
+                const uint64_t most = blocks ? (cuts_[column + 1] - cuts_[column]) * uint64_t{32} : (cuts_[band + 1] - cuts_[band]) * per_row;
+                next = (next + most + 16 + 63) & ~uint64_t{63};
+            }
         first_slot_ = uint32_t(next);
         first_piece_.push_back(first_slot_);
+        lost_.resize(count_);
+        lost_room_ = blocks ? height : width / 2 + 2;
         pieces_ = next + uint64_t(count_) * lost_room_;
     }
 
-    static uint64_t most_pieces(uint64_t height, uint64_t width) { // an upper bound for pieces_
-        const uint64_t strips = parallel::max_lanes * (height / parallel::max_lanes / 64 + 8);
-        return height * (width / 64 * 32 + (width % 64 + 1) / 2) + strips * (width / 2 + 2 + 80);
+    static uint64_t most_pieces(uint64_t height, uint64_t width, bool blocks) { // an upper bound for pieces_
+        const uint64_t words = (width + 63) / 64, tiles = (blocks ? words / 32 : height / 64) + 10 * parallel::max_lanes;
+        if (blocks) return height * (words * 32 + tiles * 80) + tiles * height;
+        return height * (width / 64 * 32 + (width % 64 + 1) / 2) + tiles * (width / 2 + 2 + 80);
     }
 
     uint64_t scratch_bytes() { return lay_out(nullptr); }
 
     uint32_t run(uint8_t* scratch) {
         lay_out(scratch);
+        uint32_t labels = 0;
         parallel::LaneTeam team(lanes_);
         team.run([&](unsigned lane) {
-            team.work_and_wait(lane, 0, count_, [&](uint32_t strip) { scan(strip); });
-            team.work_and_wait(lane, 1, count_, [&](uint32_t strip) { stitch(strip); });
-            team.work_and_wait(lane, 2, count_, [&](uint32_t strip) { tally(strip); });
-            team.work_and_wait(lane, 3, 1, [&](uint32_t) {
-                for (uint32_t strip = 0; strip < count_; ++strip) labels_before_[strip + 1] += labels_before_[strip];
-            });
-            team.work_and_wait(lane, 4, count_, [&](uint32_t strip) { name(strip); });
-            team.work(lane, 5, count_, [&](uint32_t strip) { fill(strip); });
+            team.work_and_wait(lane, 0, count_, [&](uint32_t i) { scan(tile(i)); });
+            team.work_and_wait(lane, 1, count_, [&](uint32_t i) { lost_[i] = stitch(tile(i), slots(i)); });
+            team.work_and_wait(lane, 2, count_, [&](uint32_t i) { tally(tile(i)); });
+            team.work_and_wait(lane, 3, 1, [&](uint32_t) { labels = sum(); });
+            team.work_and_wait(lane, 4, count_, [&](uint32_t i) { name(tile(i), slots(i), lost_[i]); });
+            team.work(lane, 5, count_, [&](uint32_t i) { fill(tile(i)); });
         });
-        return labels_before_[count_];
+        return labels;
     }
 
 private:
+    // The pieces of a segment have consecutive numbers. It is a whole strip, or a single row of a block: segments are the
+    // cells of a grid of bands_ by across_, and their numbers follow the image row by row.
+    struct Tile {
+        uint32_t top, bottom, left, right; // rows, and columns in words
+        uint32_t column;                   // of the grid
+        uint32_t segment, step;            // the first row's segment, and from there to the next row's
+        bool empty() const { return top == bottom || left == right; }
+        bool starts_segment(uint32_t y) const { return y == top || step; }
+        uint32_t segment_of(uint32_t y) const { return segment + (y - top) * step; }
+    };
+    Tile tile(uint32_t i) const {
+        if (across_ > 1) return {0, height_, cuts_[i], cuts_[i + 1], i, i, across_};
+        return {cuts_[i], cuts_[i + 1], 0, words_, 0, i, 0};
+    }
+    uint32_t slots(uint32_t i) const { return first_slot_ + i * lost_room_; }
+
     struct Edge { uint32_t a, b; };
     static constexpr uint32_t round = 32; // words per round of link_row(); its pairs of 16-bit offsets need a small one
     struct Edges {
@@ -127,10 +159,12 @@ private:
             array = reinterpret_cast<Element*>(reinterpret_cast<uintptr_t>(scratch) + used);
             used += (count * sizeof(Element) + 127) & ~uint64_t{127};
         };
-        const uint64_t cells = uint64_t(height_) * words_;
+        const uint64_t cells = uint64_t(height_) * words_, segments = uint64_t(bands_) * across_;
         take(bits_, cells);
         take(first_, cells);
-        take(stop_, height_);
+        take(stop_, uint64_t(height_) * across_);
+        take(roots_in_, segments);
+        take(labels_before_, segments);
         take(parent_, pieces_ + 16);
         take(root_bits_, first_slot_ / 64 + 1);
         take(roots_before_, first_slot_ / 64 + 1);
@@ -150,18 +184,21 @@ private:
         return {uint32_t(vgetq_lane_u64(pieces, 0)), uint32_t(vgetq_lane_u64(pieces, 1))};
     }
 
-    // Packs row y and numbers its pieces from `next`, each its own parent. Returns the next free number.
-    uint32_t pack_row(uint32_t y, uint32_t next) const {
+    // Number after the last piece of row y in a column of tiles. Different lanes write different columns.
+    uint32_t& stop(uint32_t column, uint32_t y) const { return stop_[uint64_t(column) * height_ + y]; }
+
+    // Packs row y of a tile and numbers its pieces from `next`, each its own parent. Returns the next free number.
+    uint32_t pack_row(uint32_t y, const Tile& tile, uint32_t next) const {
         const uint8_t* const mask = mask_ + uint64_t(y) * width_;
+        const uint64_t readable = uint64_t(height_ - y) * width_;
         uint64_t* const bits = bits_ + uint64_t(y) * words_;
         uint32_t* const first = first_ + uint64_t(y) * words_;
         const uint32_t begin = next;
-        for (uint32_t k = 0; k < words_; ++k) {
-            bits[k] = pack_pixels(mask + uint64_t(k) * 64, std::min(64u, width_ - k * 64));
+        for (uint32_t k = tile.left; k < tile.right; ++k) {
+            bits[k] = pack_pixels(mask + uint64_t(k) * 64, std::min(64u, width_ - k * 64), readable - uint64_t(k) * 64);
             first[k] = next;
             next += count_bits(run_starts(bits[k]));
         }
-        stop_[y] = next;
         const uint32x4_t four = vdupq_n_u32(4);
         uint32x4_t number = vaddq_u32(vdupq_n_u32(begin), uint32x4_t{0, 1, 2, 3});
         for (uint32_t piece = begin; piece <= next; piece += 4, number = vaddq_u32(number, four))
@@ -173,19 +210,18 @@ private:
     void link_words(uint32_t y, uint32_t from, uint32_t to) const {
         const uint64_t* const bits = bits_ + uint64_t(y) * words_;
         const uint32_t* const first = first_ + uint64_t(y) * words_;
-        for (uint32_t k = std::max(from, 1u); k < to; ++k)
+        for (uint32_t k = from; k < to; ++k)
             parent_[first[k]] = parent_[first[k] - uint32_t(bits[k] & bits[k - 1] >> 63)];
     }
 
     // Links every piece of row y to the piece above its first contact, and adds an edge for every further contact.
-    // two_above: the strip holds the row two above y as well.
-    void link_row(uint32_t y, bool two_above, Edges& edges) const {
+    void link_row(uint32_t y, const Tile& tile, Edges& edges) const {
         const uint64_t *const bits = bits_ + uint64_t(y) * words_, *const above = bits - words_;
-        const uint64_t* const bridge = two_above ? above - words_ : nullptr;
+        const uint64_t* const bridge = y - tile.top >= 2 ? above - words_ : nullptr;
         const uint32_t *const first = first_ + uint64_t(y) * words_, *const first_above = first - words_;
         uint64_t last = 0, last_contact = 0;
-        for (uint32_t from = 0; from < words_; from += round) {
-            const uint32_t to = std::min(words_, from + round);
+        for (uint32_t from = tile.left; from < tile.right; from += round) {
+            const uint32_t to = std::min(tile.right, from + round);
             // Pieces as offsets from the round's first one, this row's in the low half and the one above in the high half.
             uint32_t links[round * 32 + 4], joins[round * 32 + 4], link_count = 0, join_count = 0;
             uint32_t* const own = parent_ + first[from];
@@ -209,6 +245,15 @@ private:
                 }
                 uint64_t many = link | join;
                 if (!many) continue;
+                if (cur == up && !join) { // the same pieces as above, one for one
+                    uint32_t* const to_link = parent_ + first[k];
+                    const uint32_t* const from_above = parent_ + first_above[k];
+                    const uint32_t count = count_bits(run_starts(cur));
+                    uint32_t i = 0;
+                    for (; i + 4 <= count; i += 4) vst1q_u32(to_link + i, vld1q_u32(from_above + i));
+                    for (; i < count; ++i) to_link[i] = from_above[i];
+                    continue;
+                }
                 const uint64x2_t starts = pair_of(run_starts(cur), run_starts(up));
                 const uint32_t before = first[k] - first[from] - 1, before_above = first_above[k] - first_above[from] - 1;
                 many &= many - 1;
@@ -248,7 +293,7 @@ private:
                 }
             }
             for (uint32_t i = 0; i < link_count; ++i) own[links[i] & 0xffff] = other[links[i] >> 16];
-            link_words(y, from, to);
+            link_words(y, std::max(from, tile.left + 1), to);
             Edge* end = edges.list + edges.count;
             for (uint32_t i = 0; i < join_count; ++i) {
                 *end = {own[joins[i] & 0xffff], other[joins[i] >> 16]};
@@ -260,7 +305,7 @@ private:
     }
 
     void join_edges(Edges& edges) const {
-        constexpr uint32_t batch = 256, ways = 4;
+        constexpr uint32_t batch = 256;
         for (uint32_t from = 0; from < edges.count; from += batch) {
             // Many joins are repeats. Dropping those with equal parents first, in a loop that only loads, is cheap.
             Edge kept[batch + 1];
@@ -269,43 +314,44 @@ private:
                 kept[count] = edges.list[i];
                 count += parent_[edges.list[i].a] != parent_[edges.list[i].b];
             }
-            const auto join = [&](Edge edge) {
-                const uint32_t a = find(parent_[edge.a]), b = find(parent_[edge.b]), low = std::min(a, b);
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t a = find(parent_[kept[i].a]), b = find(parent_[kept[i].b]), low = std::min(a, b);
                 parent_[std::max(a, b)] = low;
-                parent_[edge.a] = parent_[edge.b] = low;
-            };
-            // Neighbours in the list tend to share roots and would wait for each other's stores.
-            const uint32_t part = count / ways;
-            for (uint32_t i = 0; i < part; ++i)
-                for (uint32_t way = 0; way < ways; ++way) join(kept[way * part + i]);
-            for (uint32_t i = part * ways; i < count; ++i) join(kept[i]);
+                parent_[kept[i].a] = parent_[kept[i].b] = low;
+            }
         }
         edges.count = 0;
     }
 
-    void scan(uint32_t strip) const {
-        const uint32_t begin = strips_[strip], end = strips_[strip + 1];
-        if (begin == end) return;
+    void scan(const Tile& tile) const {
+        if (tile.empty()) return;
         Edges edges;
-        uint32_t next = first_piece_[strip];
-        for (uint32_t y = begin; y < end; ++y) {
-            next = pack_row(y, next);
-            if (y == begin) link_words(y, 0, words_);
-            else link_row(y, y - begin >= 2, edges);
+        uint32_t next = 0;
+        for (uint32_t y = tile.top; y < tile.bottom; ++y) {
+            if (tile.starts_segment(y)) next = first_piece_[tile.segment_of(y)];
+            next = stop(tile.column, y) = pack_row(y, tile, next);
+            if (y == tile.top) link_words(y, tile.left + 1, tile.right);
+            else link_row(y, tile, edges);
         }
         join_edges(edges);
-        // stitch() starts from the parents in the rows along the seams.
-        const auto flatten = [&](uint32_t y) {
-            for (uint32_t piece = first_[uint64_t(y) * words_]; piece < stop_[y]; ++piece) parent_[piece] = find(piece);
+        // stitch() starts from the parents of the pieces along the seams, which have to be roots of the tile.
+        const auto flatten = [&](uint32_t y, bool ends_only) {
+            const uint32_t begin = first_[uint64_t(y) * words_ + tile.left], end = stop(tile.column, y);
+            if (begin == end) return;
+            for (uint32_t piece = begin; piece < end; piece += ends_only ? std::max(1u, end - 1 - piece) : 1) parent_[piece] = find(piece);
         };
-        if (begin) flatten(begin);
-        if (end < height_) flatten(end - 1);
+        if (tile.step) {
+            for (uint32_t y = tile.top; y < tile.bottom; ++y) flatten(y, true);
+        } else {
+            if (tile.top) flatten(tile.top, false);
+            if (tile.bottom < height_) flatten(tile.bottom - 1, false);
+        }
     }
 
     std::atomic_ref<uint32_t> shared(uint32_t piece) const { return std::atomic_ref<uint32_t>(parent_[piece]); }
 
-    // As find(), while other lanes join strips. From the root of a strip onwards, all links lead to roots of strips, and
-    // each only ever moves to one closer to the root of the component.
+    // As find(), while other lanes join tiles. From the root of a tile onwards, all links lead to roots of tiles, and each
+    // only ever moves to one closer to the root of the component.
     uint32_t find_shared(uint32_t piece) const {
         for (;;) {
             const uint32_t next = shared(piece).load(std::memory_order_relaxed);
@@ -317,96 +363,124 @@ private:
         }
     }
 
-    // Joins the first row of a strip to the row above. Roots that lose this status are listed in the strip's slots.
-    void stitch(uint32_t strip) const {
-        const uint32_t y = strips_[strip];
-        uint32_t lost_count = 0; // counted here, since lanes would fight over the cache lines of lost_
-        lost_[strip] = 0;
-        if (!y || y == strips_[strip + 1]) return;
-        const uint64_t *const bits = bits_ + uint64_t(y) * words_, *const above = bits - words_;
-        const uint32_t *const first = first_ + uint64_t(y) * words_, *const first_above = first - words_;
-        uint32_t* const slots = parent_ + first_slot_ + uint64_t(strip) * lost_room_;
-        uint64_t last_contact = 0;
-        for (uint32_t k = 0; k < words_; ++k) {
-            const uint64_t contact = bits[k] & above[k];
-            uint64_t joins = contact & ~(contact << 1 | last_contact >> 63);
-            last_contact = contact;
-            const uint64x2_t starts = pair_of(run_starts(bits[k]), run_starts(above[k]));
-            const uint64x2_t before = vsubq_u64(pair_of(first[k], first_above[k]), vdupq_n_u64(1));
-            for (; joins; joins &= joins - 1) {
-                const Edge found = locate(starts, before, joins ^ (joins - 1));
-                uint32_t a = shared(found.a).load(std::memory_order_relaxed), b = shared(found.b).load(std::memory_order_relaxed);
-                for (;;) {
-                    a = find_shared(a);
-                    b = find_shared(b);
-                    if (a == b) break;
-                    uint32_t high = std::max(a, b);
-                    const uint32_t lost = high;
-                    if (shared(lost).compare_exchange_strong(high, std::min(a, b), std::memory_order_relaxed)) {
-                        slots[lost_count++] = lost;
-                        break;
-                    }
+    // Joins a strip to the row above it, or a block to the column before it. Lists the roots that lose this status in the
+    // slots and returns their number.
+    uint32_t stitch(const Tile& tile, uint32_t slots) const {
+        uint32_t lost = 0;
+        const auto join = [&](uint32_t a, uint32_t b) {
+            a = shared(a).load(std::memory_order_relaxed);
+            b = shared(b).load(std::memory_order_relaxed);
+            for (;;) {
+                a = find_shared(a);
+                b = find_shared(b);
+                if (a == b) return;
+                const uint32_t high = std::max(a, b);
+                uint32_t expected = high;
+                if (shared(high).compare_exchange_strong(expected, std::min(a, b), std::memory_order_relaxed)) {
+                    parent_[slots + lost++] = high;
+                    return;
+                }
+            }
+        };
+        if (tile.empty()) return 0;
+        if (tile.left) {
+            for (uint32_t y = 0; y < height_; ++y) {
+                const uint64_t* const bits = bits_ + uint64_t(y) * words_ + tile.left;
+                const uint32_t* const first = first_ + uint64_t(y) * words_ + tile.left;
+                if (bits[0] & bits[-1] >> 63) join(first[0], first[-1] + count_bits(run_starts(bits[-1])) - 1);
+            }
+        } else if (const uint32_t y = tile.top) {
+            const uint64_t *const bits = bits_ + uint64_t(y) * words_, *const above = bits - words_;
+            const uint32_t *const first = first_ + uint64_t(y) * words_, *const first_above = first - words_;
+            uint64_t last_contact = 0;
+            for (uint32_t k = 0; k < words_; ++k) {
+                const uint64_t contact = bits[k] & above[k];
+                uint64_t joins = contact & ~(contact << 1 | last_contact >> 63);
+                last_contact = contact;
+                const uint64x2_t starts = pair_of(run_starts(bits[k]), run_starts(above[k]));
+                const uint64x2_t before = vsubq_u64(pair_of(first[k], first_above[k]), vdupq_n_u64(1));
+                for (; joins; joins &= joins - 1) {
+                    const Edge found = locate(starts, before, joins ^ (joins - 1));
+                    join(found.a, found.b);
                 }
             }
         }
-        lost_[strip] = lost_count;
+        return lost;
     }
 
-    void tally(uint32_t strip) const {
-        const uint32_t begin = first_piece_[strip];
+    void tally(const Tile& tile) const {
+        if (!tile.step) {
+            roots_in_[tile.segment] = tile.empty() ? 0 : mark_roots(first_piece_[tile.segment], stop(0, tile.bottom - 1));
+            return;
+        }
+        for (uint32_t y = tile.top; y < tile.bottom; ++y)
+            roots_in_[uint64_t(tile.column) * bands_ + y] = tile.empty() ? 0 : mark_roots(first_piece_[tile.segment_of(y)], stop(tile.column, y));
+    }
+
+    // Marks the roots among pieces begin..end of a segment and returns their number.
+    uint32_t mark_roots(uint32_t begin, uint32_t end) const {
         uint32_t roots = 0;
-        if (strips_[strip] < strips_[strip + 1]) {
-            const uint32_t end = stop_[strips_[strip + 1] - 1];
-            const uint16x8_t weight = {1, 2, 4, 8, 16, 32, 64, 128};
-            const uint32x4_t four = vdupq_n_u32(4);
-            uint32x4_t number = vaddq_u32(vdupq_n_u32(begin), uint32x4_t{0, 1, 2, 3});
-            for (uint32_t piece = begin; piece < end; piece += 64) {
-                uint8_t bytes[8];
-                for (uint32_t i = 0; i < 8; ++i) {
-                    const uint32x4_t low = vceqq_u32(vld1q_u32(parent_ + piece + 8 * i), number);
-                    number = vaddq_u32(number, four);
-                    const uint32x4_t high = vceqq_u32(vld1q_u32(parent_ + piece + 8 * i + 4), number);
-                    number = vaddq_u32(number, four);
-                    const uint16x8_t both = vuzp1q_u16(vreinterpretq_u16_u32(low), vreinterpretq_u16_u32(high));
-                    bytes[i] = uint8_t(vaddvq_u16(vandq_u16(both, weight)));
-                }
-                uint64_t bits;
-                std::memcpy(&bits, bytes, 8);
-                if (end - piece < 64) bits &= (uint64_t{1} << (end - piece)) - 1;
-                root_bits_[piece / 64] = bits;
-                roots_before_[piece / 64] = roots;
-                roots += count_bits(bits);
+        const uint16x8_t weight = {1, 2, 4, 8, 16, 32, 64, 128};
+        const uint32x4_t four = vdupq_n_u32(4);
+        uint32x4_t number = vaddq_u32(vdupq_n_u32(begin), uint32x4_t{0, 1, 2, 3});
+        for (uint32_t piece = begin; piece < end; piece += 64) {
+            uint8_t bytes[8];
+            for (uint32_t i = 0; i < 8; ++i) {
+                const uint32x4_t low = vceqq_u32(vld1q_u32(parent_ + piece + 8 * i), number);
+                number = vaddq_u32(number, four);
+                const uint32x4_t high = vceqq_u32(vld1q_u32(parent_ + piece + 8 * i + 4), number);
+                number = vaddq_u32(number, four);
+                const uint16x8_t both = vuzp1q_u16(vreinterpretq_u16_u32(low), vreinterpretq_u16_u32(high));
+                bytes[i] = uint8_t(vaddvq_u16(vandq_u16(both, weight)));
             }
+            uint64_t bits;
+            std::memcpy(&bits, bytes, 8);
+            if (end - piece < 64) bits &= (uint64_t{1} << (end - piece)) - 1;
+            root_bits_[piece / 64] = bits;
+            roots_before_[piece / 64] = roots;
+            roots += count_bits(bits);
         }
-        labels_before_[strip + 1] = roots;
+        return roots;
     }
 
-    // strip: where to look for the root first; becomes the strip that holds it.
-    uint32_t label_of_root(uint32_t piece, uint32_t& strip) const {
-        if (piece < first_piece_[strip] || piece >= first_piece_[strip + 1])
-            strip = uint32_t(std::upper_bound(first_piece_.begin(), first_piece_.end(), piece) - first_piece_.begin()) - 1;
+    uint32_t sum() const {
+        uint32_t labels = 0;
+        for (uint64_t band = 0; band < bands_; ++band)
+            for (uint64_t column = 0; column < across_; ++column) {
+                labels_before_[band * across_ + column] = labels;
+                labels += roots_in_[column * bands_ + band];
+            }
+        return labels;
+    }
+
+    // segment: where to look for the root first; becomes the one that holds it.
+    uint32_t label_of_root(uint32_t piece, uint32_t& segment) const {
+        if (piece < first_piece_[segment] || piece >= first_piece_[segment + 1])
+            segment = uint32_t(std::upper_bound(first_piece_.begin(), first_piece_.end(), piece) - first_piece_.begin()) - 1;
         const uint64_t earlier = root_bits_[piece / 64] & ((uint64_t{1} << piece % 64) - 1);
-        return labels_before_[strip] + roots_before_[piece / 64] + count_bits(earlier) + 1;
+        return labels_before_[segment] + roots_before_[piece / 64] + count_bits(earlier) + 1;
     }
 
     // Puts the final label of every lost root into its slot, then makes the slot its parent. Other lanes may walk past such
     // a root meanwhile, before or after the change.
-    void name(uint32_t strip) const {
-        const uint32_t slots = first_slot_ + strip * lost_room_;
-        uint32_t found = strip; // neighbouring components tend to start in the same strip
-        for (uint32_t slot = slots; slot < slots + lost_[strip]; ++slot) {
+    void name(const Tile& tile, uint32_t slots, uint32_t lost) const {
+        uint32_t found = tile.segment; // neighbouring components tend to start in the same one
+        for (uint32_t slot = slots; slot < slots + lost; ++slot) {
             const uint32_t root = parent_[slot];
             uint32_t piece = root, next;
             while ((next = shared(piece).load(std::memory_order_acquire)) != piece && next < first_slot_) piece = next;
-            shared(slot).store(next == piece ? label_of_root(piece, found) : shared(next).load(std::memory_order_relaxed), std::memory_order_relaxed);
+            const uint32_t label = next == piece ? label_of_root(piece, found) : shared(next).load(std::memory_order_relaxed);
+            shared(slot).store(label, std::memory_order_relaxed);
             shared(root).store(slot, std::memory_order_release);
         }
     }
 
-    void fill(uint32_t strip) const {
-        uint32_t label = labels_before_[strip];
+    void fill(const Tile& tile) const {
+        if (tile.empty()) return;
+        uint32_t label = 0;
         uint32_t* const parent = parent_;
-        for (uint32_t y = strips_[strip]; y < strips_[strip + 1]; ++y) {
+        for (uint32_t y = tile.top; y < tile.bottom; ++y) {
+            if (tile.starts_segment(y)) label = labels_before_[tile.segment_of(y)];
             const uint64_t* const bits = bits_ + uint64_t(y) * words_;
             const uint32_t* const first = first_ + uint64_t(y) * words_;
             // Parents come earlier, so they hold their label by now, and so do slots.
@@ -415,22 +489,24 @@ private:
                 label += link == piece;
                 parent[piece] = link == piece ? label : known;
             };
-            uint32_t piece = first[0];
-            const uint32_t stop = stop_[y];
-            for (; stop - piece >= 4; piece += 4) {
+            uint32_t piece = first[tile.left];
+            const uint32_t end = stop(tile.column, y);
+            for (; end - piece >= 4; piece += 4) {
                 resolve(piece);
                 resolve(piece + 1);
                 resolve(piece + 2);
                 resolve(piece + 3);
             }
-            for (; piece < stop; ++piece) resolve(piece);
+            for (; piece < end; ++piece) resolve(piece);
 
             uint32_t* const row = out_ + uint64_t(y) * width_;
-            for (uint32_t k = 0; k < words_; ++k) {
-                const uint32_t pixels = std::min(64u, width_ - k * 64);
-                uint32_t tail[64], *const to = pixels < 64 ? tail : row + uint64_t(k) * 64;
+            // The rows of a strip are written in order, so a row may run over into the next.
+            const uint64_t writable = uint64_t(tile.step ? 1 : tile.bottom - y) * width_;
+            for (uint32_t k = tile.left; k < tile.right; ++k) {
+                const uint64_t x = uint64_t(k) * 64;
+                uint32_t tail[64], *const to = writable - x < 64 ? tail : row + x;
                 spread_labels(bits[k], parent + first[k], to);
-                if (pixels < 64) std::memcpy(row + uint64_t(k) * 64, tail, pixels * sizeof(uint32_t));
+                if (to == tail) std::memcpy(row + x, tail, std::min<uint64_t>(64, width_ - x) * sizeof(uint32_t));
             }
         }
     }
@@ -460,43 +536,59 @@ private:
     uint32_t* out_;
     uint32_t height_, width_, words_;
     unsigned lanes_;
-    std::vector<uint32_t> strips_;                // first row of each strip, then height_
-    uint32_t count_;                              // strips
-    mutable std::vector<uint32_t> labels_before_; // roots in earlier strips, once summed
-    mutable std::vector<uint32_t> lost_;          // slots used by each strip
-    uint32_t lost_room_;                          // slots a strip may need
-    std::vector<uint32_t> first_piece_;           // number of each strip's first piece, then first_slot_
-    uint32_t first_slot_ = 0;                     // slots are numbered after all pieces
-    uint64_t pieces_ = 0;                         // pieces and slots
-    uint64_t* bits_ = nullptr;                    // per word: its foreground
-    uint32_t* first_ = nullptr;                   // per word: number of its first piece
-    uint32_t* stop_ = nullptr;                    // per row: number after its last piece
-    uint32_t* parent_ = nullptr;                  // per piece, then per slot
-    uint64_t* root_bits_ = nullptr;               // per 64 pieces: which are roots
-    uint32_t* roots_before_ = nullptr;            // per 64 pieces: roots before them in the strip
+    std::vector<uint32_t> cuts_;          // first row of each strip or first word of each block, then the end
+    uint32_t count_ = 0;                  // tiles
+    uint32_t bands_ = 0, across_ = 0;     // the grid of segments
+    std::vector<uint32_t> first_piece_;   // per segment: number of its first piece; then first_slot_
+    mutable std::vector<uint32_t> lost_;  // per tile: slots in use
+    uint32_t lost_room_ = 0;              // slots a tile may need
+    uint32_t first_slot_ = 0;             // slots are numbered after all pieces
+    uint64_t pieces_ = 0;                 // pieces and slots
+    uint64_t* bits_ = nullptr;            // per word: its foreground
+    uint32_t* first_ = nullptr;           // per word: number of its first piece
+    uint32_t* stop_ = nullptr;            // see stop()
+    uint32_t* parent_ = nullptr;          // per piece, then per slot
+    uint64_t* root_bits_ = nullptr;       // per 64 pieces: which are roots
+    uint32_t* roots_before_ = nullptr;    // per 64 pieces: roots before them in the segment
+    uint32_t* roots_in_ = nullptr;        // per segment, but column by column: different lanes write different columns
+    uint32_t* labels_before_ = nullptr;   // per segment: roots in all earlier ones
 };
 
-} // namespace
+struct Plan {
+    unsigned lanes;
+    bool blocks;
+};
 
-namespace {
-unsigned lanes_for(uint64_t height, uint64_t width) {
+Plan plan_for(uint64_t height, uint64_t width) {
     // Joining two strips takes as long as scanning several rows, so a lane should have some more.
-    return unsigned(std::min<uint64_t>(std::max<uint64_t>(1, height / 16), parallel::choose_lanes(height * width, 16384)));
+    const uint64_t lanes = parallel::choose_lanes(height * width, 16384);
+    const uint64_t with_strips = std::min(lanes, std::max<uint64_t>(1, height / 16)), with_blocks = std::min(lanes, width / 2048);
+    return with_blocks > with_strips ? Plan{unsigned(with_blocks), true} : Plan{unsigned(with_strips), false};
 }
+
+// A single column has the same pixels in the same order as a single row.
+void lay_down(auto& height, auto& width) {
+    if (width == 1) std::swap(height, width);
+}
+
 } // namespace
 
-bool cpu_can_label(uint64_t height, uint64_t width) { return Labeling::most_pieces(height, width) < UINT32_MAX; }
+bool cpu_can_label(uint64_t height, uint64_t width) {
+    lay_down(height, width);
+    return Labeling::most_pieces(height, width, plan_for(height, width).blocks) < UINT32_MAX;
+}
 
 bool cpu_labels_faster(uint64_t height, uint64_t width) {
-    if (height >= 128 && width >= 64) return true;
-    // Few long rows keep few lanes busy, and narrow ones are mostly overhead. Nanoseconds, fitted to random masks of 1 to
-    // 128 rows or columns and 2^18 to 2^24 pixels on an M1 Ultra.
+    lay_down(height, width);
+    // Rows are mostly overhead if they are short. Nanoseconds, fitted to random masks on an M1 Ultra.
     const double rows = double(height), pixels = rows * double(width);
-    return (40 * rows + 0.9 * pixels) / lanes_for(height, width) < 350e3 + 0.15 * pixels;
+    return width >= 64 || (40 * rows + 0.9 * pixels) / plan_for(height, width).lanes < 350e3 + 0.15 * pixels;
 }
 
 uint32_t cpu_label(sm_context* context, const uint8_t* mask, uint32_t height, uint32_t width, uint32_t* out) {
-    Labeling labeling(mask, height, width, out, lanes_for(height, width));
+    lay_down(height, width);
+    const Plan plan = plan_for(height, width);
+    Labeling labeling(mask, height, width, out, plan.lanes, plan.blocks);
     const BufferPtr scratch = array::allocate(context, labeling.scratch_bytes());
     return labeling.run(mutable_data(scratch.get()));
 }
