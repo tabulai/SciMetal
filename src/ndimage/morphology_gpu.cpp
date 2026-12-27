@@ -3,6 +3,8 @@
 #include "morphology.hpp"
 #include "morphology_kernels.h"
 #include "core/device_io.hpp"
+#include "tile_network_gpu.hpp"
+#include "runtime/metal_compute.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -126,6 +128,14 @@ BufferPtr run_gpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan,
         return BufferPtr{};
     }
 
+    GpuOperationScope operation(context, true);
+    const uint32_t rank = plan.is_max ? static_cast<uint32_t>(plan.taps.taps.size()) - 1u : 0u;
+    if (BufferPtr output = run_gpu_network(
+            context, {plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, rank, plan.mode, cval_f32}, input)) {
+        operation.complete();
+        return output;
+    }
+
     gpu::doorbell();
     const gpu::Input single_in(context, input, plan.shape, /*raw_bool=*/true);
     const auto check_values = [&](const array::ConvertReport& report) -> std::string {
@@ -146,7 +156,6 @@ BufferPtr run_gpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan,
     const bool direct_f64 = plan.out_dtype == SM_FLOAT64;
     const bool needs_post_cast = array::is_int_or_bool(plan.out_dtype);
 
-    GpuOperationScope operation(context, true);
     BufferPtr tap_buf = upload_taps(context, plan.taps);
     const uint64_t gpu_out_bytes = direct_f64 ? elements * sizeof(double) : elements * sizeof(float);
     BufferPtr out_buf = array::allocate(context, gpu_out_bytes);
@@ -205,6 +214,13 @@ BufferPtr run_gpu_rank(sm_context* context, const RankPlan& plan, const sm_array
         }
     }
 
+    GpuOperationScope operation(context, true);
+    if (BufferPtr output = run_gpu_network(
+            context, {plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, plan.rank, plan.mode, cval_f32}, input)) {
+        operation.complete();
+        return output;
+    }
+
     gpu::doorbell();
     const gpu::Input single_in(context, input, plan.shape, /*raw_bool=*/true);
     const auto check_values = [&](const array::ConvertReport& report) -> std::string {
@@ -216,7 +232,6 @@ BufferPtr run_gpu_rank(sm_context* context, const RankPlan& plan, const sm_array
     const bool direct_f64 = plan.out_dtype == SM_FLOAT64;
     const bool needs_post_cast = array::is_int_or_bool(plan.out_dtype);
 
-    GpuOperationScope operation(context, true);
     const uint64_t gpu_out_bytes = direct_f64 ? elements * sizeof(double) : elements * sizeof(float);
     BufferPtr out_buf = array::allocate(context, gpu_out_bytes);
 

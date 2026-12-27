@@ -1,0 +1,41 @@
+#pragma once
+// A device-visible copy of an array together with the samples a window filter
+// reads beyond its edges, so that a kernel needs no boundary code at all.
+#include "core/array.hpp"
+
+#include <array>
+#include <cstdint>
+#include <functional>
+
+namespace sm::detail::ndimage {
+
+// Up to three axes, slowest first (missing ones have length and extent 1).
+// Entry i of an extended axis is position i + start of the array: windows of
+// `extent` samples that begin `start` samples from their output lie in one
+// piece at the output's own index.
+struct ExtendedLayout {
+    std::array<int64_t, 3> dims{1, 1, 1};
+    std::array<int64_t, 3> start{0, 0, 0};
+    std::array<int64_t, 3> extent{1, 1, 1};
+    uint32_t mode = 0;
+    int64_t length(int axis) const noexcept { return dims[axis] + extent[axis] - 1; }
+    int64_t elements() const noexcept { return length(0) * length(1) * length(2); }
+};
+
+struct ExtendedInput {
+    BufferPtr buffer;
+    // False when a value needs a closer look than this loader takes: one that is
+    // not finite or leaves the float32 range, an inexact integer, or no value
+    // of normal float32 magnitude at all.
+    bool ordinary = true;
+};
+
+// Copies `input` as float32, or in its own dtype if `native`; `cval` is the
+// sample of SM_NDIMAGE_CONSTANT in the same type. The copy is made in `bands`
+// runs of slices along the slowest axis longer than one, and ready(buffer, n)
+// is called whenever the first n slices are complete, for growing n up to all:
+// one call at a time, from any lane, while the others go on copying.
+ExtendedInput load_extended(sm_context*, const sm_array& input, const ExtendedLayout&, bool native, const void* cval,
+                            uint32_t bands, const std::function<void(const sm_buffer*, int64_t)>& ready);
+
+} // namespace sm::detail::ndimage

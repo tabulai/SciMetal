@@ -88,6 +88,13 @@ MTL::ComputePipelineState* resolve_pipeline(const char* kernel, const Specializa
 // one, lowers it. Builds the pipeline if needed.
 uint32_t max_threads_per_group(const char* kernel, const Specialization* specialization = nullptr);
 
+// Builds pipelines for kernels written at run time, whose shape depends on a
+// call's arguments. It takes milliseconds (tens of them the first time macOS
+// sees the source) and may run on any thread. The caller caches the result;
+// the pipelines stay valid for the life of the process.
+std::vector<MTL::ComputePipelineState*> compile_pipelines(const std::string& source,
+                                                          std::initializer_list<const char*> kernels);
+
 // Wakes an idle GPU while the caller is still preparing its input: the GPU
 // powers down after about 2 ms and then takes a further 0.35-0.5 ms to start a
 // command buffer. Returns at once; does nothing while the GPU is still awake.

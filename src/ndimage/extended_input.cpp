@@ -1,0 +1,242 @@
+// Copies of arrays extended by the boundary mode: see extended_input.hpp.
+#include "extended_input.hpp"
+#include "filters.hpp"
+#include "sm/detail/parallel.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+namespace sm::detail::ndimage {
+namespace {
+
+constexpr uint32_t infinity_bits = 0x7F800000u, least_normal_bits = 0x00800000u;
+constexpr uint32_t max_bands = 16;
+constexpr int64_t long_run = 2048; // values
+
+uint32_t magnitude_bits(float x) noexcept {
+    uint32_t bits;
+    std::memcpy(&bits, &x, sizeof bits);
+    return bits & 0x7FFFFFFFu;
+}
+
+#if defined(__ARM_NEON) && defined(__aarch64__)
+// Pairs of vectors past the caches, as memcpy moves long blocks: neither side
+// is read again soon, and the loads alone make the copy of a large array on
+// all cores 1.3 times faster.
+void load_pair(const void* from, uint32x4_t& a, uint32x4_t& b) noexcept {
+    __asm__("ldnp %q0, %q1, [%2]" : "=w"(a), "=w"(b) : "r"(from), "m"(*static_cast<const uint8_t(*)[32]>(from)));
+}
+// Short runs end in partly written cache lines, which such a store hands to
+// memory one by one.
+template<bool past_caches>
+void store_pair(void* to, uint32x4_t a, uint32x4_t b) noexcept {
+    if constexpr (past_caches) __asm__("stnp %q1, %q2, [%3]" : "=m"(*static_cast<uint8_t(*)[32]>(to)) : "w"(a), "w"(b), "r"(to));
+    else vst1q_u32_x2(static_cast<uint32_t*>(to), (uint32x4x2_t{{a, b}}));
+}
+uint32x4_t narrow(uint32x4_t a, uint32x4_t b) noexcept {
+    return vreinterpretq_u32_f32(
+        vcvt_high_f32_f64(vcvt_f32_f64(vreinterpretq_f64_u32(a)), vreinterpretq_f64_u32(b)));
+}
+#define SM_EXTENDED_NEON 1
+#endif
+
+// Copy n values and return the largest magnitude seen, as float32 bits: these
+// order like the numbers, with infinity and then NaN on top.
+template<bool past_caches>
+uint32_t copy_values(const float* in, float* out, int64_t n) noexcept {
+    int64_t i = 0;
+    uint32_t largest = 0;
+#ifdef SM_EXTENDED_NEON
+    uint32x4_t most0 = vdupq_n_u32(0), most1 = most0;
+    for (; i + 16 <= n; i += 16) {
+        uint32x4_t a, b, c, d;
+        load_pair(in + i, a, b);
+        load_pair(in + i + 8, c, d);
+        store_pair<past_caches>(out + i, a, b);
+        store_pair<past_caches>(out + i + 8, c, d);
+        // Doubling drops the sign and keeps the order.
+        most0 = vmaxq_u32(most0, vmaxq_u32(vshlq_n_u32(a, 1), vshlq_n_u32(b, 1)));
+        most1 = vmaxq_u32(most1, vmaxq_u32(vshlq_n_u32(c, 1), vshlq_n_u32(d, 1)));
+    }
+    largest = vmaxvq_u32(vmaxq_u32(most0, most1)) >> 1;
+#endif
+    for (; i < n; ++i) {
+        out[i] = in[i];
+        largest = std::max(largest, magnitude_bits(in[i]));
+    }
+    return largest;
+}
+template<bool past_caches>
+uint32_t copy_values(const double* in, float* out, int64_t n) noexcept {
+    int64_t i = 0;
+    uint32_t largest = 0;
+#ifdef SM_EXTENDED_NEON
+    uint32x4_t most0 = vdupq_n_u32(0), most1 = most0;
+    for (; i + 8 <= n; i += 8) {
+        uint32x4_t a, b, c, d;
+        load_pair(in + i, a, b);
+        load_pair(in + i + 4, c, d);
+        const uint32x4_t low = narrow(a, b), high = narrow(c, d);
+        store_pair<past_caches>(out + i, low, high);
+        most0 = vmaxq_u32(most0, vshlq_n_u32(low, 1));
+        most1 = vmaxq_u32(most1, vshlq_n_u32(high, 1));
+    }
+    largest = vmaxvq_u32(vmaxq_u32(most0, most1)) >> 1;
+#endif
+    for (; i < n; ++i) {
+        out[i] = static_cast<float>(in[i]);
+        largest = std::max(largest, magnitude_bits(out[i]));
+    }
+    return largest;
+}
+
+template<class T>
+uint32_t copy_run(const uint8_t* from, uint8_t* to, int64_t n) noexcept {
+    const T* const in = reinterpret_cast<const T*>(from);
+    float* const out = reinterpret_cast<float*>(to);
+    return n >= long_run ? copy_values<true>(in, out, n) : copy_values<false>(in, out, n);
+}
+
+// The sample a position takes its value from, or -1 for the constant.
+int64_t reach(int64_t position, int64_t length, uint32_t mode) noexcept {
+    return position >= 0 && position < length ? position : extend(position, length, mode);
+}
+
+struct Seen {
+    uint32_t largest = 0;
+    bool refused = false;
+};
+
+struct Loader {
+    const sm_array& input;
+    const ExtendedLayout& layout;
+    uint32_t src_dtype, dst_dtype;
+    uint64_t src_width, dst_width;
+    const void* cval;
+    uint8_t* target = nullptr;
+
+    void convert(const uint8_t* from, uint8_t* to, int64_t n, Seen& seen) const {
+        if (n <= 0) return;
+        if (src_dtype == dst_dtype && dst_dtype != SM_FLOAT32) {
+            std::memcpy(to, from, static_cast<size_t>(n) * dst_width);
+        } else if (src_dtype == SM_FLOAT32) {
+            seen.largest = std::max(seen.largest, copy_run<float>(from, to, n));
+        } else if (src_dtype == SM_FLOAT64) {
+            seen.largest = std::max(seen.largest, copy_run<double>(from, to, n));
+        } else {
+            array::ConvertReport report;
+            array::convert(from, src_dtype, to, dst_dtype, static_cast<uint64_t>(n), &report);
+            seen.refused |= report.filter_input_range_error() != nullptr;
+        }
+    }
+
+    // Entries [begin, end) of the extended copy.
+    void run(int64_t begin, int64_t end, Seen& seen) const {
+        const int64_t row_length = layout.length(2), rows = layout.length(1), width = layout.dims[2];
+        while (begin < end) {
+            const int64_t row = begin / row_length, column = begin - row * row_length;
+            const int64_t stop = std::min(row_length, column + end - begin);
+            uint8_t* const out = target + static_cast<uint64_t>(row * row_length) * dst_width;
+            const int64_t z = reach(row / rows + layout.start[0], layout.dims[0], layout.mode);
+            const int64_t y = reach(row % rows + layout.start[1], layout.dims[1], layout.mode);
+            if (z < 0 || y < 0) {
+                constant(out, column, stop);
+            } else {
+                const uint8_t* const line = static_cast<const uint8_t*>(input.data) +
+                                            static_cast<uint64_t>((z * layout.dims[1] + y) * width) * src_width;
+                const int64_t from = std::clamp(-layout.start[2], column, stop);
+                const int64_t to = std::clamp(width - layout.start[2], from, stop);
+                edge(line, out, column, from, seen);
+                convert(line + static_cast<uint64_t>(from + layout.start[2]) * src_width,
+                        out + static_cast<uint64_t>(from) * dst_width, to - from, seen);
+                edge(line, out, to, stop, seen);
+            }
+            begin += stop - column;
+        }
+    }
+    void constant(uint8_t* out, int64_t from, int64_t to) const {
+        for (int64_t i = from; i < to; ++i) std::memcpy(out + static_cast<uint64_t>(i) * dst_width, cval, dst_width);
+    }
+    void edge(const uint8_t* line, uint8_t* out, int64_t from, int64_t to, Seen& seen) const {
+        for (int64_t i = from; i < to; ++i) {
+            const int64_t x = reach(i + layout.start[2], layout.dims[2], layout.mode);
+            if (x < 0) constant(out, i, i + 1);
+            else convert(line + static_cast<uint64_t>(x) * src_width, out + static_cast<uint64_t>(i) * dst_width, 1, seen);
+        }
+    }
+};
+
+} // namespace
+
+ExtendedInput load_extended(sm_context* context, const sm_array& input, const ExtendedLayout& layout, bool native,
+                            const void* cval, uint32_t bands,
+                            const std::function<void(const sm_buffer*, int64_t)>& ready) {
+    // As in SciPy, the bytes of a bool array are numbers.
+    const uint32_t src_dtype = input.dtype == SM_BOOL ? uint32_t{SM_UINT8} : input.dtype;
+    const uint32_t dst_dtype = native ? src_dtype : uint32_t{SM_FLOAT32};
+    Loader loader{input, layout, src_dtype, dst_dtype, array::dtype_size(src_dtype), array::dtype_size(dst_dtype), cval};
+    const int64_t elements = layout.elements();
+    ExtendedInput out;
+    out.buffer = array::allocate(context, static_cast<uint64_t>(elements) * loader.dst_width);
+    loader.target = mutable_data(out.buffer.get()); // before the first commit: afterwards it would wait for the GPU
+
+    const int slow = layout.dims[0] > 1 ? 0 : 1;
+    const int64_t slices = layout.length(slow), slice = elements / slices;
+    bands = static_cast<uint32_t>(std::clamp<int64_t>(bands, 1, std::min<int64_t>(slices, max_bands)));
+    const auto band_begin = [&](uint64_t band) { return slices * static_cast<int64_t>(band) / bands; };
+    // Work is handed out in runs of whole rows, about 128 KiB of input each.
+    const int64_t row = layout.length(2), share = std::max<int64_t>(16384, (128 << 10) / static_cast<int64_t>(loader.src_width));
+    const int64_t chunk = row >= 2 * share ? share : std::max<int64_t>(1, share / row) * row;
+    std::array<int64_t, max_bands + 1> first_chunk{};
+    std::array<std::atomic<int64_t>, max_bands> left{};
+    for (uint32_t band = 0; band < bands; ++band) {
+        const int64_t chunks = ((band_begin(band + 1) - band_begin(band)) * slice + chunk - 1) / chunk;
+        first_chunk[band + 1] = first_chunk[band] + chunks;
+        left[band].store(chunks, std::memory_order_relaxed);
+    }
+    std::array<Seen, parallel::max_lanes> seen{};
+    std::atomic<int64_t> next{0};
+    std::mutex ready_mutex;
+    uint32_t announced = 0;
+    std::atomic<bool> failed{false};
+    parallel::run_lanes(parallel::choose_lanes(static_cast<uint64_t>(elements)), [&](unsigned lane) {
+        Seen mine;
+        for (uint32_t band = 0; !failed.load(std::memory_order_relaxed);) {
+            const int64_t index = next.fetch_add(1, std::memory_order_relaxed);
+            if (index >= first_chunk[bands]) break;
+            while (index >= first_chunk[band + 1]) ++band;
+            const int64_t begin = band_begin(band) * slice + (index - first_chunk[band]) * chunk;
+            loader.run(begin, std::min(begin + chunk, band_begin(band + 1) * slice), mine);
+            if (left[band].fetch_sub(1, std::memory_order_acq_rel) != 1) continue;
+            std::lock_guard lock(ready_mutex);
+            uint32_t complete = announced;
+            while (complete < bands && left[complete].load(std::memory_order_acquire) == 0) ++complete;
+            if (complete == announced) continue;
+            announced = complete;
+            try {
+                ready(out.buffer.get(), band_begin(complete));
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+                throw;
+            }
+        }
+        seen[lane] = mine;
+    });
+    uint32_t largest = 0;
+    for (const Seen& mine : seen) {
+        largest = std::max(largest, mine.largest);
+        out.ordinary &= !mine.refused;
+    }
+    if (src_dtype == SM_FLOAT32 || src_dtype == SM_FLOAT64)
+        out.ordinary &= largest > least_normal_bits && largest < infinity_bits;
+    return out;
+}
+
+} // namespace sm::detail::ndimage

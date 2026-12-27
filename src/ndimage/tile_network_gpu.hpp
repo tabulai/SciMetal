@@ -1,0 +1,25 @@
+#pragma once
+// The GPU route of rank filters and flat dense min/max through selection
+// networks (tile_network.hpp) compiled for the call's footprint and rank.
+#include "morphology.hpp"
+
+namespace sm::detail::ndimage {
+
+struct NetworkFilter {
+    const array::Shape& shape;
+    const MorphTapTable& taps;
+    uint32_t in_dtype, out_dtype;
+    uint32_t rank; // 0 for a minimum, taps - 1 for a maximum
+    uint32_t mode;
+    float cval; // the boundary constant as an input value
+};
+
+// Runs the filter if its network is compiled; null otherwise, and for inputs
+// that need the general kernels: values that are not finite or leave the range
+// of float32, or zeros of both signs where a zero is the result, whose sign
+// depends on the order of comparisons. The first call with a new footprint,
+// rank and type starts the compilation on another thread and waits for it no
+// longer than the general kernels would take; until then they serve the calls.
+BufferPtr run_gpu_network(sm_context*, const NetworkFilter&, const sm_array& input);
+
+} // namespace sm::detail::ndimage
