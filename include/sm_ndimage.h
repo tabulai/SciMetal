@@ -282,17 +282,19 @@ sm_status sm_ndimage_rank_filter(sm_context*, const sm_array* input,
                                  sm_array_result* out, sm_route_info* info);
 
 /* Both mask operations accept 2-D bool or uint8 with nonzero foreground.
- * They return SM_ENOTSUP for CPU execution. Descriptors and options use
+ * Their CPU engines need an arm64 processor (SM_ENOTSUP elsewhere) and give
+ * the same results as the Metal ones. Descriptors and options use
  * SM_ARRAY_ABI_VERSION. All outputs remain untouched on error. */
 
-/* Exact unit-spacing distances only, with axis lengths in [1, 32767].
- * Metal computes integer squared distances and the CPU returns float64 roots. */
+/* Exact unit-spacing distances only, with axis lengths in [1, 32767]: float64
+ * roots of integer squared distances. SM_EXECUTION_AUTO always runs on the CPU. */
 sm_status sm_ndimage_distance_transform_edt(sm_context*, const sm_array* input,
                                             const sm_route_options*, sm_array_result* out,
                                             sm_route_info* info);
 
 /* Four-connected components. Labels are int32, numbered in row-major order.
- * The image must contain between one and 2^31 - 3 pixels. */
+ * The image must contain between one and 2^31 - 3 pixels. SM_EXECUTION_AUTO
+ * runs on the CPU, except for large masks of few rows or few columns. */
 sm_status sm_ndimage_label(sm_context*, const sm_array* input, const sm_route_options*,
                            sm_array_result* out, uint32_t* count, sm_route_info* info);
 

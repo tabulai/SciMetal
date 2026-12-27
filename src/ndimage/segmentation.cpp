@@ -1,26 +1,38 @@
+// scipy.ndimage distance_transform_edt and label on 2-D masks: argument checks, routing and the Metal engines. The CPU
+// engines are in distance_cpu.cpp and label_cpu.cpp.
 #include "sm_ndimage.h"
 #include "core/array.hpp"
+#include "segmentation_cpu.hpp"
 
 #if defined(SM_ENABLE_METAL)
 #include "runtime/metal_compute.hpp"
 #include "sm/detail/parallel.hpp"
-#include <cstring>
 #endif
 
 namespace {
 using namespace sm::detail;
 
-array::Shape mask_shape(sm_context* ctx, const sm_array* input, const sm_route_options* options,
-                        sm_array_result* out, sm_route_info* info) {
+array::Shape mask_shape(const sm_array* input, const sm_route_options* options, sm_array_result* out, sm_route_info* info) {
     if (!out) throw Error(SM_EINVAL, "null segmentation output");
     array::check_route_info(info);
     array::check_options(options);
     const auto shape = array::checked_shape(input);
     if ((input->dtype != SM_BOOL && input->dtype != SM_UINT8) || shape.ndim != 2 || !shape.elements)
         throw Error(SM_ENOTSUP, "segmentation takes a nonempty 2-D bool or uint8 mask");
-    if (options->execution == SM_EXECUTION_CPU || storage_kind(ctx) != SM_BUFFER_METAL)
-        throw Error(SM_ENOTSUP, "native segmentation requires a Metal device");
     return shape;
+}
+
+// Whether to run on the CPU, given that its engine takes the shape and is likely to be the faster one. AUTO also uses it
+// where there is no GPU, and the GPU for shapes that the CPU engine does not take.
+bool on_cpu(sm_context* ctx, const sm_route_options* options, bool possible, bool faster) {
+    const bool metal = storage_kind(ctx) == SM_BUFFER_METAL;
+    if (options->execution == SM_EXECUTION_CPU || (options->execution != SM_EXECUTION_GPU && (faster || !metal))) {
+        if (possible) return true;
+        if (options->execution == SM_EXECUTION_CPU)
+            throw Error(SM_ENOTSUP, "CPU segmentation does not take this shape on this processor");
+    }
+    if (!metal) throw Error(SM_ENOTSUP, "GPU segmentation requires a Metal device");
+    return false;
 }
 
 #if defined(SM_ENABLE_METAL)
@@ -38,8 +50,9 @@ gpu::Grid tile_grid(Pair size) {
 }
 
 BufferPtr copy_mask(sm_context* ctx, const sm_array* input, uint64_t count) {
+    gpu::doorbell();
     auto mask = array::allocate(ctx, count);
-    std::memcpy(mutable_data(mask.get()), input->data, count);
+    array::convert(input->data, SM_UINT8, mutable_data(mask.get()), SM_UINT8, count);
     return mask;
 }
 
@@ -105,9 +118,18 @@ BufferPtr labels(sm_context* ctx, const sm_array* input, const array::Shape& sha
 sm_status sm_ndimage_distance_transform_edt(sm_context* ctx, const sm_array* input, const sm_route_options* options,
                                             sm_array_result* out, sm_route_info* info) {
     return sm::detail::api(ctx, [&] {
-        const auto shape = mask_shape(ctx, input, options, out, info);
+        const auto shape = mask_shape(input, options, out, info);
         if (shape.dims[0] > 32767 || shape.dims[1] > 32767)
             throw Error(SM_ENOTSUP, "the exact distance transform requires axes of at most 32767 pixels");
+        if (on_cpu(ctx, options, sm::detail::ndimage::cpu_can_measure(shape.dims[0], shape.dims[1]), true)) {
+            auto result = array::allocate(ctx, shape.elements * sizeof(double));
+            sm::detail::ndimage::cpu_distance_transform(ctx, static_cast<const uint8_t*>(input->data), uint32_t(shape.dims[0]),
+                                                        uint32_t(shape.dims[1]),
+                                                        reinterpret_cast<double*>(mutable_data(result.get())));
+            array::publish(out, std::move(result), SM_FLOAT64, shape);
+            array::report(info, SM_EXECUTION_CPU, SM_INT32, "exact squared distances with a float64 square root");
+            return;
+        }
 #if defined(SM_ENABLE_METAL)
         GpuOperationScope operation(ctx, true);
         array::publish(out, distances(ctx, input, shape), SM_FLOAT64, shape);
@@ -123,10 +145,20 @@ sm_status sm_ndimage_label(sm_context* ctx, const sm_array* input, const sm_rout
                            sm_array_result* out, uint32_t* count, sm_route_info* info) {
     return sm::detail::api(ctx, [&] {
         if (!count) throw Error(SM_EINVAL, "null label count");
-        const auto shape = mask_shape(ctx, input, options, out, info);
+        const auto shape = mask_shape(input, options, out, info);
         // SciPy promotes its labels to intp at 2^31 - 2 elements.
         if (shape.elements >= (uint64_t{1} << 31) - 2)
             throw Error(SM_ENOTSUP, "the mask is too large for int32 labels");
+        if (on_cpu(ctx, options, sm::detail::ndimage::cpu_can_label(shape.dims[0], shape.dims[1]),
+                   sm::detail::ndimage::cpu_labels_faster(shape.dims[0], shape.dims[1]))) {
+            auto result = array::allocate(ctx, shape.elements * sizeof(uint32_t));
+            *count = sm::detail::ndimage::cpu_label(ctx, static_cast<const uint8_t*>(input->data), uint32_t(shape.dims[0]),
+                                                    uint32_t(shape.dims[1]),
+                                                    reinterpret_cast<uint32_t*>(mutable_data(result.get())));
+            array::publish(out, std::move(result), SM_INT32, shape);
+            array::report(info, SM_EXECUTION_CPU, SM_INT32);
+            return;
+        }
 #if defined(SM_ENABLE_METAL)
         GpuOperationScope operation(ctx, true);
         array::publish(out, labels(ctx, input, shape, *count), SM_INT32, shape);
