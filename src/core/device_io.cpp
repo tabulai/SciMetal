@@ -144,18 +144,25 @@ Input::Input(sm_context* context, const sm_array& array, const array::Shape& sha
     if (!single_) single_ = array::load_single(context, array, shape, &report_, raw_bool);
 }
 
-void Input::encode(Batch& batch) const {
-    const uint64_t scalars = elements_ * (array::is_complex(array_.dtype) ? 2 : 1);
+void Input::encode(Batch& batch, uint64_t begin, uint64_t end) const {
+    const uint64_t per_element = array::is_complex(array_.dtype) ? 2 : 1, scalars = (end - begin) * per_element;
+    if (!scalars) return;
+    const auto from = [&](const sm_buffer* buffer, uint64_t scalar_bytes) {
+        Binding binding = bind(buffer, context_);
+        binding.offset += begin * per_element * scalar_bytes;
+        return binding;
+    };
+    const uint64_t raw_bytes = array::dtype_size(array_.dtype) / per_element;
     if (kernel_ && peaks_)
         batch.dispatch(kernel_, io_params(scalars, false),
-                       {bind(raw_.get(), context_), bind(single_.get(), context_), bind(peaks_.get(), context_)},
+                       {from(raw_.get(), raw_bytes), from(single_.get(), sizeof(float)), bind(peaks_.get(), context_)},
                        io_groups(scalars));
     else if (kernel_)
-        batch.dispatch(kernel_, io_params(scalars, false), {bind(raw_.get(), context_), bind(single_.get(), context_)},
+        batch.dispatch(kernel_, io_params(scalars, false), {from(raw_.get(), raw_bytes), from(single_.get(), sizeof(float))},
                        io_groups(scalars));
     else if (peaks_)
         batch.dispatch("sm_io_peaks_f32", io_params(scalars, false),
-                       {bind(single_.get(), context_), bind(peaks_.get(), context_)}, io_groups(scalars));
+                       {from(single_.get(), sizeof(float)), bind(peaks_.get(), context_)}, io_groups(scalars));
 }
 
 std::vector<array::ConvertReport> Input::reports(bool finished) const {

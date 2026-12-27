@@ -386,7 +386,12 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
     const uint64_t rows = banded ? head_rows : 1;
     const uint32_t bands = banded ? 20 : 1;
     array::ConvertReport report;
+    BufferPtr typed, owned;
+    std::unique_ptr<gpu::Input> direct;
     std::vector<std::unique_ptr<gpu::Batch>> batches; // after the buffers they bind: destroyed first, waiting
+    const auto store = [&](gpu::Batch& batch) {
+        if (cast) typed = gpu::encode_store(context, batch, bound[result_slot], program.out_dtype, elements, /*dense_safe=*/false);
+    };
     size_t next = 0;
     const auto loaded_rows = [&](const sm_buffer* source, uint64_t loaded) {
         if (loaded < rows && (next == schedule.size() || static_cast<double>(loaded) < schedule[next] * static_cast<double>(rows)))
@@ -401,15 +406,10 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
     };
     // An earlier result is read where it lies, a small integer type that the
     // kernels do not take is expanded by the GPU: no bands, one batch.
-    BufferPtr typed;
     const uint64_t input_bytes = elements * array::dtype_size(input.dtype);
-    BufferPtr owned = native ? find_owned(context, input.data, input_bytes) : BufferPtr();
-    std::unique_ptr<gpu::Input> direct;
+    if (native) owned = find_owned(context, input.data, input_bytes);
     if (!native && (array::is_small_int(input.dtype) || find_owned(context, input.data, input_bytes)))
         direct = std::make_unique<gpu::Input>(context, input, program.shape, /*raw_bool=*/true);
-    const auto store = [&](gpu::Batch& batch) {
-        if (cast) typed = gpu::encode_store(context, batch, bound[result_slot], program.out_dtype, elements, /*dense_safe=*/false);
-    };
     const char* error = nullptr;
     const auto check = [&](const array::ConvertReport& values) -> std::string {
         error = values.filter_input_range_error();
@@ -419,8 +419,16 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
         bound[input_slot] = owned ? owned.get() : direct->get();
         batches.push_back(std::make_unique<gpu::Batch>(context));
         gpu::Batch& batch = *batches.back();
-        if (direct) direct->encode(batch);
-        advance(batch, elements);
+        // Band by band, so that a converted band is filtered while it is still
+        // in the GPU's caches.
+        static const int setting = [] { const char* v = std::getenv("SM_DIRECT_BANDS"); return v ? std::atoi(v) : 8; }();
+        const uint64_t parts = direct && elements >= (uint64_t{1} << 22) ? static_cast<uint64_t>(setting) : 1;
+        for (uint64_t part = 0, begin = 0; part < parts; ++part) {
+            const uint64_t end = part + 1 == parts ? elements : elements * (part + 1) / parts / gpu::Input::range_step * gpu::Input::range_step;
+            if (direct) direct->encode(batch, begin, end);
+            advance(batch, end);
+            begin = end;
+        }
         store(batch);
         if (owned) batch.commit();
         else reason = direct->run(batch, check);

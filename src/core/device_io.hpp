@@ -22,7 +22,12 @@ public:
     bool direct() const noexcept { return direct_; }
     // Encodes the GPU's share of the conversion. Call once, before the first
     // dispatch that reads get(), in the same batch or an earlier one.
-    void encode(Batch&) const;
+    void encode(Batch& batch) const { encode(batch, 0, elements_); }
+    // The same for elements [begin, end) only, so that what reads them can come
+    // right after, while they are still in the GPU's caches. Take ranges in
+    // order; `begin` is a multiple of range_step, and so is `end` but for the last.
+    static constexpr uint64_t range_step = 16;
+    void encode(Batch& batch, uint64_t begin, uint64_t end) const;
     // Runs check(report), which returns why single precision cannot carry the
     // input's values, or "". Before the GPU has run, it knows only what the CPU
     // converted and what a small integer type can hold, and passes everything
