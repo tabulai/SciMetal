@@ -3,6 +3,7 @@
 #include "minmax_tiles.hpp"
 #include "minmax_tiles_kernels.h"
 #include "runtime/metal_compute.hpp"
+#include "sm/detail/parallel.hpp"
 #include "sm/detail/trace.hpp"
 
 #include <algorithm>
@@ -10,8 +11,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <memory>
+#include <span>
 
 namespace sm::detail::ndimage {
 namespace {
@@ -72,6 +73,10 @@ bool append_chain(TileProgram& program, const std::vector<Pass>& passes, uint32_
         if (!is_minmax(pass)) return false;
         if (minmax_identity(pass)) continue;
         if (!folds_once(pass)) return false;
+        if (gpu_minmax_use_vanherk(pass)) {
+            if (pass.mode == SM_NDIMAGE_CONSTANT && std::isnan(pass.cval)) return false;
+            program.long_windows = true;
+        }
         TileStage stage;
         stage.op = op_of(pass);
         stage.cval = pass.cval;
@@ -268,6 +273,27 @@ MTL::ComputePipelineState* pipeline(uint32_t element, size_t shape, const TileSt
     return state;
 }
 
+// When the GPU gets the rows loaded so far, as shares of the input. A command
+// buffer takes 0.15 to 0.25 ms to start, so sending a few rows at once hides much
+// of that behind the loading; on large inputs further bands keep the GPU busy
+// meanwhile, and the last one is short because it is all that is left to do once
+// the input is complete. (Measured: one early batch saves 10 to 20 % of the call
+// from 512 x 512 float64 to 2048 x 2048, more than one costs as much as it saves
+// there; at 4096 x 4096 the exact shares matter less than 5 %.)
+constexpr double early_share[] = {0.05}, streamed_shares[] = {0.15, 0.4, 0.7, 0.9};
+constexpr uint64_t least_banded_bytes = uint64_t{1} << 19, least_streamed_bytes = uint64_t{48} << 20;
+constexpr uint32_t loader_bands = 20;
+
+bool contains_nan(const float* values, uint64_t elements) {
+    std::atomic<bool> found{false};
+    parallel::parallel_for(elements, uint64_t{1} << 16, [&](unsigned, uint64_t begin, uint64_t end) {
+        bool any = false;
+        for (uint64_t i = begin; i < end; ++i) any |= values[i] != values[i];
+        if (any) found.store(true, std::memory_order_relaxed);
+    });
+    return found.load(std::memory_order_relaxed);
+}
+
 // Part of a stage's output: rows of its only slice, or whole slices.
 struct Extent {
     uint64_t first = 0, end = 0;
@@ -304,7 +330,7 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
         buffers[i] = array::allocate(context, elements * (i == result_slot && wide ? sizeof(double) : width));
         bound[i] = buffers[i].get();
     }
-    trace_mark("buffers");
+    trace_mark("tiles");
 
     std::vector<uint64_t> done(program.stages.size(), 0);
     const auto encode = [&](gpu::Batch& batch, const TileStage& stage, const Extent& part) {
@@ -365,35 +391,25 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
         return any;
     };
 
-    // Everything runs in bands: each batch takes the rows whose windows have
-    // been loaded through all stages. The last band is small, so that little is
-    // left to do once the input is complete.
-    static const std::vector<double> schedule = [] {
-        std::vector<double> parts;
-        const char* text = std::getenv("SM_TILE_BANDS");
-        for (const char* at = text ? text : "0.4,0.7,0.9"; *at;) {
-            char* end = nullptr;
-            parts.push_back(std::strtod(at, &end));
-            if (end == at) break;
-            at = *end ? end + 1 : end;
-        }
-        return parts;
-    }();
+    // Each batch takes the rows whose windows have been loaded through all stages.
     const TileStage& head = program.stages.front();
     const uint64_t head_rows = head.slices > 1 ? head.slices : head.height;
-    const bool banded = elements >= (uint64_t{1} << 20) && head_rows >= 32;
+    const uint64_t input_bytes = elements * array::dtype_size(input.dtype);
+    const bool banded = head_rows >= 32 && input_bytes >= least_banded_bytes;
+    const std::span<const double> schedule = input_bytes >= least_streamed_bytes ? std::span<const double>(streamed_shares)
+                                                                                : std::span<const double>(early_share);
     const uint64_t rows = banded ? head_rows : 1;
-    const uint32_t bands = banded ? 20 : 1;
+    const uint32_t bands = banded ? loader_bands : 1;
     array::ConvertReport report;
     std::vector<std::unique_ptr<gpu::Batch>> batches; // after the buffers they bind: destroyed first, waiting
     size_t next = 0;
     const auto loaded_rows = [&](const sm_buffer* source, uint64_t loaded) {
-        if (loaded < rows && (next == schedule.size() || static_cast<double>(loaded) < schedule[next] * static_cast<double>(rows)))
-            return;
-        while (next < schedule.size() && static_cast<double>(loaded) >= schedule[next] * static_cast<double>(rows)) ++next;
+        const double share = static_cast<double>(loaded) / static_cast<double>(rows);
+        if (loaded < rows && (next == schedule.size() || share < schedule[next])) return;
         bound[input_slot] = source;
         auto batch = std::make_unique<gpu::Batch>(context);
-        if (!advance(*batch, loaded * (elements / rows))) return;
+        if (!advance(*batch, loaded * (elements / rows))) return; // too few rows for a window yet
+        while (next < schedule.size() && share >= schedule[next]) ++next;
         batches.push_back(std::move(batch));
         batches.back()->commit();
     };
@@ -413,6 +429,10 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
             if (!allow_cpu_fallback)
                 throw Error(SM_ENOTSUP, error ? reason : "values exceed single-precision range; forced GPU cannot fall back to CPU");
             return BufferPtr{};
+        }
+        if (program.long_windows && report.has_nonfinite) {
+            const ReadView loaded = read(buffers[input_slot].get(), context);
+            if (contains_nan(reinterpret_cast<const float*>(loaded.data), elements)) return BufferPtr{};
         }
     }
     if (batches.empty()) {

@@ -29,6 +29,10 @@ struct TileProgram {
     // are then neither converted nor cast back, SM_FLOAT32 for everything else.
     uint32_t element = SM_FLOAT32;
     uint32_t buffers = 2;
+    // Some window is so long that the general kernels run it as van Herk passes.
+    // Those treat a NaN by its place in their blocks, so inputs with NaNs are
+    // left to them.
+    bool long_windows = false;
     std::vector<TileStage> stages;
 };
 
@@ -41,7 +45,8 @@ std::optional<TileProgram> plan_minmax_tiles(const CompositePlan&);
 // Runs a program; the result has the program's out_dtype. `refuse` looks at what
 // loading the input reported and returns why single precision cannot carry the
 // call, or nothing: then, as in run_gpu, the call throws SM_ENOTSUP or, with
-// allow_cpu_fallback, returns null and the reason.
+// allow_cpu_fallback, returns null and the reason. Null without a reason leaves
+// the call to the general kernels.
 BufferPtr run_minmax_tiles(sm_context*, const TileProgram&, const sm_array& input,
                            const std::function<std::string(const array::ConvertReport&)>& refuse,
                            bool allow_cpu_fallback, std::string& reason);
