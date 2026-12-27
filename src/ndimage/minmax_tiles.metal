@@ -30,19 +30,19 @@ struct Extension {
 };
 
 // `a` precedes `b` in the window: it stays unless b is strictly better, and a
-// NaN b never is.
+// NaN b never is. A NaN a would stay, so the kernels keep it out.
 template <bool Max, typename A> inline A pick(A a, A b) { return select(a, b, Max ? b > a : b < a); }
+// The same where a may be a NaN, which loses, and b is none.
+template <bool Max, typename A> inline A pick_first(A a, A b) { return select(b, a, Max ? a >= b : a <= b); }
 
-// A NaN that is not the window's first element is ignored.
-template <bool Max> inline float ignore_nan(float v) { return isnan(v) ? (Max ? -INFINITY : INFINITY) : v; }
-template <bool Max> inline ushort ignore_nan(ushort v) { return v; }
-template <bool Max> inline short ignore_nan(short v) { return v; }
 inline bool is_nan(float v) { return isnan(v); }
 inline bool is_nan(ushort) { return false; }
 inline bool is_nan(short) { return false; }
+// Loses against every element, or ties.
 template <bool Max> inline float never(float) { return Max ? -INFINITY : INFINITY; }
 template <bool Max> inline ushort never(ushort) { return Max ? 0 : 0xFFFF; }
 template <bool Max> inline short never(short) { return Max ? short(-0x8000) : short(0x7FFF); }
+template <bool Max, typename A> inline A ignore_nan(A v) { return is_nan(v) ? never<Max>(v) : v; }
 
 inline float cval_as(constant SMNdimageTilesParams& p, float) { return p.cval; }
 inline ushort cval_as(constant SMNdimageTilesParams& p, ushort) { return ushort(p.integer_cval); }
@@ -133,6 +133,77 @@ inline void widen_window(thread A (&v)[N][C], uint size, uint lane) {
         for (uint c = 0; c < C; ++c) v[r][c] = pick<Max>(v[r][c], same || c + 1u == C ? turned[c] : turned[c + 1u]);
     }
 }
+
+// Reads window row `j` (0 is the top row of the first window) of all C columns
+// and runs `use` for each with the element in v. Rows are read in ascending
+// order. Inside, where every row exists, stepping to the next one is a single
+// addition per column; that is most of the array, and it is what keeps the
+// address arithmetic from costing more than the comparisons.
+#define SM_TILES_READ(j, use)                                                  \
+    {                                                                          \
+        bool row_off = false;                                                  \
+        if (!Inside) {                                                         \
+            const int row = top + int(j);                                      \
+            const uint start = uint(down.at(row)) * p.width;                   \
+            row_off = tiles_cval && p.mode_y == 4u && down.off(row);           \
+            for (uint c = 0; c < C; ++c) at[c] = start + column[c];            \
+        }                                                                      \
+        for (uint c = 0; c < C; ++c) {                                         \
+            A v = A(src[at[c]]);                                               \
+            if (tiles_cval) v = select(v, cval, off[c] || row_off);            \
+            use;                                                               \
+            if (Inside) at[c] += p.width;                                      \
+        }                                                                      \
+    }
+
+// Folds each column over the N windows of size_y rows, ignoring NaNs. Returns
+// true on lanes that may have met one (or infinities of both signs) among the
+// windows' first elements.
+template <bool Inside, typename S, typename A, uint N, uint C>
+inline bool fold_rows(constant SMNdimageTilesParams& p, device const S* src, thread const Extension& down, int top,
+                      thread const uint (&column)[C], thread const bool (&off)[C], A cval, thread A (&lo)[N][C],
+                      thread A (&hi)[N][C]) {
+    uint at[C];
+    if (Inside) for (uint c = 0; c < C; ++c) at[c] = uint(top) * p.width + column[c];
+    A first[N][C];
+    for (uint r = 0; r < N; ++r) SM_TILES_READ(r, first[r][c] = v)
+    // Rows N - 1 ... size_y - 1 are in every window; the rows before them join
+    // from the bottom up, the rows after them from the top down.
+    A lo_run[C], hi_run[C];
+    for (uint c = 0; c < C; ++c) {
+        if (tiles_min) lo_run[c] = ignore_nan<false>(first[N - 1u][c]);
+        if (tiles_max) hi_run[c] = ignore_nan<true>(first[N - 1u][c]);
+    }
+    for (uint j = N; j < p.size_y; ++j)
+        SM_TILES_READ(j, { if (tiles_min) lo_run[c] = pick<false>(lo_run[c], v); if (tiles_max) hi_run[c] = pick<true>(hi_run[c], v); })
+    A sum = A(0);
+    for (uint r = N; r-- > 0u;) {
+        for (uint c = 0; c < C; ++c) {
+            if (is_same_v<A, float>) sum += first[r][c];
+            if (r + 1u < N) {
+                if (tiles_min) lo_run[c] = pick_first<false>(first[r][c], lo_run[c]);
+                if (tiles_max) hi_run[c] = pick_first<true>(first[r][c], hi_run[c]);
+            }
+            if (tiles_min) lo[r][c] = lo_run[c];
+            if (tiles_max) hi[r][c] = hi_run[c];
+        }
+    }
+    A next[N][C];
+    for (uint r = 1; r < N; ++r) SM_TILES_READ(p.size_y + r - 1u, next[r][c] = v)
+    for (uint r = 1; r < N; ++r) {
+        for (uint c = 0; c < C; ++c) {
+            if (tiles_min) {
+                lo_run[c] = r == 1u ? ignore_nan<false>(next[r][c]) : pick<false>(lo_run[c], next[r][c]);
+                lo[r][c] = pick<false>(lo[r][c], lo_run[c]);
+            }
+            if (tiles_max) {
+                hi_run[c] = r == 1u ? ignore_nan<true>(next[r][c]) : pick<true>(hi_run[c], next[r][c]);
+                hi[r][c] = pick<true>(hi[r][c], hi_run[c]);
+            }
+        }
+    }
+    return is_nan(sum);
+}
 } // namespace
 
 template <typename S, typename A, uint N, uint C>
@@ -149,110 +220,58 @@ kernel void sm_ndimage_minmax_tiles(constant SMNdimageTilesParams& p [[buffer(0)
     if (x0 >= p.width || y0 >= p.end_row) return;
     const uint slice = (p.first_slice + group.z) * p.height * p.width;
     device const S* src = source + slice;
-    const uint size_y = p.size_y, size_x = p.size_x;
     const A cval = cval_as(p, A(0));
 
     // The array column of every lane and register, the same for all rows.
     uint column[C];
     bool off[C];
-    {
-        const Extension along(p.width, p.mode_x);
-        for (uint c = 0; c < C; ++c) {
-            const int x = int(x0 + lane + 32u * c) - int(p.before_x);
-            column[c] = uint(along.at(x));
-            off[c] = tiles_cval && p.mode_x == 4u && along.off(x);
-        }
+    const Extension along(p.width, p.mode_x), down(p.height, p.mode_y);
+    for (uint c = 0; c < C; ++c) {
+        const int x = int(x0 + lane + 32u * c) - int(p.before_x);
+        column[c] = uint(along.at(x));
+        off[c] = tiles_cval && p.mode_x == 4u && along.off(x);
     }
-    const Extension down(p.height, p.mode_y);
     const int top = int(y0) - int(p.before_y);
-#define SM_TILES_ROW(j)                                                                                  \
-    const int row_ = top + int(j);                                                                       \
-    const bool row_off = tiles_cval && p.mode_y == 4u && down.off(row_);                                 \
-    device const S* row = src + uint(down.at(row_)) * p.width;
-#define SM_TILES_AT(c) (tiles_cval ? select(A(row[column[c]]), cval, off[c] || row_off) : A(row[column[c]]))
-#define SM_TILES_EACH for (uint c = 0; c < C; ++c)
-
-    A first[N][C]; // window rows 0 ... N - 1: row r is the first of output row r's window
-    for (uint r = 0; r < N; ++r) {
-        SM_TILES_ROW(r)
-        SM_TILES_EACH first[r][c] = SM_TILES_AT(c);
-    }
-    uint nan_rows[C]; // bit r: that first element is NaN, and so is the column's extremum
-    SM_TILES_EACH {
-        nan_rows[c] = 0u;
-        for (uint r = 0; r < N; ++r) nan_rows[c] |= is_nan(first[r][c]) ? 1u << r : 0u;
-    }
+    const bool inside = top >= 0 && top + int(N + p.size_y) - 1 <= int(p.height);
 
     A lo[N][C], hi[N][C];
-    {
-        // Rows N - 1 ... size_y - 1 are in every window; the rows before them
-        // join from the bottom up, the rows after them from the top down.
-        A lo_run[C], hi_run[C];
-        SM_TILES_EACH {
-            if (tiles_min) lo_run[c] = ignore_nan<false>(first[N - 1u][c]);
-            if (tiles_max) hi_run[c] = ignore_nan<true>(first[N - 1u][c]);
-        }
-        for (uint j = N; j < size_y; ++j) {
-            SM_TILES_ROW(j)
-            SM_TILES_EACH {
-                const A v = SM_TILES_AT(c);
-                if (tiles_min) lo_run[c] = pick<false>(lo_run[c], v);
-                if (tiles_max) hi_run[c] = pick<true>(hi_run[c], v);
+    const bool doubtful = inside ? fold_rows<true>(p, src, down, top, column, off, cval, lo, hi)
+                                 : fold_rows<false>(p, src, down, top, column, off, cval, lo, hi);
+    // A column whose first element is NaN has the extremum NaN, which the
+    // horizontal step ignores (and which returns at the end, see below).
+    uint nan_rows[C];
+    for (uint c = 0; c < C; ++c) nan_rows[c] = 0u;
+    constexpr bool Inside = false;
+    uint at[C];
+    if (doubtful) {
+        for (uint r = 0; r < N; ++r) SM_TILES_READ(r, {
+            if (is_nan(v)) {
+                nan_rows[c] |= 1u << r;
+                if (tiles_min) lo[r][c] = never<false>(v);
+                if (tiles_max) hi[r][c] = never<true>(v);
             }
-        }
-        for (uint r = N; r-- > 0u;) SM_TILES_EACH {
-            if (r + 1u < N) {
-                if (tiles_min) lo_run[c] = pick<false>(ignore_nan<false>(first[r][c]), lo_run[c]);
-                if (tiles_max) hi_run[c] = pick<true>(ignore_nan<true>(first[r][c]), hi_run[c]);
-            }
-            if (tiles_min) lo[r][c] = lo_run[c];
-            if (tiles_max) hi[r][c] = hi_run[c];
-        }
-        A next[N][C];
-        for (uint r = 1; r < N; ++r) {
-            SM_TILES_ROW(size_y + r - 1u)
-            SM_TILES_EACH next[r][c] = SM_TILES_AT(c);
-        }
-        for (uint r = 1; r < N; ++r) SM_TILES_EACH {
-            if (tiles_min) {
-                lo_run[c] = r == 1u ? ignore_nan<false>(next[r][c]) : pick<false>(lo_run[c], next[r][c]);
-                lo[r][c] = pick<false>(lo[r][c], lo_run[c]);
-            }
-            if (tiles_max) {
-                hi_run[c] = r == 1u ? ignore_nan<true>(next[r][c]) : pick<true>(hi_run[c], next[r][c]);
-                hi[r][c] = pick<true>(hi[r][c], hi_run[c]);
-            }
-        }
+        })
+    }
+    if (p.size_x > 1u) {
+        if (tiles_min) widen_window<false>(lo, p.size_x, lane);
+        if (tiles_max) widen_window<true>(hi, p.size_x, lane);
     }
 
-    if (size_x > 1u) {
-        for (uint r = 0; r < N; ++r) SM_TILES_EACH {
-            const bool drop = (nan_rows[c] >> r) & 1u; // never set for integers
-            if (tiles_min) lo[r][c] = select(lo[r][c], never<false>(A(0)), drop);
-            if (tiles_max) hi[r][c] = select(hi[r][c], never<true>(A(0)), drop);
-        }
-        if (tiles_min) widen_window<false>(lo, size_x, lane);
-        if (tiles_max) widen_window<true>(hi, size_x, lane);
+    const uint rows = p.end_row - y0;
+    for (uint c = 0; c < C; ++c) {
+        const uint k = lane + 32u * c;
+        if (k >= p.out_columns || x0 + k >= p.width) continue;
+        uint to = slice + y0 * p.width + x0 + k;
+        for (uint r = 0; r < N; ++r, to += p.width)
+            if (r < rows) finish(dst, operand_a, operand_b, to, tiles_min ? lo[r][c] : hi[r][c], tiles_max ? hi[r][c] : lo[r][c]);
     }
-
-    uint any_nan = 0u;
-    for (uint r = 0; r < N; ++r) SM_TILES_EACH {
-        const uint x = x0 + lane + 32u * c, y = y0 + r;
-        if (lane + 32u * c >= p.out_columns || x >= p.width || y >= p.end_row) continue;
-        finish(dst, operand_a, operand_b, slice + y * p.width + x, tiles_min ? lo[r][c] : hi[r][c], tiles_max ? hi[r][c] : lo[r][c]);
-    }
-    SM_TILES_EACH any_nan |= nan_rows[c];
-    if (any_nan == 0u) return;
+    if (!doubtful) return;
     // Windows that begin with a NaN give that NaN.
-    for (uint r = 0; r < N; ++r) {
-        SM_TILES_ROW(r)
-        SM_TILES_EACH {
-            const uint x = x0 + lane + 32u * c, y = y0 + r;
-            if (((nan_rows[c] >> r) & 1u) == 0u || lane + 32u * c >= p.out_columns || x >= p.width || y >= p.end_row) continue;
-            const A v = SM_TILES_AT(c);
-            finish(dst, operand_a, operand_b, slice + y * p.width + x, v, v);
-        }
-    }
+    for (uint r = 0; r < N; ++r) SM_TILES_READ(r, {
+        const uint k = lane + 32u * c;
+        if (((nan_rows[c] >> r) & 1u) != 0u && k < p.out_columns && x0 + k < p.width && r < rows)
+            finish(dst, operand_a, operand_b, slice + (y0 + r) * p.width + x0 + k, v, v);
+    })
 }
 
 #define SM_TILES_KERNEL(tag, S, A, N, C)                                                                  \
