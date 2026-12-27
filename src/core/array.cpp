@@ -1,3 +1,6 @@
+#if defined(SM_ENABLE_METAL)
+#include "../runtime/metal_compute.hpp"
+#endif
 #include "array.hpp"
 #include "sm/detail/parallel.hpp"
 
@@ -841,6 +844,17 @@ sm_status sm_array_astype(sm_context* context, const sm_array* input, uint32_t d
         array::convert(input->data, input->dtype, sm::detail::mutable_data(buffer.get()), dtype, shape.elements);
         array::publish(out, std::move(buffer), dtype, shape);
     });
+}
+
+void sm_warm_up(void) {
+#if defined(SM_ENABLE_METAL)
+    sm::detail::gpu::warm_up();
+#endif
+}
+void sm_warm_up_finish(void) {
+#if defined(SM_ENABLE_METAL)
+    sm::detail::gpu::warm_up_finish();
+#endif
 }
 
 uint32_t sm_array_capabilities(void) {

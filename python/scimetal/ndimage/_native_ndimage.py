@@ -151,9 +151,10 @@ def separable_filter(function: str, array: np.ndarray, passes, out_dtype=None) -
         slot.kind, slot.axis, slot.mode = kind, axis, mode
         slot.origin, slot.size, slot.cval = origin, size, cval
         if weights is not None:
-            weights = np.require(weights, dtype=np.float64, requirements=("C", "A"))
+            if weights.dtype.char != "d" or not weights.flags.c_contiguous or not weights.flags.aligned:
+                weights = np.require(weights, dtype=np.float64, requirements=("C", "A"))
             keep.append(weights)
-            slot.weights = weights.ctypes.data
+            slot.weights = weights.__array_interface__["data"][0]
     options = _native.route_options()
     info = _native.new_route_info()
     result = _native.ArrayResult()

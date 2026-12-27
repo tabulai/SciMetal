@@ -33,12 +33,15 @@ from .._config import get_device, get_precision
 from .._dispatch import NotAccelerated, Route, accelerated, last_route, record
 from . import _native_ndimage as _nd
 from ._filters import (
+    _MINMAX_NS,
+    _WINDOW_OVERHEAD_US,
     _axis,
     _axes,
     _cval,
     _decline,
     _index,
     _input,
+    _largest,
     _mode,
     _output,
     _run,
@@ -62,6 +65,27 @@ __all__ = [
     "rank_filter",
     "white_tophat",
 ]
+
+
+def _extrema_cost(footprint, structure=None, passes=1) -> dict:
+    """SciPy's cost of `passes` erosions or dilations, for ``_input``."""
+    window = footprint if structure is None else structure
+    if window is None:
+        return {"axis_ns": passes * _MINMAX_NS}
+    if type(window) is not np.ndarray:
+        return {}
+    taps = np.count_nonzero(footprint) if type(footprint) is np.ndarray else window.size
+    if structure is None and taps == window.size:
+        return {"axis_ns": passes * _MINMAX_NS}     # a full box is separable
+    return {"window_ns": passes * 1.7 * taps, "overhead_us": _WINDOW_OVERHEAD_US}
+
+
+def _rank_cost(size, footprint, ndim: int) -> dict:
+    if type(footprint) is np.ndarray:
+        taps = np.count_nonzero(footprint)
+    else:
+        taps = _largest(size) ** ndim if footprint is None else 0
+    return {"window_ns": 10.0 * taps, "overhead_us": _WINDOW_OVERHEAD_US}
 
 
 def _minmax_pass(ndim: int, kind: int, size, axis, mode, cval, origin) -> tuple:
@@ -234,7 +258,7 @@ def _run_minmax_spec(function: str, array: np.ndarray, separable: bool, spec, is
 
 @accelerated("ndimage.minimum_filter1d")
 def minimum_filter1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0, origin=0):
-    array = _input(input)
+    array = _input(input, window_ns=_MINMAX_NS)
     target, out_dtype = _output(output, array)
     passes = [_minmax_pass(array.ndim, _nd.MINIMUM, size, axis, mode, cval, origin)]
     return _run("ndimage.minimum_filter1d", array, passes, target, out_dtype)
@@ -242,7 +266,7 @@ def minimum_filter1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0
 
 @accelerated("ndimage.maximum_filter1d")
 def maximum_filter1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0, origin=0):
-    array = _input(input)
+    array = _input(input, window_ns=_MINMAX_NS)
     target, out_dtype = _output(output, array)
     passes = [_minmax_pass(array.ndim, _nd.MAXIMUM, size, axis, mode, cval, origin)]
     return _run("ndimage.maximum_filter1d", array, passes, target, out_dtype)
@@ -250,7 +274,7 @@ def maximum_filter1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0
 
 @accelerated("ndimage.minimum_filter")
 def minimum_filter(input, size=None, footprint=None, output=None, mode="reflect", cval=0.0, origin=0, *, axes=None):
-    array = _input(input)
+    array = _input(input, **_extrema_cost(footprint))
     target, out_dtype = _output(output, array)
     separable, spec, warn_ignored = _prepare_minmax_spec(
         array.ndim, size, footprint, None, mode, cval, origin, axes, is_max=False)
@@ -259,7 +283,7 @@ def minimum_filter(input, size=None, footprint=None, output=None, mode="reflect"
 
 @accelerated("ndimage.maximum_filter")
 def maximum_filter(input, size=None, footprint=None, output=None, mode="reflect", cval=0.0, origin=0, *, axes=None):
-    array = _input(input)
+    array = _input(input, **_extrema_cost(footprint))
     target, out_dtype = _output(output, array)
     separable, spec, warn_ignored = _prepare_minmax_spec(
         array.ndim, size, footprint, None, mode, cval, origin, axes, is_max=True)
@@ -362,7 +386,7 @@ def _constant_rank_1d(array, out_dtype, width, mode, cval):
 
 def _rank_common(function: str, input, rank_arg, size, footprint, output, mode, cval, origin, operation: str, axes):
     warn_ignored = (size is not None) and (footprint is not None)
-    array = _input(input)
+    array = _input(input, **_rank_cost(size, footprint, np.ndim(input)))
     target, out_dtype = _output(output, array)
     axes_t = _axes(axes, array.ndim, allow_negative_scalar=False)
     num_axes = len(axes_t)
@@ -501,7 +525,7 @@ def _retag_route(function: str):
 def grey_erosion(input, size=None, footprint=None, structure=None, output=None, mode="reflect", cval=0.0, origin=0,
                  *, axes=None):
     _check_grey_args(size, footprint, structure)
-    array = _input(input)
+    array = _input(input, **_extrema_cost(footprint, structure))
     target, out_dtype = _output(output, array)
     separable, spec, warn_ignored = _prepare_minmax_spec(
         array.ndim, size, footprint, structure, mode, cval, origin, axes, is_max=False, is_dilation=False)
@@ -512,7 +536,7 @@ def grey_erosion(input, size=None, footprint=None, structure=None, output=None, 
 def grey_dilation(input, size=None, footprint=None, structure=None, output=None, mode="reflect", cval=0.0, origin=0,
                   *, axes=None):
     _check_grey_args(size, footprint, structure)
-    array = _input(input)
+    array = _input(input, **_extrema_cost(footprint, structure))
     target, out_dtype = _output(output, array)
     separable, spec, warn_ignored = _prepare_minmax_spec(
         array.ndim, size, footprint, structure, mode, cval, origin, axes, is_max=True, is_dilation=True)
@@ -522,7 +546,7 @@ def grey_dilation(input, size=None, footprint=None, structure=None, output=None,
 def _grey_open_or_close(function: str, input, size, footprint, structure, output, mode, cval, origin, axes,
                         *, opening: bool):
     _check_grey_args(size, footprint, structure)
-    array = _input(input)
+    array = _input(input, **_extrema_cost(footprint, structure, passes=2))
     target, out_dtype = _output(output, array)
     sep_er, spec_er, warn_er = _prepare_minmax_spec(
         array.ndim, size, footprint, structure, mode, cval, origin, axes, is_max=False, is_dilation=False)
@@ -566,7 +590,7 @@ def morphological_gradient(input, size=None, footprint=None, structure=None, out
     _check_grey_args(size, footprint, structure)
     if output is not None and not isinstance(output, np.ndarray):
         _decline("non-array output goes to SciPy")
-    array = _input(input)
+    array = _input(input, **_extrema_cost(footprint, structure, passes=2))
     target, out_dtype = _output(output, array)
     if array.dtype == np.bool_ or out_dtype == np.bool_:
         _decline("boolean morphological_gradient goes to SciPy")
@@ -603,7 +627,7 @@ def morphological_laplace(input, size=None, footprint=None, structure=None, outp
     _check_grey_args(size, footprint, structure)
     if output is not None and not isinstance(output, np.ndarray):
         _decline("non-array output goes to SciPy")
-    array = _input(input)
+    array = _input(input, **_extrema_cost(footprint, structure, passes=2))
     target, out_dtype = _output(output, array)
     if array.dtype == np.bool_ or out_dtype == np.bool_:
         _decline("boolean morphological_laplace goes to SciPy")
@@ -637,7 +661,7 @@ def morphological_laplace(input, size=None, footprint=None, structure=None, outp
 
 def _tophat(function: str, input, size, footprint, structure, output, mode, cval, origin, axes, *, white: bool):
     _check_grey_args(size, footprint, structure)
-    array = _input(input)
+    array = _input(input, **_extrema_cost(footprint, structure, passes=2))
     target, out_dtype = _output(output, array)
     if target is not None and np.may_share_memory(target, array):
         _decline(f"in-place {function} goes to SciPy")

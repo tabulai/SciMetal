@@ -6,6 +6,7 @@ buffer cache when the last view is dropped.
 """
 from __future__ import annotations
 
+import atexit
 import ctypes
 import ctypes.util
 import functools
@@ -242,13 +243,16 @@ def as_native(array: np.ndarray) -> tuple[Array, np.ndarray]:
         raise NotAccelerated(f"no native path for dtype {array.dtype}")
     if not 1 <= array.ndim <= SM_MAX_NDIM:
         raise NotAccelerated(f"no native path for {array.ndim}-dimensional arrays")
-    held = np.require(array, requirements=("C", "A"))
-    if held.dtype != array.dtype or not 1 <= held.ndim <= SM_MAX_NDIM:
-        raise NotAccelerated("array could not be normalized to native C-contiguous aligned storage")
-    descriptor = Array(struct_size=ctypes.sizeof(Array), abi_version=SM_ARRAY_ABI_VERSION,
-                       data=held.ctypes.data, dtype=code, ndim=held.ndim)
-    for axis, extent in enumerate(held.shape):
-        descriptor.shape[axis] = extent
+    flags = array.flags
+    if flags.c_contiguous and flags.aligned:
+        held = array
+    else:
+        held = np.require(array, requirements=("C", "A"))
+        if held.dtype != array.dtype or not 1 <= held.ndim <= SM_MAX_NDIM:
+            raise NotAccelerated("array could not be normalized to native C-contiguous aligned storage")
+    shape = held.shape
+    descriptor = Array(_ARRAY_SIZE, SM_ARRAY_ABI_VERSION, held.__array_interface__["data"][0], code, len(shape),
+                       shape)
     return descriptor, held
 
 
@@ -280,7 +284,7 @@ def to_numpy(result: ArrayResult) -> np.ndarray:
     handle = result.buffer
     try:
         dtype = _NUMPY_DTYPES[result.dtype]
-        shape = tuple(int(result.shape[axis]) for axis in range(result.ndim))
+        shape = tuple(result.shape[:result.ndim])
         pointer, size = ctypes.c_void_p(), ctypes.c_uint64()
         check(lib.sm_buffer_data(handle, ctypes.byref(pointer), ctypes.byref(size)))
         if size.value == 0:
@@ -296,23 +300,35 @@ def to_numpy(result: ArrayResult) -> np.ndarray:
         raise
 
 
+_route_options: dict[tuple[str, str], RouteOptions] = {}
+_ARRAY_SIZE = ctypes.sizeof(Array)
+_INFO_SIZE = ctypes.sizeof(RouteInfo)
+_DTYPE_NAMES = {code: dtype.name for code, dtype in _NUMPY_DTYPES.items()}
+
+
 def route_options() -> RouteOptions:
     """Routing for the current precision and device policy."""
-    return RouteOptions(struct_size=ctypes.sizeof(RouteOptions), abi_version=SM_ARRAY_ABI_VERSION,
-                        execution=_EXECUTIONS[_config.get_device()],
-                        precision=_PRECISIONS[_config.get_precision()])
+    key = _config.get_device(), _config.get_precision()
+    options = _route_options.get(key)       # the core only reads it, so calls can share one
+    if options is None:
+        options = _route_options[key] = RouteOptions(
+            struct_size=ctypes.sizeof(RouteOptions), abi_version=SM_ARRAY_ABI_VERSION,
+            execution=_EXECUTIONS[key[0]], precision=_PRECISIONS[key[1]])
+    return options
 
 
 def new_route_info() -> RouteInfo:
-    return RouteInfo(struct_size=ctypes.sizeof(RouteInfo), abi_version=SM_ARRAY_ABI_VERSION)
+    return RouteInfo(_INFO_SIZE, SM_ARRAY_ABI_VERSION)
 
 
 def record_route(function: str, info: RouteInfo, reason: str = "", input_dtype=None) -> None:
     c_reason = info.reason.decode("utf-8", errors="replace") if info.reason else ""
     final_reason = c_reason or reason
-    compute_dtype = _NUMPY_DTYPES[info.compute_dtype].name
-    record(Route(function, _ENGINES.get(info.engine, "?"), compute_dtype,
-                 _config.get_precision(), final_reason))
+    compute_dtype = _DTYPE_NAMES[info.compute_dtype]
+    route = object.__new__(Route)      # what Route(...) does, without a frozen dataclass's slow __init__
+    route.__dict__.update(function=function, engine=_ENGINES.get(info.engine, "?"), compute_dtype=compute_dtype,
+                          policy=_config.get_precision(), reason=final_reason)
+    record(route)
     warn_precision_once(input_dtype, compute_dtype)
 
 
@@ -326,3 +342,26 @@ def astype(array: np.ndarray, dtype) -> np.ndarray:
     check(library().sm_array_astype(context(), ctypes.byref(descriptor), code, ctypes.byref(result)))
     del held
     return to_numpy(result)
+
+
+def _disown() -> None:
+    """In a forked child: this process cannot use Metal, so every call goes to SciPy."""
+    global _context_state
+    _context_state = (0, -1)
+
+
+def _warm_up() -> None:
+    """Start Metal while the program is still loading its data: on first use it takes 50 to 100 ms."""
+    if os.environ.get("SCIMETAL_WARM_UP", "1") == "0":
+        return
+    try:
+        lib = library()
+        lib.sm_warm_up.restype = lib.sm_warm_up_finish.restype = None
+        lib.sm_warm_up()
+    except (OSError, AttributeError):
+        return      # the first native call reports it
+    atexit.register(lib.sm_warm_up_finish)
+    os.register_at_fork(after_in_child=_disown)
+
+
+_warm_up()

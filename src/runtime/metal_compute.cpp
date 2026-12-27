@@ -51,7 +51,9 @@ struct Runtime {
 // Created on the first GPU route: CPU execution never initializes Metal.
 Runtime& runtime() {
     require_original_process();
-    static const std::unique_ptr<Runtime> instance = [] {
+    // Never destroyed: timers and background preparation may still use it while
+    // the process exits, and the system reclaims it all then anyway.
+    static Runtime* const instance = [] {
         AutoreleasePool pool;
         auto result = std::make_unique<Runtime>();
         result->device = shared_device();
@@ -65,7 +67,7 @@ Runtime& runtime() {
         result->library = result->device->device->newLibrary(data, &error);
         dispatch_release(data);
         if (!result->library) throw Error(SM_EBACKEND, "embedded Metal library failed to load: " + describe(error));
-        return result;
+        return result.release();
     }();
     return *instance;
 }
@@ -462,6 +464,35 @@ void start_lingering() noexcept {
 } // namespace
 
 void doorbell() noexcept { ring(gpu_awake_ns); }
+
+namespace {
+dispatch_group_t warm_up_group() {
+    static dispatch_group_t group = dispatch_group_create();
+    return group;
+}
+} // namespace
+
+void warm_up() noexcept {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        dispatch_group_async_f(warm_up_group(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), nullptr,
+                               [](void*) {
+            // A failure is the first GPU call's to report.
+            try {
+                runtime();
+                doorbell();
+                for (const char* kernel : {"sm_io_peaks_f32", "sm_io_narrow", "sm_io_store_8"}) pipeline(kernel);
+            } catch (...) {}
+        });
+    });
+}
+
+void warm_up_finish() noexcept {
+    if (::getpid() != metal_process) return;
+    set_linger(0);
+    linger_until_ns.store(0, std::memory_order_relaxed);
+    dispatch_group_wait(warm_up_group(), DISPATCH_TIME_FOREVER);
+}
 void set_linger(uint64_t nanoseconds) noexcept { linger_ns.store(nanoseconds, std::memory_order_relaxed); }
 
 void Batch::commit(Timing* timing) {

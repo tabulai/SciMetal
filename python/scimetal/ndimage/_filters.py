@@ -19,6 +19,7 @@ complex weights, and invalid arguments of any kind.
 """
 from __future__ import annotations
 
+import functools
 import numbers
 import operator
 
@@ -44,11 +45,40 @@ _MODES = {"nearest": _nd.NEAREST, "wrap": _nd.WRAP, "grid-wrap": _nd.WRAP, "refl
 # Includes all 11 real dtypes (bool, signed/unsigned 8..64-bit int, float32/64)
 # including platform aliases 'l'/'q' and 'L'/'Q'.
 _REAL_CHARS = ("?", "b", "B", "h", "H", "i", "I", "l", "L", "q", "Q", "f", "d")
-# Below this many elements SciPy is faster: a native call has a floor of about
-# 16 microseconds (hand-off, buffer, thread wake-up) where SciPy's is 3. Measured
-# on an M1 Ultra, the native CPU engine wins from 96 x 96 to 128 x 128 (2-D) and
-# from 16384 elements (1-D) for every function here.
+# Above this many elements the native route wins every time. Below it, what a
+# call gains is SciPy's own time, and that depends on the window far more than
+# on the function: per element a 5 x 5 median costs SciPy 300 ns, a Sobel
+# pass 2. Each function therefore passes `_input` an estimate, in ns per
+# element (measured on an M1 Ultra, 2-D float64), made from the arguments as
+# they came: a call that SciPy finishes in less than a native call's overhead
+# must not lose time being parsed first. No estimate: SciPy, as before.
 _BREAK_EVEN_ELEMENTS = 1 << 14
+_LINE_OVERHEAD_US = 22.0        # line filters and dense correlation
+_COMPOSITE_OVERHEAD_US = 33.0   # several filters combined
+_WINDOW_OVERHEAD_US = 60.0      # rank filters, extrema over a mask
+_UNIFORM_NS, _MINMAX_NS = 1.6, 5.0
+
+
+def _largest(value) -> float:
+    """The largest of a scalar or sequence argument; 0 for anything that is neither."""
+    try:
+        return float(max(value) if isinstance(value, (list, tuple)) else value)
+    except Exception:
+        return 0.0
+
+
+def _correlate_ns(taps) -> float:
+    """SciPy's cost of one correlate1d pass."""
+    return 1.6 + 0.16 * taps
+
+
+def _gaussian_ns(sigma, truncate, radius) -> float:
+    reach = _largest(truncate) * _largest(sigma) if radius is None else _largest(radius)
+    return _correlate_ns(2 * reach + 1) if reach > 0 else 0.0
+
+
+def _length(weights) -> int:
+    return len(weights) if isinstance(weights, (list, tuple, np.ndarray)) and np.ndim(weights) else 0
 
 
 def _decline(reason: str):
@@ -69,7 +99,8 @@ def _has_self_overlap(arr: np.ndarray) -> bool:
     return False
 
 
-def _input(input):
+def _input(input, *, axis_ns=0.0, window_ns=0.0, overhead_us=_LINE_OVERHEAD_US):
+    """The array when a native filter takes it. SciPy's cost: ``window_ns`` plus ``axis_ns`` for every axis."""
     if type(input) is not np.ndarray:
         _decline("input is not a plain NumPy array")
     if input.dtype.char not in _REAL_CHARS or not input.dtype.isnative:
@@ -78,7 +109,10 @@ def _input(input):
         _decline("0-d, empty and more than 8-dimensional arrays go to SciPy")
     if not input.flags.aligned:
         _decline("input data is not aligned")
-    _native.decline_small(input.size, _BREAK_EVEN_ELEMENTS)
+    # A single line keeps one core busy however long its window is.
+    if input.size < _BREAK_EVEN_ELEMENTS and (
+            input.ndim == 1 or input.size * (window_ns + axis_ns * input.ndim) < overhead_us * 1000):
+        _native.decline_small(input.size, _BREAK_EVEN_ELEMENTS)
     return input
 
 
@@ -241,6 +275,13 @@ def _gaussian_kernel(sigma, order, radius) -> np.ndarray:
     return (x[:, None] ** powers).dot(q) * phi
 
 
+@functools.lru_cache(maxsize=256)
+def _reversed_gaussian(sigma: float, order: int, radius: int) -> np.ndarray:
+    weights = _gaussian_kernel(sigma, order, radius)[::-1].copy()
+    weights.flags.writeable = False
+    return weights
+
+
 def _gaussian_pass(ndim: int, sigma, axis, order, mode, cval, truncate, radius) -> tuple:
     try:
         deviation = float(sigma)
@@ -250,7 +291,11 @@ def _gaussian_pass(ndim: int, sigma, axis, order, mode, cval, truncate, radius) 
         if not isinstance(reach, numbers.Integral) or reach < 0:
             raise ValueError("Radius must be a nonnegative integer.")
         # SciPy correlates with the reversed kernel.
-        weights = _gaussian_kernel(sigma, order, reach)[::-1]
+        # Plain numbers only: a NumPy scalar's own precision enters the weights.
+        if type(sigma) in (int, float) and type(order) is int and type(reach) is int:
+            weights = _reversed_gaussian(deviation, order, reach)
+        else:
+            weights = _gaussian_kernel(sigma, order, reach)[::-1]
     except Exception:
         _decline("sigma, order, truncate or radius is not usable")
     return _correlate_pass(ndim, weights, axis, mode, cval, 0)
@@ -288,7 +333,7 @@ def _run_composite(function: str, array: np.ndarray, chains: list, combine_op: i
 
 @accelerated("ndimage.correlate1d")
 def correlate1d(input, weights, axis=-1, output=None, mode="reflect", cval=0.0, origin=0):
-    array = _input(input)
+    array = _input(input, window_ns=_correlate_ns(_length(weights)))
     target, out_dtype = _output(output, array)
     passes = [_correlate_pass(array.ndim, weights, axis, mode, cval, origin)]
     return _run("ndimage.correlate1d", array, passes, target, out_dtype)
@@ -296,7 +341,7 @@ def correlate1d(input, weights, axis=-1, output=None, mode="reflect", cval=0.0, 
 
 @accelerated("ndimage.convolve1d")
 def convolve1d(input, weights, axis=-1, output=None, mode="reflect", cval=0.0, origin=0):
-    array = _input(input)
+    array = _input(input, window_ns=_correlate_ns(_length(weights)))
     target, out_dtype = _output(output, array)
     weights = _weights(weights)
     # Convolution is correlation with the reversed weights; an even window's
@@ -311,7 +356,7 @@ def convolve1d(input, weights, axis=-1, output=None, mode="reflect", cval=0.0, o
 @accelerated("ndimage.gaussian_filter1d")
 def gaussian_filter1d(input, sigma, axis=-1, order=0, output=None, mode="reflect", cval=0.0, truncate=4.0,
                       *, radius=None):
-    array = _input(input)
+    array = _input(input, window_ns=_gaussian_ns(sigma, truncate, radius))
     target, out_dtype = _output(output, array)
     passes = [_gaussian_pass(array.ndim, sigma, axis, order, mode, cval, truncate, radius)]
     return _run("ndimage.gaussian_filter1d", array, passes, target, out_dtype)
@@ -320,7 +365,7 @@ def gaussian_filter1d(input, sigma, axis=-1, order=0, output=None, mode="reflect
 @accelerated("ndimage.gaussian_filter")
 def gaussian_filter(input, sigma, order=0, output=None, mode="reflect", cval=0.0, truncate=4.0, *,
                     radius=None, axes=None):
-    array = _input(input)
+    array = _input(input, axis_ns=_gaussian_ns(sigma, truncate, radius))
     target, out_dtype = _output(output, array)
     axes = _axes(axes, array.ndim)
     count = len(axes)
@@ -337,7 +382,7 @@ def gaussian_filter(input, sigma, order=0, output=None, mode="reflect", cval=0.0
 
 @accelerated("ndimage.uniform_filter1d")
 def uniform_filter1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0, origin=0):
-    array = _input(input)
+    array = _input(input, window_ns=_UNIFORM_NS)
     target, out_dtype = _output(output, array)
     passes = [_uniform_pass(array.ndim, size, axis, mode, cval, origin)]
     return _run("ndimage.uniform_filter1d", array, passes, target, out_dtype)
@@ -345,7 +390,7 @@ def uniform_filter1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0
 
 @accelerated("ndimage.uniform_filter")
 def uniform_filter(input, size=3, output=None, mode="reflect", cval=0.0, origin=0, *, axes=None):
-    array = _input(input)
+    array = _input(input, axis_ns=_UNIFORM_NS)
     target, out_dtype = _output(output, array)
     axes = _axes(axes, array.ndim)
     count = len(axes)
@@ -361,7 +406,7 @@ def uniform_filter(input, size=3, output=None, mode="reflect", cval=0.0, origin=
 
 def _derivative(function: str, smoothing, input, axis, output, mode, cval):
     """prewitt and sobel: a central difference along `axis`, then `smoothing` along every other axis."""
-    array = _input(input)
+    array = _input(input, axis_ns=_correlate_ns(3))
     axis = _axis(axis, array.ndim)
     target, out_dtype = _output(output, array)
     modes = _sequence(mode, array.ndim)
@@ -395,7 +440,7 @@ def _dense_weights(weights) -> np.ndarray:
 
 
 def _correlate_or_convolve(function: str, input, weights, output, mode, cval, origin, convolution: bool, axes):
-    array = _input(input)
+    array = _input(input, window_ns=1.0 + 0.6 * np.size(weights))
     target, out_dtype = _output(output, array)
     axes = _axes(axes, array.ndim, allow_negative_scalar=False)
     w = _dense_weights(weights)
@@ -445,7 +490,7 @@ def convolve(input, weights, output=None, mode='reflect', cval=0.0, origin=0, *,
 
 @accelerated("ndimage.laplace")
 def laplace(input, output=None, mode="reflect", cval=0.0, *, axes=None):
-    array = _input(input)
+    array = _input(input, axis_ns=_correlate_ns(3), overhead_us=_COMPOSITE_OVERHEAD_US)
     target, out_dtype = _output(output, array)
     axes = _axes(axes, array.ndim)
     if not axes:
@@ -467,7 +512,8 @@ def _gaussian_kwargs(kwargs: dict):
 @accelerated("ndimage.gaussian_laplace")
 def gaussian_laplace(input, sigma, output=None, mode="reflect", cval=0.0, *, axes=None, **kwargs):
     truncate, radius = _gaussian_kwargs(kwargs)
-    array = _input(input)
+    array = _input(input, axis_ns=_gaussian_ns(sigma, kwargs.get("truncate", 4.0), kwargs.get("radius")) * np.ndim(input),
+                   overhead_us=_COMPOSITE_OVERHEAD_US)
     target, out_dtype = _output(output, array)
     axes = _axes(axes, array.ndim)
     num_axes = len(axes)
@@ -499,7 +545,8 @@ def gaussian_laplace(input, sigma, output=None, mode="reflect", cval=0.0, *, axe
 @accelerated("ndimage.gaussian_gradient_magnitude")
 def gaussian_gradient_magnitude(input, sigma, output=None, mode="reflect", cval=0.0, *, axes=None, **kwargs):
     truncate, radius = _gaussian_kwargs(kwargs)
-    array = _input(input)
+    array = _input(input, axis_ns=_gaussian_ns(sigma, kwargs.get("truncate", 4.0), kwargs.get("radius")) * np.ndim(input),
+                   overhead_us=_COMPOSITE_OVERHEAD_US)
     target, out_dtype = _output(output, array)
     axes = _axes(axes, array.ndim)
     if not axes:

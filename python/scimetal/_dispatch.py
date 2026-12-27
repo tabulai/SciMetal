@@ -56,7 +56,7 @@ def warn_precision_once(input_dtype, compute_dtype: str) -> None:
     """Emit PrecisionWarning once when a float64/complex128 input runs in float32/complex64."""
     if input_dtype is None or compute_dtype not in ("float32", "complex64"):
         return
-    if np.dtype(input_dtype).name not in ("float64", "complex128"):
+    if (input_dtype if type(input_dtype) is np.dtype else np.dtype(input_dtype)).char not in "dD":
         return
     warnings.warn(_PRECISION_WARNING_MESSAGE, PrecisionWarning, stacklevel=_caller_stacklevel())
 
