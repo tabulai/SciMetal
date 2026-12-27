@@ -2,6 +2,7 @@
 // runs the stages on the leading rows while the rest of the input still loads.
 #include "minmax_tiles.hpp"
 #include "minmax_tiles_kernels.h"
+#include "core/device_io.hpp"
 #include "runtime/metal_compute.hpp"
 #include "sm/detail/trace.hpp"
 
@@ -394,10 +395,36 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
         bound[input_slot] = source;
         auto batch = std::make_unique<gpu::Batch>(context);
         if (!advance(*batch, loaded * (elements / rows))) return;
+        if (loaded == rows) store(*batch);
         batches.push_back(std::move(batch));
         batches.back()->commit();
     };
-    if (native) {
+    // An earlier result is read where it lies, a small integer type that the
+    // kernels do not take is expanded by the GPU: no bands, one batch.
+    BufferPtr typed;
+    const uint64_t input_bytes = elements * array::dtype_size(input.dtype);
+    BufferPtr owned = native ? find_owned(context, input.data, input_bytes) : BufferPtr();
+    std::unique_ptr<gpu::Input> direct;
+    if (!native && (array::is_small_int(input.dtype) || find_owned(context, input.data, input_bytes)))
+        direct = std::make_unique<gpu::Input>(context, input, program.shape, /*raw_bool=*/true);
+    const auto store = [&](gpu::Batch& batch) {
+        if (cast) typed = gpu::encode_store(context, batch, bound[result_slot], program.out_dtype, elements, /*dense_safe=*/false);
+    };
+    const char* error = nullptr;
+    const auto check = [&](const array::ConvertReport& values) -> std::string {
+        error = values.filter_input_range_error();
+        return error ? error : refuse(values);
+    };
+    if (owned || direct) {
+        bound[input_slot] = owned ? owned.get() : direct->get();
+        batches.push_back(std::make_unique<gpu::Batch>(context));
+        gpu::Batch& batch = *batches.back();
+        if (direct) direct->encode(batch);
+        advance(batch, elements);
+        store(batch);
+        if (owned) batch.commit();
+        else reason = direct->run(batch, check);
+    } else if (native) {
         buffers[input_slot] = array::load_native_banded(context, input, program.shape, rows, bands, loaded_rows);
     } else if (banded) {
         buffers[input_slot] = array::load_single_banded(context, input, program.shape, &report, /*raw_bool=*/true, rows, bands, loaded_rows);
@@ -405,29 +432,23 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
         buffers[input_slot] = array::load_single(context, input, program.shape, &report, /*raw_bool=*/true);
     }
     trace_mark("loaded");
-    if (!native) {
-        const char* error = report.filter_input_range_error();
-        reason = error ? error : refuse(report);
-        if (!reason.empty()) {
-            batches.clear(); // waits
-            if (!allow_cpu_fallback)
-                throw Error(SM_ENOTSUP, error ? reason : "values exceed single-precision range; forced GPU cannot fall back to CPU");
-            return BufferPtr{};
-        }
+    if (!native && !direct) reason = check(report);
+    if (!reason.empty()) {
+        batches.clear(); // waits
+        if (!allow_cpu_fallback)
+            throw Error(SM_ENOTSUP, error ? reason : "values exceed single-precision range; forced GPU cannot fall back to CPU");
+        return BufferPtr{};
     }
     if (batches.empty()) {
         bound[input_slot] = buffers[input_slot].get();
         batches.push_back(std::make_unique<gpu::Batch>(context));
         advance(*batches.back(), elements);
+        store(*batches.back());
         batches.back()->commit();
     }
     for (auto& batch : batches) batch->wait();
     trace_mark("waited");
     operation.complete();
-    if (!cast) return std::move(buffers[result_slot]);
-    BufferPtr typed = array::allocate(context, elements * array::dtype_size(program.out_dtype));
-    array::ndimage_cast_from_float(reinterpret_cast<const float*>(read(buffers[result_slot].get(), context).data),
-                                   program.out_dtype, mutable_data(typed.get()), elements, /*dense_safe=*/false);
-    return typed;
+    return cast ? std::move(typed) : std::move(buffers[result_slot]);
 }
 } // namespace sm::detail::ndimage
