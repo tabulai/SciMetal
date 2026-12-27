@@ -1774,6 +1774,7 @@ BufferPtr run_cpu(sm_context* context, const Plan& plan, const void* input) {
         }
         return result;
     }
+    if (run_cpu_minmax(context, plan, input, mutable_data(result.get()))) return result;
     BufferPtr scratch = count > 1 ? array::allocate(context, bytes) : BufferPtr();
     const void* src = input;
     uint32_t src_dtype = plan.dtype;
@@ -1794,6 +1795,7 @@ BufferPtr run_cpu_composite(sm_context* context, const CompositePlan& plan, cons
         throw Error(SM_EOVERFLOW, "output array byte size overflows");
     BufferPtr result = array::allocate(context, out_bytes);
     if (!elements) return result;
+    if (run_cpu_minmax_composite(context, plan, input, mutable_data(result.get()))) return result;
 
     size_t max_passes = 0;
     for (const auto& chain : plan.chains) max_passes = std::max(max_passes, chain.size());

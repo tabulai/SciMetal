@@ -41,25 +41,43 @@ SM_DEFINE_LANES(int32_t, int32x4_t, 4, s32)
 SM_DEFINE_LANES(float, float32x4_t, 4, f32)
 SM_DEFINE_LANES(double, float64x2_t, 2, f64)
 #undef SM_DEFINE_LANES
+// 64-bit integers have a comparison but no min or max instruction.
+#define SM_DEFINE_LANES(T, VECTOR, S)                                                                   \
+    template<> struct Lanes<T> {                                                                        \
+        using V = VECTOR;                                                                               \
+        static constexpr size_t count = 2;                                                              \
+        static SM_SIMD_INLINE V load(const T* p) noexcept { return vld1q_##S(p); }                      \
+        static SM_SIMD_INLINE void store(T* p, V v) noexcept { vst1q_##S(p, v); }                       \
+        static SM_SIMD_INLINE V splat(T x) noexcept { return vdupq_n_##S(x); }                          \
+        static SM_SIMD_INLINE V min(V a, V b) noexcept { return vbslq_##S(vcltq_##S(a, b), a, b); }     \
+        static SM_SIMD_INLINE V max(V a, V b) noexcept { return vbslq_##S(vcgtq_##S(a, b), a, b); }     \
+    };
+SM_DEFINE_LANES(int64_t, int64x2_t, s64)
+SM_DEFINE_LANES(uint64_t, uint64x2_t, u64)
+#undef SM_DEFINE_LANES
 
 // True when every one of the n values is a nonzero number: no NaN, no zero of either sign.
-SM_SIMD_INLINE bool all_nonzero_numbers(const float* p, size_t n) noexcept {
-    size_t i = 0;
-    uint32x4_t ok = vdupq_n_u32(~0u);
+inline bool all_nonzero_numbers(const float* p, size_t n) noexcept {
     const float32x4_t zero = vdupq_n_f32(0.0f);
-    for (; i + 4 <= n; i += 4) ok = vandq_u32(ok, vcagtq_f32(vld1q_f32(p + i), zero));
+    uint32x4_t ok[4] = {vdupq_n_u32(~0u), vdupq_n_u32(~0u), vdupq_n_u32(~0u), vdupq_n_u32(~0u)};
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16)
+        for (size_t k = 0; k < 4; ++k) ok[k] = vandq_u32(ok[k], vcagtq_f32(vld1q_f32(p + i + 4 * k), zero));
     bool rest = true;
     for (; i < n; ++i) rest &= p[i] > 0.0f || p[i] < 0.0f;
-    return rest && vminvq_u32(ok) != 0;
+    return rest && vminvq_u32(vandq_u32(vandq_u32(ok[0], ok[1]), vandq_u32(ok[2], ok[3]))) != 0;
 }
-SM_SIMD_INLINE bool all_nonzero_numbers(const double* p, size_t n) noexcept {
-    size_t i = 0;
-    uint64x2_t ok = vdupq_n_u64(~uint64_t{0});
+inline bool all_nonzero_numbers(const double* p, size_t n) noexcept {
     const float64x2_t zero = vdupq_n_f64(0.0);
-    for (; i + 2 <= n; i += 2) ok = vandq_u64(ok, vcagtq_f64(vld1q_f64(p + i), zero));
+    const uint64x2_t all = vdupq_n_u64(~uint64_t{0});
+    uint64x2_t ok[4] = {all, all, all, all};
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        for (size_t k = 0; k < 4; ++k) ok[k] = vandq_u64(ok[k], vcagtq_f64(vld1q_f64(p + i + 2 * k), zero));
     bool rest = true;
     for (; i < n; ++i) rest &= p[i] > 0.0 || p[i] < 0.0;
-    return rest && (vgetq_lane_u64(ok, 0) & vgetq_lane_u64(ok, 1)) != 0;
+    const uint64x2_t both = vandq_u64(vandq_u64(ok[0], ok[1]), vandq_u64(ok[2], ok[3]));
+    return rest && (vgetq_lane_u64(both, 0) & vgetq_lane_u64(both, 1)) != 0;
 }
 // True when some value is -0.0.
 inline bool has_negative_zero(const float* p, size_t n) noexcept {
