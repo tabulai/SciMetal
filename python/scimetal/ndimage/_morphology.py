@@ -465,6 +465,12 @@ def _rank_common(function: str, input, rank_arg, size, footprint, output, mode, 
     # Non-extreme rank: SciPy rejects sequences of modes.
     mode_code = _mode(mode)
     cval_f = _cval(cval)
+    if mode_code == _nd.CONSTANT and array.dtype.kind in "iu":
+        limits = np.iinfo(array.dtype)
+        if not limits.min - 1 < cval_f < limits.max + 1:
+            # C leaves this conversion undefined, and SciPy's compiled filters
+            # do not all resolve it the same way.
+            _decline("constant cval outside the integer input type")
 
     # Match SciPy 1.18.1 1-D _rank_filter_1d corner cases cleanly by declining
     # where SciPy's C++ 1-D path diverges from NI_RankFilter (non-all-true
