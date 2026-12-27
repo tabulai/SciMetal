@@ -209,6 +209,34 @@ std::string check_parameters_range(const Plan& plan) {
     return check_passes_parameters_range(plan.passes);
 }
 
+// SciPy stores every stage of a minimum, maximum or grey-morphology filter of an
+// integer array in that integer type, fill values included. Kernels that keep
+// float32 between stages agree only if the type holds the fill value: exactly
+// where the stages are added or subtracted (`combined`), after truncation where
+// they are only compared.
+std::string check_integer_fill(const std::vector<Pass>& passes, uint32_t dtype, bool combined) {
+    double low = 0.0, high = 16777216.0; // beyond 2^24 float32 skips integers
+    switch (dtype) {
+    case SM_BOOL:
+    case SM_UINT8: high = 255.0; break;
+    case SM_INT8: low = -128.0; high = 127.0; break;
+    case SM_UINT16: high = 65535.0; break;
+    case SM_INT16: low = -32768.0; high = 32767.0; break;
+    case SM_UINT32:
+    case SM_UINT64: break;
+    case SM_INT32:
+    case SM_INT64: low = -high; break;
+    default: return {};
+    }
+    for (const Pass& pass : passes) {
+        if (pass.mode != SM_NDIMAGE_CONSTANT || (pass.kind != SM_NDIMAGE_MINIMUM && pass.kind != SM_NDIMAGE_MAXIMUM)) continue;
+        const double whole = std::trunc(pass.cval);
+        if (!(whole >= low && whole <= high) || (combined && whole != pass.cval))
+            return "the integer input type does not hold the constant cval; re-routed to CPU";
+    }
+    return {};
+}
+
 std::string check_chain_gain_range(const std::vector<Pass>& passes, const array::ConvertReport& report,
                                    bool input_is_double, double& out_m, double& out_e) {
     constexpr double u = 0x1p-24;
@@ -338,7 +366,15 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
     const uint32_t out_dtype = plan.out_dtype ? plan.out_dtype : plan.dtype;
     const bool direct_f64_store = out_dtype == SM_FLOAT64;
     const bool needs_post_cast = array::is_int_or_bool(out_dtype);
-    if (const auto tiles = plan_minmax_tiles(plan)) {
+    const auto tiles = plan_minmax_tiles(plan);
+    if (needs_post_cast && !(tiles && tiles->element != SM_FLOAT32)) {
+        overflow_reason = check_integer_fill(plan.passes, plan.dtype, /*combined=*/false);
+        if (!overflow_reason.empty()) {
+            if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, overflow_reason);
+            return BufferPtr{};
+        }
+    }
+    if (tiles) {
         const auto refuse = [&](const array::ConvertReport& report) { return check_gain_range(plan, report, input_is_double); };
         return run_minmax_tiles(context, *tiles, input, refuse, allow_cpu_fallback, overflow_reason);
     }
@@ -522,7 +558,15 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
     const bool input_is_double = plan.in_dtype == SM_FLOAT64;
     const bool direct_f64_store = plan.out_dtype == SM_FLOAT64;
     const bool needs_post_cast = array::is_int_or_bool(plan.out_dtype);
-    if (const auto tiles = plan_minmax_tiles(plan)) {
+    const auto tiles = plan_minmax_tiles(plan);
+    for (const auto& chain : plan.chains) {
+        if (tiles && tiles->element != SM_FLOAT32) break; // works in the integer type itself
+        overflow_reason = check_integer_fill(chain, plan.in_dtype, /*combined=*/true);
+        if (overflow_reason.empty()) continue;
+        if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, overflow_reason);
+        return BufferPtr{};
+    }
+    if (tiles) {
         const auto refuse = [&](const array::ConvertReport& report) {
             return check_composite_gain_range(plan, report, input_is_double);
         };

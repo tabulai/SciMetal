@@ -320,6 +320,7 @@ BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TilePlan& pl
         store(batch);
         if (direct) overflow_reason = direct->run(batch, check);
         else batch.commit();
+        if (!overflow_reason.empty()) return output; // refused, perhaps before the batch was submitted
     }
     for (auto& batch : batches) batch->wait();
     trace_mark("waited");
