@@ -127,7 +127,9 @@ static constexpr const char* nonfinite_reason = "NaNs or infinities in the array
 bool gpu_network_ready(const DenseMinMaxPlan& plan, std::chrono::microseconds patience) {
     return network_ready(plan, plan.is_max ? static_cast<uint32_t>(plan.taps.taps.size()) - 1u : 0u, patience);
 }
-bool gpu_network_ready(const RankPlan& plan, std::chrono::microseconds patience) { return network_ready(plan, plan.rank, patience); }
+bool gpu_network_ready(const RankPlan& plan, std::chrono::microseconds patience) {
+    return !prefers_median_kernel(plan) && network_ready(plan, plan.rank, patience);
+}
 
 BufferPtr run_gpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan, const sm_array& input,
                                const GpuMorphOptions& options, std::string& overflow_reason) {
@@ -240,10 +242,13 @@ BufferPtr run_gpu_rank(sm_context* context, const RankPlan& plan, const sm_array
     }
 
     GpuOperationScope operation(context, true);
-    if (BufferPtr output = run_gpu_network(context, {plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, plan.rank, plan.mode, cval_f32,
-                                                     options.loose, /*specials=*/options.finite_only}, input)) {
-        operation.complete();
-        return output;
+    if (!prefers_median_kernel(plan)) {
+        const NetworkFilter filter{plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, plan.rank, plan.mode, cval_f32,
+                                   options.loose, /*specials=*/options.finite_only};
+        if (BufferPtr output = run_gpu_network(context, filter, input)) {
+            operation.complete();
+            return output;
+        }
     }
 
     gpu::doorbell();

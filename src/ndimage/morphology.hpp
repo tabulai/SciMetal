@@ -99,6 +99,10 @@ inline int gpu_median_side(const RankPlan& plan) noexcept {
     const bool square = plan.shape.ndim == 2 && plan.all_true_footprint && plan.fshape[1] == side;
     return square && (side == 3 || side == 5 || side == 7) && plan.rank == side * side / 2 ? static_cast<int>(side) : 0;
 }
+// Whether that kernel is quicker than a network, as it is on rows of a few samples.
+inline bool prefers_median_kernel(const RankPlan& plan) noexcept {
+    return plan.shape.dims[plan.shape.ndim - 1] < 16 && gpu_median_side(plan);
+}
 
 // `finite_only`: arrays with NaNs or infinities are for the CPU, too.
 struct GpuMorphOptions {
