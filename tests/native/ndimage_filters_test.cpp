@@ -634,6 +634,7 @@ void test_routing() {
     g0.weights = g1.weights = gaussian(12, 3.0, 0);
 
     // AUTO keeps a small array on the CPU under every policy; forced CPU is honoured.
+    unsetenv("SCIMETAL_SUMS");
     for (uint32_t precision : {SM_PRECISION_FAST, SM_PRECISION_REFINED, SM_PRECISION_STRICT}) {
         for (uint32_t execution : {SM_EXECUTION_AUTO, SM_EXECUTION_CPU}) {
             const Outcome outcome = run(small_data, small, SM_FLOAT64, {g0, g1}, execution, precision);
@@ -641,6 +642,7 @@ void test_routing() {
             CHECK(outcome.info.compute_dtype == SM_FLOAT64);
         }
     }
+    setenv("SCIMETAL_SUMS", "single", 1);
     // The CPU engine does not depend on scheduling: repeated runs are identical.
     {
         const std::vector<uint64_t> shape = {257, 300};
@@ -698,8 +700,21 @@ void test_routing() {
         wide.kind = SM_NDIMAGE_UNIFORM;
         wide.axis = 1;
         wide.size = 2001;
+        unsetenv("SCIMETAL_SUMS"); // as the router expects
         const Outcome uniform = run(data, large, SM_FLOAT64, {g0, wide}, SM_EXECUTION_AUTO, SM_PRECISION_FAST);
         CHECK(uniform.status == SM_OK && uniform.info.engine == SM_EXECUTION_CPU);
+        CHECK(uniform.info.compute_dtype == SM_FLOAT64);
+        // Mirrored windows of a few dozen taps are what single precision gains most on, a single pass of 3 taps the least.
+        Spec long0 = g0, long1 = g1, brief;
+        long0.weights = long1.weights = std::vector<double>(41, 1.0 / 41);
+        brief.axis = 1;
+        brief.weights = {0.25, 0.5, 0.25};
+        CHECK(run(data, large, SM_FLOAT64, {long0, long1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype == SM_FLOAT32);
+        CHECK(run(data, large, SM_FLOAT64, {brief}, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype == SM_FLOAT64);
+        CHECK(run(small_data, small, SM_FLOAT64, {long0, long1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype == SM_FLOAT64);
+        setenv("SCIMETAL_SUMS", "exact", 1);
+        CHECK(run(data, large, SM_FLOAT64, {long0, long1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype == SM_FLOAT64);
+        setenv("SCIMETAL_SUMS", "single", 1);
     }
     // Released results and scratch return to the buffer cache: steady-state
     // calls allocate nothing.
@@ -1761,6 +1776,8 @@ int main() {
     options.memory_limit_bytes = uint64_t{2} << 30;
     CHECK(sm_context_create(&options, &ctx) == SM_OK);
 
+    // Under AUTO the filters below shall reach single precision wherever they may (core/router.hpp).
+    setenv("SCIMETAL_SUMS", "single", 1);
     test_validation();
     test_grid();
     test_sequences();

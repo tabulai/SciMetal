@@ -52,6 +52,8 @@ router::Times dense_times(sm_context* context, const sm_array& input, const arra
     const double cpu = (width == 8 ? 45 + 3.3 * taps : 22 + 3.6 * taps) + 30 * volume; // picoseconds per element
     const double gpu = load + 0.45 * taps + 40 * volume;
     const double thousands = static_cast<double>(shape.elements) * 1e-3;
+    if (const router::Sums setting = router::sums_setting(); setting != router::Sums::by_time)
+        return setting == router::Sums::single ? router::Times{1, 0} : router::Times{0, 1};
     return {20e3 + thousands * cpu, 360e3 + thousands * gpu};
 }
 constexpr uint64_t uniform_operations = 16;
@@ -324,6 +326,9 @@ router::Decision decide(sm_context* context, const auto& plan, const sm_array& i
             });
         });
         if (linear) {
+            const router::Sums setting = router::sums_setting();
+            if (setting != router::Sums::by_time)
+                return router::decide(context, setting == router::Sums::single ? router::Times{1, 0} : router::Times{0, 1}, route, input.dtype);
             const LinearPlan wanted{plan.shape, input.dtype, out_dtype, chains};
             router::Times times{exact_time(wanted), HUGE_VAL};
             if (times.cpu > 2 * worth_of_digits && (array::is_float(out_dtype) || work >= family.gpu_min_work))

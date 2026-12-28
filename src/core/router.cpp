@@ -1,6 +1,10 @@
 #include "router.hpp"
 #include "array.hpp"
 
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
 namespace sm::detail::router {
 namespace {
 bool gpu_available(sm_context* context) {
@@ -34,6 +38,12 @@ Decision choose(sm_context* context, const sm_route_options& options, uint32_t i
     }
 }
 } // namespace
+
+Sums sums_setting() noexcept {
+    const char* const value = std::getenv("SCIMETAL_SUMS");
+    if (!value) return Sums::by_time;
+    return !std::strcmp(value, "single") ? Sums::single : !std::strcmp(value, "exact") ? Sums::exact : Sums::by_time;
+}
 
 Decision decide(sm_context* context, const Family& family, const sm_route_options& options,
                 uint32_t input_dtype, uint64_t work) {

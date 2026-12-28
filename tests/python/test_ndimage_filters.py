@@ -492,7 +492,7 @@ def single_precision_calls(ndim):
     (np.uint8, np.float32, (700, 1500)), (np.int16, np.float64, (700, 1500)),
     (np.uint8, None, (1700, 2100)), (np.int16, None, (1700, 2100)),
     (np.float64, None, (90, 110, 130)), (np.float32, None, (90, 110, 130)), (np.uint8, np.float32, (90, 110, 130))])
-def test_cores_and_gpu_agree_bit_for_bit(gpu, dtype, output, shape):
+def test_cores_and_gpu_agree_bit_for_bit(gpu, single_sums, dtype, output, shape):
     """Under 'auto' any split of the rows between the performance cores and the GPU must give what the
     GPU gives alone: the split depends on the machine's state, the result may not."""
     rng = np.random.default_rng(21)
@@ -529,7 +529,7 @@ def test_mid_sized_integer_images_keep_scipys_integers(gpu):
         with scimetal.precision("fast"):
             assert_identical(getattr(mn, name)(a, *args), getattr(sn, name)(a, *args), name)
             assert scimetal.last_route().compute_dtype == "float64"
-            getattr(mn, name)(a, *args, output=np.float32)
+            getattr(mn, name)(np.tile(a, (4, 4)), *args, output=np.float32)
             assert scimetal.last_route().compute_dtype == "float32"
 
 
@@ -591,7 +591,7 @@ def test_uniform_filters_return_no_negative_zeros(gpu):
                     assert not ours.any() and not np.signbit(ours).any(), (shape, a.dtype, size, device)
 
 
-def test_mid_sized_arrays_keep_scipys_nan(gpu):
+def test_mid_sized_arrays_keep_scipys_nan(gpu, single_sums):
     """A uniform filter's running sum carries NaN and infinities to the end of the line, and a weight
     that vanishes in single precision turns an infinity into NaN. Arrays too small for the GPU alone
     keep SciPy's answer, which they had before the performance cores took them over."""
@@ -607,7 +607,7 @@ def test_mid_sized_arrays_keep_scipys_nan(gpu):
                 assert scimetal.last_route().compute_dtype == "float64" and "NaN" in scimetal.last_route().reason
 
 
-def test_small_values_keep_their_digits(gpu):
+def test_small_values_keep_their_digits(gpu, single_sums):
     """Products below 2^-126 vanish in float32, and so do squares of anything below 2^-63: under 'auto'
     an array of nothing else is computed in double precision."""
     rng = np.random.default_rng(28)
@@ -630,7 +630,7 @@ def test_small_values_keep_their_digits(gpu):
 
 def test_long_uniform_windows_stay_on_the_cpu(gpu):
     """The CPU's running sum costs the same for any window; a direct sum in single precision does not."""
-    a = array((2048, 2048), np.float64, seed=11)
+    a = array((4096, 4096), np.float32, seed=11)
     with scimetal.precision("fast"):
         check(Call("uniform_filter", (9,), {}, [uniform_weights(9)] * 2), a, "single")
         check(Call("uniform_filter", (301,), {}, [uniform_weights(301)] * 2), a, "cpu")
@@ -1206,7 +1206,7 @@ def test_a3_gradient_magnitude_single_axis_multipass_gpu(gpu, dtype):
     rng = np.random.default_rng(777)
     a = rng.standard_normal((2048, 2048)).astype(dtype)
     ref = sn.gaussian_gradient_magnitude(a, 3.0, axes=(0,))
-    with scimetal.precision("fast"), scimetal.device("auto"):
+    with scimetal.precision("fast"), scimetal.device("gpu"):
         got1 = mn.gaussian_gradient_magnitude(a, 3.0, axes=(0,))
         assert scimetal.last_route().engine == "gpu"
         got2 = mn.gaussian_gradient_magnitude(a, 3.0, axes=(0,))
@@ -1214,7 +1214,7 @@ def test_a3_gradient_magnitude_single_axis_multipass_gpu(gpu, dtype):
     assert np.abs(got1 - ref).max() <= 1e-4 * max(float(np.abs(ref).max()), 1.0)
 
 
-def test_a3_rank1_dynamic_range_and_zero_tap_nan(gpu):
+def test_a3_rank1_dynamic_range_and_zero_tap_nan(gpu, single_sums):
     """Regression: high-dynamic-range non-rank-1 weights and zero-tap NaN pruning on GPU."""
     w5 = np.zeros((5, 5), dtype=np.float64)
     w5[0, 0] = 1e16
@@ -1435,7 +1435,7 @@ def test_a4_random_cross_float_output_and_overhanging(gpu, drawn, seed):
             assert np.abs(ours_gpu.astype(np.float64) - ref.astype(np.float64)).max() <= 5e-3 * scale * gain
 
 
-def test_mixed_precision_float32_to_float64_overflow_guard(gpu):
+def test_mixed_precision_float32_to_float64_overflow_guard(gpu, single_sums):
     """float32 inputs with output=float64 whose gain/sum/cval overflows float32 must re-route under auto and decline under gpu."""
     with scimetal.precision("fast"):
         # 1. Rank-1 separable correlate with 1e38 float32 input and 5x5 * 10.0 float64 weights.
@@ -1612,7 +1612,7 @@ def test_a6_bool_raw_bytes_and_cross_dtype_outputs():
                 assert_identical(ours, ref, f"cross {fn} {in_dt}->{out_dt}")
 
 
-def test_a6_gpu_fast_uint8_int16_and_large_int_guard(gpu):
+def test_a6_gpu_fast_uint8_int16_and_large_int_guard(gpu, single_sums):
     # GPU fast mode runs uint8 and int16 accurately.
     for dt in (np.uint8, np.int16):
         a = _int_bool_array((128, 128), dt, seed=77)

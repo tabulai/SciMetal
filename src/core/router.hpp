@@ -35,6 +35,10 @@ struct Times {
 };
 // Close calls stay on the CPU, which computes in the input's own precision.
 constexpr double gpu_advantage = 1.1;
+// SCIMETAL_SUMS=exact or =single, looked up at every call: the weighted sums of ndimage then take
+// that route under SM_EXECUTION_AUTO, whatever the times say. For tests and measurements.
+enum class Sums { by_time, exact, single };
+Sums sums_setting() noexcept;
 
 // Throws SM_ENOTSUP when a forced GPU route cannot run (see sm_route_options).
 Decision decide(sm_context*, const Family&, const sm_route_options&, uint32_t input_dtype, uint64_t work);
