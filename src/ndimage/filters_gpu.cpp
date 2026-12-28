@@ -493,9 +493,9 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
     const uint64_t rows = contiguous ? head.outer : head.length;
     const uint64_t reach = contiguous ? 0 : std::max(head.before, head.size - 1 - head.before);
     constexpr uint64_t row_step = 32; // a multiple of every threadgroup height grid_for_extents picks here
-    static const int band_setting = [] { const char* v = std::getenv("SM_BANDS"); return v ? std::atoi(v) : 4; }();
+    constexpr uint32_t bands = 4;
     const uint64_t row_threads = contiguous ? head.length : head.inner; // 32 or more: groups are at most 32 rows high
-    const bool banded = band_setting > 1 && elements >= (uint64_t{1} << 20) && rows >= 512 && 4 * reach < rows &&
+    const bool banded = elements >= (uint64_t{1} << 20) && rows >= 512 && 4 * reach < rows &&
                         row_threads >= 32 &&
                         (contiguous || (head.outer == 1 && head.mode != SM_NDIMAGE_WRAP)) &&
                         !pass_vh_ext_elems(head);
@@ -528,7 +528,7 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
     } else if (banded) {
         uint64_t done = 0;
         single[0] = array::load_single_banded(
-            context, input, plan.shape, &report, /*raw_bool=*/true, rows, static_cast<uint32_t>(band_setting),
+            context, input, plan.shape, &report, /*raw_bool=*/true, rows, bands,
             [&](const sm_buffer* source, uint64_t loaded) {
                 const uint64_t end = loaded == rows ? rows : (loaded - std::min(loaded, reach)) / row_step * row_step;
                 if (end <= done) return;

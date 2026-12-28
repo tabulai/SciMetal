@@ -512,11 +512,11 @@ def test_declined_batches_use_scipys_worker_threads():
             assert "workers=" not in scimetal.last_route().reason, unthreaded.shape
         mfft.fft2(np.tile(x[0], 40)[None, :])
         assert "workers=" not in scimetal.last_route().reason
-        # One long transform of a 1-D array threads inside SciPy.
+        # One long transform of a 1-D array threads inside SciPy, which gains little from more than 8.
         result = mfft.fft(long)
         if cores > 1:
-            assert f"workers={cores}" in scimetal.last_route().reason
-            assert result.tobytes() == scipy.fft.fft(long, workers=cores).tobytes()
+            assert f"workers={min(cores, 8)}" in scimetal.last_route().reason
+            assert result.tobytes() == scipy.fft.fft(long, workers=min(cores, 8)).tobytes()
         np.testing.assert_allclose(result, scipy.fft.fft(long), rtol=0, atol=1e-13 * np.abs(result).max())
         # N-D transforms thread too, and SciPy's errors still come from SciPy.
         result = mfft.fft2(x)
