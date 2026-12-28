@@ -13,6 +13,7 @@ from .. import _config, _native
 from .._dispatch import NotAccelerated, accelerated
 
 _reference = special.voigt_profile
+_float32, _float64 = np.dtype("float32"), np.dtype("float64")
 _default_numpy_errors = {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
 
 
@@ -75,27 +76,29 @@ def _reference_kernel():
 def voigt_profile(*args, **kwargs):
     if len(args) != 3 or kwargs:
         raise NotAccelerated("SciPy handles ufunc options, output arrays and argument validation")
+    # No broadcast has more elements than this product: tiny calls leave before the closer look.
+    _native.decline_small(math.prod([a.size for a in args if type(a) is np.ndarray]), 512)
     # Leave custom array protocols, dtype resolution and ufunc output order
     # intact. NumPy 2 resolves Python float and int scalars weakly when at
     # least one of the other operands specifies a loop.
-    shapes, dtypes, scalars = [], set(), []
+    shapes, scalars, double = [], [], False
     for value in args:
         if type(value) in (np.ndarray, np.float32, np.float64):
-            if value.dtype not in (np.float32, np.float64):
+            if value.dtype != _float32 and value.dtype != _float64:
                 raise NotAccelerated("native Voigt profiles take native float32 or float64 inputs")
             if (value.ndim > _native.SM_MAX_NDIM or
                     (not value.flags.c_contiguous and sum(n > 1 for n in value.shape) > 1)):
                 raise NotAccelerated("SciPy handles this Voigt input rank or memory order")
             shapes.append(value.shape)
-            dtypes.add(value.dtype)
+            double = double or value.dtype == _float64
         elif type(value) in (float, int) and abs(value) <= 1e8:
             shapes.append(())
             scalars.append(value)
         else:
             raise NotAccelerated("SciPy handles this Voigt input type or scalar range")
-    if not dtypes:
+    if len(scalars) == 3:
         raise NotAccelerated("default Voigt scalar evaluation uses SciPy")
-    dtype = np.result_type(*dtypes)
+    dtype = _float64 if double else _float32
     try:
         shape = np.broadcast_shapes(*shapes)
     except ValueError:
@@ -103,26 +106,35 @@ def voigt_profile(*args, **kwargs):
     elements = math.prod(shape)
     if not 0 < elements <= (1 << 32) - 1:
         raise NotAccelerated("Voigt shape outside the native grid")
+    # From how many elements each engine beats SciPy. One pair of widths is
+    # cheap to prepare. Otherwise the GPU round trip has to pay, and without a
+    # forced device it has to beat SciPy's kernel on every core as well.
+    device = _config.get_device()
+    approximate = not double and device != "cpu" and _config.get_precision() != "strict"
+    if device == "gpu" and not approximate:
+        raise NotAccelerated("the Metal Voigt kernel needs float32 inputs in fast or refined precision")
+    fixed_widths = math.prod(shapes[1]) == 1 == math.prod(shapes[2])
+    approximate_from = 512 if fixed_widths else 16384 if device == "gpu" else 1 << 16
+    exact_from = 32768 if 0 in scalars else 2048
+    if device == "gpu":
+        _native.decline_small(elements, approximate_from)
+    else:
+        _native.decline_small(elements, min(approximate_from, exact_from) if approximate else exact_from)
     if np.geterr() != _default_numpy_errors or any(
         value != ("raise" if key == "memory" else "ignore") for key, value in special.geterr().items()
     ):
         raise NotAccelerated("SciPy handles the requested floating-point error mode")
-    device, output = _config.get_device(), None
-    if dtype == np.float32 and _config.get_precision() != "strict" and device != "cpu":
-        # One pair of widths is cheap to prepare. Otherwise the GPU round trip
-        # has to beat SciPy's kernel on every core.
-        fixed_widths = math.prod(shapes[1]) == 1 == math.prod(shapes[2])
+    output = None
+    if approximate:
         try:
-            _native.decline_small(elements, 512 if fixed_widths else 1 << 16)
+            _native.decline_small(elements, approximate_from)
             entry = _entry("sm_special_voigt_profile", ctypes.POINTER(_native.RouteOptions))
             output, info = _call(entry, args, dtype, ctypes.byref(_native.route_options()))
         except NotAccelerated:
             if device == "gpu":
                 raise
     if output is None:
-        if device == "gpu":
-            raise NotAccelerated("the Metal Voigt kernel needs float32 inputs in fast or refined precision")
-        _native.decline_small(elements, 32768 if 0 in scalars else 2048)
+        _native.decline_small(elements, exact_from)
         kernel = _reference_kernel()
         if kernel is None:
             raise NotAccelerated("this SciPy exports no Voigt kernel equal to its ufunc")
