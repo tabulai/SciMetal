@@ -40,17 +40,17 @@ def test_scalar_and_fallbacks():
     with scimetal.precision("strict"):
         xs = np.linspace(-8, 8, 91, dtype="f")
         np.testing.assert_array_equal(voigt_profile(xs, 1., .1), special.voigt_profile(xs, 1., .1))
-        assert_engine("scipy")
+        assert_engine("cpu")
     with scimetal.device("cpu"):
         np.testing.assert_array_equal(voigt_profile(xs, 0., 1.), special.voigt_profile(xs, 0., 1.))
+        assert_engine("cpu")
+    with scimetal.device("gpu"):
+        np.testing.assert_array_equal(voigt_profile(np.array([1., 2.]), 1., .5),
+                                      special.voigt_profile(np.array([1., 2.]), 1., .5))
         assert_engine("scipy")
     for args in [
         (np.array([1., 2.]), 1., .5), (xs, -1., .2),
         (np.array([0., np.nan, np.inf], dtype="f"), 1., .5),
-    ]:
-        np.testing.assert_array_equal(voigt_profile(*args), special.voigt_profile(*args))
-        assert_engine("scipy")
-    for args in [
         (np.nextafter(np.float32(0), np.float32(1)), 0., 0.),
         (np.array([14], dtype="f"), 1., 0.),
     ]:
@@ -69,7 +69,7 @@ def test_broadcast_and_bounds():
     sigma = np.array([0, 1e-3, 1, 20], dtype="f")[:, None, None]
     gamma = np.geomspace(1e-8, 1e3, 29, dtype="f")[None, None, :]
     # A line of one width goes to the CPU engine; widths that vary along it to Metal.
-    for a, b, c, engine in [(x, sigma, gamma, "gpu" if _native.has_metal() else "scipy"),
+    for a, b, c, engine in [(x, sigma, gamma, "gpu" if _native.has_metal() else "cpu"),
                             (x[..., 0].ravel()[::-1], 1., np.float32(.5), "cpu")]:
         actual = voigt_profile(a, b, c)
         expected = special.voigt_profile(a, b, c)
@@ -102,6 +102,29 @@ def test_lines_of_a_broadcast_grid():
     actual = voigt_profile(x, sigma, gamma)
     assert_engine("cpu")
     np.testing.assert_allclose(actual, special.voigt_profile(x, sigma, gamma), rtol=1e-6, strict=True)
+
+
+def test_reference_kernel_on_every_core():
+    # float64, strict and CPU calls run SciPy's own scalar function: same bytes, whatever the values.
+    random = np.random.default_rng(8)
+    shapes = [((20000,), (), ()), ((7, 1, 501), (3, 1), (7, 1, 1)), ((40, 90), (40, 90), (1, 90)),
+              ((1, 5000), (3, 1), (3, 5000)), ((6000, 1), (6000, 1), (1,)), ((), (1,), (9, 1))]
+    for dtype in ("f", "d"):
+        for shape in shapes:
+            x, sigma, gamma = (np.asarray(random.normal(size=s) * 10. ** random.uniform(-6, 6, s), dtype=dtype) for s in shape)
+            sigma, gamma = np.abs(sigma), np.where(random.random(gamma.shape) < .2, 0, gamma).astype(dtype)
+            if x.size > 9:
+                x.flat[random.integers(0, x.size, 6)] = [np.nan, -np.nan, np.inf, -np.inf, -0., 0.]
+            for precision, device in (("strict", "auto"), ("fast", "cpu"), ("refined", "cpu")):
+                with scimetal.precision(precision), scimetal.device(device):
+                    actual = voigt_profile(x, sigma, gamma)
+                assert_engine("cpu")
+                expected = special.voigt_profile(x, sigma, gamma)
+                assert (type(actual), actual.dtype, actual.shape) == (type(expected), expected.dtype, expected.shape)
+                assert actual.tobytes() == expected.tobytes()
+    mixed = voigt_profile(np.linspace(-3, 3, 99, dtype="f"), np.float64(.7), 2)
+    assert_engine("cpu")
+    np.testing.assert_array_equal(mixed, special.voigt_profile(np.linspace(-3, 3, 99, dtype="f"), np.float64(.7), 2), strict=True)
 
 
 def test_protocol_errors_and_small_input_policy():

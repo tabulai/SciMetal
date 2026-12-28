@@ -2,6 +2,7 @@
 #include "core/array.hpp"
 #include "core/router.hpp"
 #include "sm/detail/parallel.hpp"
+#include "special/broadcast.hpp"
 #include "special/voigt_line.hpp"
 #include "voigt_kernels.h"
 
@@ -20,28 +21,6 @@ using Inputs = std::array<const sm_array*, 3>;
 using Shapes = std::array<array::Shape, 3>;
 static_assert(std::size(SMVoigtParams{}.extent) == SM_MAX_NDIM);
 
-array::Shape broadcast_shape(const Shapes& inputs) {
-    array::Shape output{};
-    for (const auto& shape : inputs)
-        output.ndim = std::max(output.ndim, shape.ndim);
-    std::fill_n(output.dims, output.ndim, 1);
-    for (const auto& shape : inputs) {
-        for (uint32_t d = 0; d < shape.ndim; ++d) {
-            auto& extent = output.dims[output.ndim - shape.ndim + d];
-            auto dim = shape.dims[d];
-            if (extent == 1) extent = dim;
-            else if (dim != 1 && dim != extent)
-                throw Error(SM_EINVAL, "Voigt inputs have incompatible shapes");
-        }
-    }
-    output.elements = 1;
-    for (uint32_t d = 0; d < output.ndim; ++d) {
-        if (sm_checked_mul(output.elements, output.dims[d], &output.elements) != SM_OK)
-            throw Error(SM_EOVERFLOW, "Voigt broadcast size overflows");
-    }
-    return output;
-}
-
 // The output as `lines` runs of `length` positions with one pair of widths
 // each, when the innermost varying axis belongs to x alone.
 struct Lines {
@@ -52,15 +31,8 @@ struct Lines {
 
     static Lines of(const Shapes& shapes, const array::Shape& output) {
         Lines lines;
-        uint64_t stride[3][SM_MAX_NDIM] = {};
-        for (uint32_t arg = 0; arg < 3; ++arg) {
-            uint64_t step = 1;
-            for (uint32_t d = shapes[arg].ndim; d-- > 0;) {
-                const uint64_t dim = shapes[arg].dims[d];
-                if (dim > 1) stride[arg][output.ndim - shapes[arg].ndim + d] = step;
-                step *= dim;
-            }
-        }
+        uint64_t stride[3][SM_MAX_NDIM];
+        for (uint32_t arg = 0; arg < 3; ++arg) special::broadcast_strides(shapes[arg], output, stride[arg]);
         uint32_t d = output.ndim;
         uint64_t length = 1;
         for (; d > 0; --d) {
@@ -185,7 +157,7 @@ sm_status sm_special_voigt_profile(sm_context* ctx, const sm_array* x, const sm_
             if (inputs[a]->dtype != SM_FLOAT32)
                 throw Error(SM_ENOTSUP, "the Metal Voigt kernel needs float32 inputs");
         }
-        const auto shape = broadcast_shape(shapes);
+        const auto shape = special::broadcast_shape(shapes);
         if (!shape.elements || shape.elements > UINT32_MAX)
             throw Error(SM_ENOTSUP, "Voigt output exceeds the supported nonempty Metal grid");
         if (route->precision == SM_PRECISION_STRICT)

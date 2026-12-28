@@ -65,6 +65,21 @@ def test_savgol_lines_keep_scipys_bits(mode, dtype):
         np.testing.assert_allclose(actual, exact, rtol=0, atol=2e-7 * np.abs(exact).max(), strict=False)
 
 
+@pytest.mark.parametrize("dtype", ["f", "d"])
+@pytest.mark.parametrize("mode", ["interp", "constant", "nearest", "mirror", "wrap"])
+def test_strict_savgol_equals_scipy(mode, dtype):
+    # Fitted ends included, along every axis.
+    data = np.random.default_rng(25).normal(size=(5, 420, 6)).astype(dtype)
+    data[2, 200, 3] = np.inf
+    for trace, axis in ((data, 1), (data, -2), (data.transpose(0, 2, 1).copy(), -1), (data[:, :, :1], 1), (data[0, :, 0], 0)):
+        for window, order, deriv in ((1, 0, 0), (4, 2, 1), (31, 3, 0), (64, 5, 2)):
+            options = dict(deriv=deriv, delta=.3, axis=axis, mode=mode, cval=-.7)
+            with scimetal.precision("strict"):
+                actual = signal.savgol_filter(trace, window, order, **options)
+            assert scimetal.last_route().engine == "cpu"
+            np.testing.assert_array_equal(actual, scipy_signal.savgol_filter(trace, window, order, **options), strict=True)
+
+
 def test_savgol_single_precision_and_its_guards():
     # Large enough for single precision, which takes signals it filters
     # accurately and leaves the others to double precision.
@@ -105,7 +120,8 @@ def test_savgol_nonfinite_edges_match_scipy():
 def test_savgol_delegation_and_validation(data):
     with scimetal.precision("strict"):
         actual = signal.savgol_filter(data, 5, 3)
-    assert scimetal.last_route().engine == "scipy"
+    # Lists go to SciPy; arrays are filtered natively to the same bits.
+    assert scimetal.last_route().engine == ("cpu" if isinstance(data, np.ndarray) else "scipy")
     np.testing.assert_array_equal(actual, scipy_signal.savgol_filter(data, 5, 3), strict=True)
     with pytest.raises(ValueError):
         signal.savgol_filter(data, 3, 5)
