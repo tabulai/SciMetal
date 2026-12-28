@@ -85,26 +85,20 @@ double cycles_per_group(const Program& program, size_t simd_lanes) noexcept {
     return program.cycles / (program.phases * static_cast<double>(simd_lanes)) + 2.0 * program.rows;
 }
 
-// How many samples lanes may select from in windows that are done one at a time.
+// How many samples lanes may select from in windows that are done one at a time. Whether
+// an array needs more depends on its samples alone, never on how far the lanes have come:
+// the other engine may order NaNs differently, and a call has to give the same every time.
 class Budget {
 public:
-    Budget(uint64_t patience, uint64_t items) noexcept : patience_(patience), items_(items) {}
-    void progress(uint64_t items) noexcept { done_.fetch_add(items, std::memory_order_relaxed); }
-    // False if more than that was needed, and as much again is to be expected.
+    explicit Budget(uint64_t patience) noexcept : patience_(patience) {}
     bool pay(uint64_t samples) noexcept {
-        const uint64_t spent = spent_.fetch_add(samples, std::memory_order_relaxed) + samples;
-        if (spent <= patience_) return true;
-        const double done = static_cast<double>(done_.load(std::memory_order_relaxed)) / static_cast<double>(items_);
-        if (static_cast<double>(spent) * (1 - done) <= static_cast<double>(patience_) * done) return true;
-        exceeded_.store(true, std::memory_order_relaxed);
-        return false;
+        return spent_.fetch_add(samples, std::memory_order_relaxed) + samples <= patience_;
     }
-    bool exceeded() const noexcept { return exceeded_.load(std::memory_order_relaxed); }
+    bool exceeded() const noexcept { return spent_.load(std::memory_order_relaxed) > patience_; }
 
 private:
-    uint64_t patience_, items_;
-    std::atomic<uint64_t> spent_{0}, done_{0};
-    std::atomic<bool> exceeded_{false};
+    uint64_t patience_;
+    std::atomic<uint64_t> spent_{0};
 };
 
 // One lane: its machine and the source rows it has prepared.
@@ -426,7 +420,7 @@ private:
     uint64_t clock_ = 0;
 };
 
-// False if far more than `patience` samples would have to be selected from one window at a time.
+// False if more than `patience` samples have to be selected from one window at a time.
 template<class In> bool filter(const RankPlan& plan, const Layout& layout, const Program& program, const void* input, void* output, uint64_t patience) {
     using T = typename Samples<In>::T;
     const RowLayout& all = layout.rows;
@@ -448,7 +442,7 @@ template<class In> bool filter(const RankPlan& plan, const Layout& layout, const
     const uint64_t most = 1 + static_cast<uint64_t>(15000.0 / unit);
 
     parallel::Shares shares(items, lanes, 2 * most);
-    Budget budget(patience, items);
+    Budget budget(patience);
     parallel::run_lanes(lanes, [&](unsigned index) {
         uint64_t begin, end;
         bool fresh;
@@ -461,7 +455,6 @@ template<class In> bool filter(const RankPlan& plan, const Layout& layout, const
                 const int64_t plane = static_cast<int64_t>(strip / segments);
                 lane.run(plane * all.height + static_cast<int64_t>(group) * rows, static_cast<int64_t>(x), std::min(segment, width - x), output);
             }
-            budget.progress(end - begin);
         } while (!budget.exceeded() && shares.next(index, most, begin, end, fresh));
     });
     return !budget.exceeded();

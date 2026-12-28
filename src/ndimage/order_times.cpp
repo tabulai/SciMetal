@@ -44,21 +44,22 @@ namespace {
 constexpr double compilation = 400e6; // the longest that a network usually takes
 
 // `estimate(compiled)` gives the times, `ready(patience)` whether the networks are compiled.
-router::Times with_networks(auto&& estimate, auto&& ready) {
+SelectionTimes with_networks(auto&& estimate, auto&& ready) {
     const router::Times hoped = estimate(true);
-    if (!(hoped.gpu * router::gpu_advantage < hoped.cpu)) return hoped;
+    if (!(hoped.gpu * router::gpu_advantage < hoped.cpu)) return {hoped};
     const double spare = std::clamp(hoped.cpu - hoped.gpu - compilation, 0.0, 60e9);
-    return ready(std::chrono::microseconds(static_cast<int64_t>(spare * 1e-3))) ? hoped : estimate(false);
+    if (ready(std::chrono::microseconds(static_cast<int64_t>(spare * 1e-3)))) return {hoped};
+    return {estimate(false), true};
 }
 } // namespace
 
-router::Times footprint_times(sm_context* context, const sm_array& input, const DenseMinMaxPlan& first,
-                              const DenseMinMaxPlan* second) {
+SelectionTimes footprint_times(sm_context* context, const sm_array& input, const DenseMinMaxPlan& first,
+                               const DenseMinMaxPlan* second) {
     const uint32_t dtype = first.in_dtype;
     const double bytes = static_cast<double>(array::dtype_size(dtype)), again = bytes == 8 ? 60 : loading(dtype, true);
     const double load = loading(dtype, is_resident(context, input, first.shape));
     const bool sums = first.taps.has_structure || (second && second->taps.has_structure);
-    if (sums && !array::is_float(dtype)) return {0, 1}; // the GPU could wrap around elsewhere than the CPU
+    if (sums && !array::is_float(dtype)) return {{0, 1}}; // the GPU could wrap around elsewhere than the CPU
     return with_networks(
         [&](bool compiled) {
             double cpu = 6, gpu = 0, fixed = 0;
@@ -76,7 +77,7 @@ router::Times footprint_times(sm_context* context, const sm_array& input, const 
         });
 }
 
-router::Times rank_times(sm_context* context, const sm_array& input, const RankPlan& plan) {
+SelectionTimes rank_times(sm_context* context, const sm_array& input, const RankPlan& plan) {
     const double taps = static_cast<double>(plan.taps.taps.size()), cpu = cpu_rank_time(plan);
     // The kernels take the input in as it arrives, which hides some of the loading.
     const double bytes = static_cast<double>(array::dtype_size(plan.in_dtype));

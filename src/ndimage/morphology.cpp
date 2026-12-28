@@ -196,14 +196,63 @@ static uint64_t routing_work(const array::Shape& shape, const MorphTapTable& tap
     return sm_checked_mul(shape.elements, taps.taps.size(), &work) == SM_OK ? work : UINT64_MAX;
 }
 
-// The engine for a call by what `times` expects of both, if there is a choice.
+// The engine for a call by what `times` expects of both, if there is a choice. The CPU is
+// to answer in single precision (see stand_in) while the GPU, which gets such calls from
+// then on, is not ready yet: the same call has to give the same bits every time.
 static router::Decision decide(sm_context* context, const sm_route_options& route, uint32_t dtype, auto&& times) {
 #if defined(SM_ENABLE_METAL)
-    if (route.execution == SM_EXECUTION_AUTO) return router::decide(context, times(), route, dtype);
+    if (route.execution == SM_EXECUTION_AUTO) {
+        const SelectionTimes expected = times();
+        router::Decision decision = router::decide(context, expected, route, dtype);
+        if (expected.compiling && decision.engine == SM_EXECUTION_CPU && array::is_float(dtype) && storage_kind(context) == SM_BUFFER_METAL)
+            decision.compute_dtype = SM_FLOAT32, decision.stands_in = true;
+        return decision;
+    }
 #else
     (void)times;
 #endif
     return router::decide(context, router::Times{}, route, dtype);
+}
+
+#if defined(SM_ENABLE_METAL)
+// What the GPU will give for a call, by `run(plan, samples)` of a CPU engine. Null for
+// arrays that the GPU may treat in another way: it orders NaNs differently, and declines
+// samples that do not fit float32. They go to the GPU at once.
+template<class Plan> static BufferPtr stand_in(sm_context* context, Plan plan, const sm_array& input, auto&& run) {
+    array::ConvertReport report;
+    const BufferPtr samples = array::load_single(context, input, plan.shape, &report);
+    if (report.has_nonfinite || report.filter_input_range_error() ||
+        (plan.mode == SM_NDIMAGE_CONSTANT && !std::isfinite(static_cast<float>(plan.cval))))
+        return nullptr;
+    plan.in_dtype = SM_FLOAT32;
+    return run(plan, mutable_data(samples.get()));
+}
+#endif
+
+// Runs a footprint filter as decided; the GPU may turn an array down, and tells why.
+static BufferPtr run_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan, const sm_array& input, const router::Decision& decision,
+                                  bool allow_fallback, uint32_t& engine, uint32_t& compute_dtype, std::string& reason) {
+    BufferPtr result;
+    engine = decision.engine;
+#if defined(SM_ENABLE_METAL)
+    if (decision.stands_in) {
+        result = stand_in(context, plan, input, [&](const DenseMinMaxPlan& single, const void* samples) {
+            return run_cpu_dense_minmax(context, single, samples);
+        });
+        if (!result) engine = SM_EXECUTION_GPU;
+    }
+    if (engine == SM_EXECUTION_GPU) result = run_gpu_dense_minmax(context, plan, input, allow_fallback, reason);
+    if (result) {
+        compute_dtype = SM_FLOAT32;
+        return result;
+    }
+#else
+    (void)allow_fallback, (void)reason;
+    if (engine == SM_EXECUTION_GPU) throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
+#endif
+    engine = SM_EXECUTION_CPU;
+    compute_dtype = input.dtype;
+    return run_cpu_dense_minmax(context, plan, input.data);
 }
 
 } // namespace sm::detail::ndimage
@@ -241,27 +290,10 @@ sm_status sm_ndimage_minmax_filter(sm_context* context, const sm_array* input,
             ndimage::decide(context, route, input->dtype, [&] { return ndimage::footprint_times(context, *input, plan); });
 
         sm::detail::BufferPtr result;
-        uint32_t engine = shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU};
-        uint32_t compute_dtype = input->dtype;
+        uint32_t engine = SM_EXECUTION_CPU, compute_dtype = input->dtype;
         std::string reason;
-        if (!shape.elements) {
-            result = array::allocate(context, 0);
-        } else if (decision.engine == SM_EXECUTION_GPU) {
-#if defined(SM_ENABLE_METAL)
-            const bool allow_fallback = options->execution == SM_EXECUTION_AUTO;
-            result = ndimage::run_gpu_dense_minmax(context, plan, *input, allow_fallback, reason);
-            if (result) {
-                compute_dtype = SM_FLOAT32;
-            } else {
-                engine = SM_EXECUTION_CPU;
-                result = ndimage::run_cpu_dense_minmax(context, plan, input->data);
-            }
-#else
-            throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
-#endif
-        } else {
-            result = ndimage::run_cpu_dense_minmax(context, plan, input->data);
-        }
+        if (!shape.elements) result = array::allocate(context, 0);
+        else result = ndimage::run_dense_minmax(context, plan, *input, decision, options->execution == SM_EXECUTION_AUTO, engine, compute_dtype, reason);
         array::publish(out, std::move(result), out_dtype, shape);
         array::report(info, engine, compute_dtype, reason.c_str());
     });
@@ -310,14 +342,25 @@ sm_status sm_ndimage_dense_composite_filter(sm_context* context, const sm_array*
         std::string reason;
         if (!shape.elements) {
             result = array::allocate(context, 0);
-        } else if (decision.engine == SM_EXECUTION_GPU) {
+        } else if (decision.engine == SM_EXECUTION_GPU || decision.stands_in) {
 #if defined(SM_ENABLE_METAL)
             const bool allow_fallback = options->execution == SM_EXECUTION_AUTO;
-            a = ndimage::run_gpu_dense_minmax(context, first, *input, allow_fallback, reason);
-            if (a) {
-                sm_array next = *input;
+            sm_array next = *input;
+            const auto cpu = [&](const ndimage::DenseMinMaxPlan& plan, const void* samples) {
+                return ndimage::run_cpu_dense_minmax(context, plan, samples);
+            };
+            if (decision.stands_in && (a = ndimage::stand_in(context, first, next, cpu))) {
                 if (chained) next.data = sm::detail::mutable_data(a.get());
-                b = ndimage::run_gpu_dense_minmax(context, second, next, allow_fallback, reason);
+                b = ndimage::stand_in(context, second, next, cpu);
+            }
+            if (!b) {
+                next.data = input->data;
+                engine = SM_EXECUTION_GPU;
+                a = ndimage::run_gpu_dense_minmax(context, first, next, allow_fallback, reason);
+                if (a) {
+                    if (chained) next.data = sm::detail::mutable_data(a.get());
+                    b = ndimage::run_gpu_dense_minmax(context, second, next, allow_fallback, reason);
+                }
             }
             if (b) compute_dtype = SM_FLOAT32;
             else engine = SM_EXECUTION_CPU;
@@ -427,27 +470,10 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
                 ndimage::decide(context, route, input->dtype, [&] { return ndimage::footprint_times(context, *input, mm); });
 
             sm::detail::BufferPtr result;
-            uint32_t engine = shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU};
-            uint32_t compute_dtype = input->dtype;
+            uint32_t engine = SM_EXECUTION_CPU, compute_dtype = input->dtype;
             std::string reason;
-            if (!shape.elements) {
-                result = array::allocate(context, 0);
-            } else if (decision.engine == SM_EXECUTION_GPU) {
-#if defined(SM_ENABLE_METAL)
-                const bool allow_fallback = options->execution == SM_EXECUTION_AUTO;
-                result = ndimage::run_gpu_dense_minmax(context, mm, *input, allow_fallback, reason);
-                if (result) {
-                    compute_dtype = SM_FLOAT32;
-                } else {
-                    engine = SM_EXECUTION_CPU;
-                    result = ndimage::run_cpu_dense_minmax(context, mm, input->data);
-                }
-#else
-                throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
-#endif
-            } else {
-                result = ndimage::run_cpu_dense_minmax(context, mm, input->data);
-            }
+            if (!shape.elements) result = array::allocate(context, 0);
+            else result = ndimage::run_dense_minmax(context, mm, *input, decision, options->execution == SM_EXECUTION_AUTO, engine, compute_dtype, reason);
             array::publish(out, std::move(result), out_dtype, shape);
             array::report(info, engine, compute_dtype, reason.c_str());
             return;
@@ -476,7 +502,14 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
             result = array::allocate(context, 0);
         } else {
 #if defined(SM_ENABLE_METAL)
-            if (engine == SM_EXECUTION_CPU && sm::detail::array::is_float(input->dtype) &&
+            if (decision.stands_in) {
+                result = ndimage::stand_in(context, plan, *input, [&](const ndimage::RankPlan& single, const void* samples) {
+                    return ndimage::run_cpu_rank(context, single, samples);
+                });
+                if (result) compute_dtype = SM_FLOAT32;
+                else engine = SM_EXECUTION_GPU;
+            }
+            if (!result && engine == SM_EXECUTION_CPU && sm::detail::array::is_float(input->dtype) &&
                 router::decide(context, ndimage::special_rank_family, route, input->dtype,
                                ndimage::routing_work(shape, plan.taps)).engine == SM_EXECUTION_GPU) {
                 result = ndimage::run_cpu_rank(context, plan, input->data,

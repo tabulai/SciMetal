@@ -21,6 +21,9 @@ router::Times rectangle_times(uint64_t elements, uint32_t dtype, const std::vect
 // Any footprint, on dense_simd.cpp, or rank_simd.cpp, and the selection networks of the
 // GPU. Those are compiled for the calls they win, which the general kernels rarely do:
 // a call waits only if the CPU would take longer than that. `second`: of a composite.
-router::Times footprint_times(sm_context*, const sm_array& input, const DenseMinMaxPlan&, const DenseMinMaxPlan* second = nullptr);
-router::Times rank_times(sm_context*, const sm_array& input, const RankPlan&);
+struct SelectionTimes : router::Times {
+    bool compiling = false; // the GPU takes such calls as soon as the networks are compiled, but not yet
+};
+SelectionTimes footprint_times(sm_context*, const sm_array& input, const DenseMinMaxPlan&, const DenseMinMaxPlan* second = nullptr);
+SelectionTimes rank_times(sm_context*, const sm_array& input, const RankPlan&);
 } // namespace sm::detail::ndimage
