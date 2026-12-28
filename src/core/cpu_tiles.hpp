@@ -27,6 +27,11 @@ inline void prefetch(const void* p, size_t bytes, int kind = 2) noexcept {
     else if (kind == 3) for (size_t offset = 0; offset < bytes; offset += 128) __builtin_prefetch(line + offset, 0, 3);
 }
 
+// Output bytes from which stores go around the caches. Lanes would only push
+// each other's lines out of them, and whoever reads the result next finds it
+// sooner in the system cache than dirty in another cluster's.
+constexpr uint64_t least_streamed = uint64_t{1} << 20;
+
 // ---- workspaces ----------------------------------------------------------------
 // Memory for one call, carved into blocks that start on cache lines, and kept
 // for the next: fresh pages cost a fault each. A lane's stays with its thread,

@@ -45,8 +45,10 @@ struct DownRows {
     const void* entering[most_down];
     double* keep[most_down];           // where the entering rows are kept, as doubles, until they leave
     const double* leaving[most_down];
-    // Later rows of the source. Fetching them line by line between the
-    // arithmetic costs nothing; whole rows at once would stall the loads.
+    // The source rows after these. Fetching them line by line between the
+    // arithmetic costs nothing; whole rows at once would stall the loads. They
+    // are no further ahead because rows a power of two apart share the few
+    // ways of one cache set.
     const uint8_t* ahead[most_down];
 };
 // Eight elements of a source that is read once, as doubles.
@@ -181,6 +183,7 @@ struct Strip {
     bool direct = false;         // whole blocks of its columns can be read from the source
 };
 struct Stage {
+    unsigned lanes = 1;
     bool has_down = false, has_across = false;
     Axis down, across;
     uint64_t sections = 1;
@@ -195,7 +198,6 @@ struct Stage {
     Kernels into;             // the target; null when it takes a cast
     Kernels between;          // the two passes, for the second to read
     bool settle = false;      // `between` leaves the round trip through the result's dtype to do
-    int64_t ahead = tune("LF_UNI_AHEAD", 8);  // rows between a load and its prefetch
 
     const uint8_t* source_section(uint64_t section) const noexcept {
         return source + section * static_cast<uint64_t>(rows) * static_cast<uint64_t>(columns) * in.size;
@@ -254,7 +256,7 @@ public:
                 rows.keep[rows.count] = kept(entering);
                 rows.leaving[rows.count] = kept(entering - static_cast<int64_t>(down.size));
                 rows.ahead[rows.count] =
-                    source_ + st_.offset(std::min(std::max<int64_t>(entering, 0) + st_.ahead, st_.rows - 1), 0) * st_.in.size;
+                    source_ + st_.offset(std::min(std::max<int64_t>(entering, 0) + static_cast<int64_t>(most_down), st_.rows - 1), 0) * st_.in.size;
             }
             if (from_source) {
                 (st_.in.size == sizeof(double) ? kernels.doubles : kernels.floats)(sums, rows, out + first, count(), size);
@@ -263,7 +265,7 @@ public:
             for (size_t i = 0; i < rows.count; ++i) {
                 keep(y + static_cast<int64_t>(first + i) + down.after);
                 rows.entering[i] = rows.keep[i];
-                prefetch(rows.ahead[i], static_cast<size_t>(strip_->in1 - strip_->in0) * st_.in.size, 0);
+                prefetch(rows.ahead[i], static_cast<size_t>(strip_->in1 - strip_->in0) * st_.in.size);
             }
             kernels.kept(sums, rows, out + first, count(), size);
         }
@@ -614,26 +616,29 @@ private:
     int64_t summed_ = 0, done_ = 0;
 };
 
+// Rows a lane takes a strip on by before it looks for one further behind.
+constexpr int64_t most_at_once = 256;
+
 void run_down(const Stage& st, unsigned lanes) {
     const size_t strips = st.sections * st.strips.size();
     const size_t open = std::min<size_t>(strips, lanes == 1 ? 1 : 2 * size_t{lanes});
     Workspace workspace(open * DownTrack::room(st), Workspace::Of::call);
     std::vector<std::unique_ptr<DownTrack>> tracks;
     while (tracks.size() < open) tracks.push_back(std::make_unique<DownTrack>(st, workspace));
-    share(strips, std::move(tracks), lanes, 32, tune("LF_UNI_SEG", 256));
+    share(strips, std::move(tracks), lanes, 32, most_at_once);
 }
 
 void run_both(const Stage& st, unsigned lanes) {
     const size_t strips = st.sections * st.strips.size(), rows = static_cast<size_t>(st.rows);
     const size_t open = std::min<size_t>(strips, lanes);
-    const int64_t unit = tune("LF_UNI_UNIT", 16);
+    constexpr int64_t unit = 16;
     // Enough for the last strip to go on until the row sums have come through to it.
-    const size_t units = lanes == 1 ? 2 : std::clamp<size_t>(rows / static_cast<size_t>(unit) + 1, 2, tune("LF_UNI_UNITS", 8));
+    const size_t units = lanes == 1 ? 2 : std::clamp<size_t>(rows / static_cast<size_t>(unit) + 1, 2, 16);
     Workspace workspace(Borders::room(strips, rows) + open * BothTrack::room(st, unit, units), Workspace::Of::call);
     const Borders borders(strips, rows, workspace);
     std::vector<std::unique_ptr<BothTrack>> tracks;
     while (tracks.size() < open) tracks.push_back(std::make_unique<BothTrack>(st, borders, unit, units, workspace));
-    share(strips, std::move(tracks), lanes, 2 * unit, tune("LF_UNI_SEG", 256));
+    share(strips, std::move(tracks), lanes, 2 * unit, most_at_once);
 }
 
 // A pass along the rows alone: runs of rows, eight at a time.
@@ -676,7 +681,7 @@ bool across_pass(const Pass& pass) noexcept { return pass.inner == 1; }
 bool covers(const Pass& pass) noexcept {
     if (pass.kind != SM_NDIMAGE_UNIFORM || !pass.size || !pass.length || !pass.outer || !pass.inner) return false;
     // Opening the window should be a small part of a strip.
-    if (!across_pass(pass)) return pass.inner >= 8 && pass.length >= 64 && pass.size <= pass.length / 4;
+    if (!across_pass(pass)) return pass.inner >= 8 && pass.length >= 12 && pass.size <= pass.length / 4;
     return pass.length >= 8 && pass.size <= pass.length;
 }
 
@@ -714,6 +719,7 @@ bool cut_across(Stage& st, int64_t count) {
 bool plan(Stage& st, const Pass& first, const Pass* second, unsigned lanes) {
     const Pass* down = across_pass(first) ? nullptr : &first;
     const Pass* across = down ? second : &first;
+    st.lanes = lanes;
     if (down) {
         st.has_down = true;
         st.down = Axis(*down);
@@ -724,7 +730,7 @@ bool plan(Stage& st, const Pass& first, const Pass* second, unsigned lanes) {
     if (!across) {
         // Two strips or more per lane, if they do not get too narrow.
         const int64_t all = static_cast<int64_t>(std::min<uint64_t>(st.sections, 1u << 20)) * st.columns;
-        const int64_t width = std::clamp<int64_t>(up(all / (2 * int64_t{lanes}), static_cast<int64_t>(block_columns)), 64, tune("LF_UNI_TILE", 256));
+        const int64_t width = std::clamp<int64_t>(up(all / (2 * int64_t{lanes}), static_cast<int64_t>(block_columns)), 64, 256);
         if (all < width * int64_t{lanes}) return false;
         for (int64_t begin = 0; begin < st.columns;) {
             Strip strip;
@@ -744,21 +750,30 @@ bool plan(Stage& st, const Pass& first, const Pass* second, unsigned lanes) {
         return cut_across(st, (st.columns + most_columns - 1) / most_columns);
     }
     if (st.across.length != st.columns) return false;
+    // Strips wait for each other here, so all would wait for a lane that has to
+    // share its core, or to run on a slow one: a core is left to other work.
+    if (lanes >= 8) --lanes;
+    st.lanes = lanes;
     // Strips sum the columns around their borders twice.
-    if (st.across.size > static_cast<size_t>(tune("LF_UNI_FUSED", 64))) return false;
+    if (st.across.size > 64) return false;
     if (st.sections >= uint64_t{2} * lanes) return cut_across(st, (st.columns + 255) / 256);
-    // As many strips as lanes, or a multiple.
+    // As many strips as lanes, or a multiple. Tall and narrow images have too
+    // few of them for the lanes, and in low ones the row sums are too long a
+    // chain from strip to strip: pass by pass more lanes find work.
     const int64_t rounds = std::max<int64_t>(1, (st.columns + 160 * lanes) / (320 * lanes));
-    return cut_across(st, std::min<int64_t>(rounds * lanes, std::max<int64_t>(1, st.columns / tune("LF_UNI_MIN", 128))));
+    const int64_t strips = std::min<int64_t>(rounds * lanes, std::max<int64_t>(1, st.columns / 64));
+    const uint64_t rows = st.sections * static_cast<uint64_t>(st.rows);
+    const uint64_t busy = std::min<uint64_t>(lanes, rows * static_cast<uint64_t>(st.columns) >> 16);
+    return static_cast<uint64_t>(strips) >= busy && rows >= 6 * busy && cut_across(st, strips);
 }
 
-void run_stage(Stage& st, uint32_t in_dtype, uint32_t out_dtype, const void* input, void* output, unsigned lanes) {
+void run_stage(Stage& st, uint32_t in_dtype, uint32_t out_dtype, const void* input, void* output) {
     st.source = static_cast<const uint8_t*>(input);
     st.target = static_cast<uint8_t*>(output);
     st.in = ops_of(in_dtype);
     st.out = ops_of(out_dtype);
     const uint64_t elements = st.sections * static_cast<uint64_t>(st.rows) * static_cast<uint64_t>(st.columns);
-    const bool stream = elements * st.out.size >= uint64_t{16} << 20;
+    const bool stream = elements * st.out.size >= least_streamed;
     if (out_dtype == SM_FLOAT64) st.into = stream ? kernels_of<DoublesStreamed> : kernels_of<Doubles>;
     else if (out_dtype == SM_FLOAT32) st.into = stream ? kernels_of<FloatsStreamed> : kernels_of<Floats>;
     st.between = out_dtype == SM_FLOAT32 ? kernels_of<DoublesViaFloat> : kernels_of<Doubles>;
@@ -773,16 +788,19 @@ void run_stage(Stage& st, uint32_t in_dtype, uint32_t out_dtype, const void* inp
     // Room for the columns right of the image, and rows that do not fall into the same cache sets.
     st.values_pitch += static_cast<size_t>(up(st.across.after, block_columns)) + block_columns;
     if (st.values_pitch % 512 == 0) st.values_pitch += block_columns;
-    lanes = static_cast<unsigned>(std::clamp<uint64_t>(elements / min_elements_per_lane, 1, lanes));
+    const unsigned lanes = static_cast<unsigned>(std::clamp<uint64_t>(elements / min_elements_per_lane, 1, st.lanes));
     if (st.has_down && st.has_across) run_both(st, lanes);
     else if (st.has_down) run_down(st, lanes);
     else run_across(st, lanes);
 }
 } // namespace
 
-size_t uniform_stages(const array::Shape& shape, const std::vector<Pass>& passes) {
-    if (shape.elements < static_cast<uint64_t>(tune("LF_UNI_LEAST", 3)) << 20 || passes.empty() || tune("LF_OFF", 0)) return 0;
-    const unsigned lanes = std::min<unsigned>(parallel::hardware_lanes(), tune("LF_UNI_LANES", 15));
+size_t uniform_stages(const array::Shape& shape, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype) {
+    // The pass by pass engine is as good for small images, unless it has to
+    // convert: it takes integers one by one.
+    const uint64_t least = uint64_t{1} << (array::is_float(in_dtype) && array::is_float(out_dtype) ? 16 : 14);
+    if (shape.elements < (tune("LF_UNI_LEAST", 1) ? least : 0) || passes.empty() || tune("LF_OFF", 0)) return 0;
+    const unsigned lanes = parallel::hardware_lanes();
     size_t stages = 0;
     for (size_t i = 0; i < passes.size(); ++stages) {
         if (!covers(passes[i])) return 0;
@@ -801,8 +819,8 @@ size_t uniform_stages(const array::Shape& shape, const std::vector<Pass>& passes
 
 void run_uniform(const array::Shape& shape, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype,
                  const void* input, void* output, void* scratch) {
-    const unsigned lanes = std::min<unsigned>(parallel::hardware_lanes(), tune("LF_UNI_LANES", 15));
-    const size_t stages = uniform_stages(shape, passes);
+    const unsigned lanes = parallel::hardware_lanes();
+    const size_t stages = uniform_stages(shape, passes, in_dtype, out_dtype);
     size_t i = 0;
     for (size_t stage = 0; stage < stages; ++stage) {
         Stage st;
@@ -815,13 +833,13 @@ void run_uniform(const array::Shape& shape, const std::vector<Pass>& passes, uin
             ++i;
         }
         void* target = (stages - 1 - stage) % 2 == 0 ? output : scratch;
-        run_stage(st, in_dtype, out_dtype, input, target, lanes);
+        run_stage(st, in_dtype, out_dtype, input, target);
         input = target;
         in_dtype = out_dtype;
     }
 }
 #else
-size_t uniform_stages(const array::Shape&, const std::vector<Pass>&) { return 0; }
+size_t uniform_stages(const array::Shape&, const std::vector<Pass>&, uint32_t, uint32_t) { return 0; }
 void run_uniform(const array::Shape&, const std::vector<Pass>&, uint32_t, uint32_t, const void*, void*, void*) {}
 #endif
 } // namespace sm::detail::ndimage

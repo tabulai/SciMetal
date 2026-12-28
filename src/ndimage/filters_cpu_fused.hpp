@@ -31,7 +31,7 @@ bool run_fused_composite(const array::Shape&, const std::vector<std::vector<Pass
                          void* output, const std::function<void*(size_t)>& scratch);
 
 // The same for uniform passes (filters_cpu_uniform.cpp).
-size_t uniform_stages(const array::Shape&, const std::vector<Pass>& passes);
+size_t uniform_stages(const array::Shape&, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype);
 void run_uniform(const array::Shape&, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype,
                  const void* input, void* output, void* scratch);
 

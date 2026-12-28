@@ -613,7 +613,7 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
     st.doubles_in = in_dtype == SM_FLOAT64;
     const bool floats = out_dtype == SM_FLOAT64 || out_dtype == SM_FLOAT32;
     st.direct = st.chains.size() == 1 && st.combine[0] == Combine::write && floats;
-    st.stream = floats && shape.elements * st.out.size >= static_cast<uint64_t>(tune("LF_STREAM", 16)) << 20;
+    st.stream = floats && shape.elements * st.out.size >= cpu::least_streamed;
     uint64_t work_per_element = 0;
     for (Chain& chain : st.chains) {
         if (chain.has_down) st.down = &chain.down;

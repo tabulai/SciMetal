@@ -543,7 +543,7 @@ bool run_taps(const StencilSpec& spec, const TapTable& table, const void* input,
         }
         st.runs.push_back({&st.weights[k], 1, static_cast<uint32_t>(st.tap_rows.size() - 1), column});
     }
-    const bool stream = spec.out_shape.elements * array::dtype_size(spec.out_dtype) >= uint64_t{16} << 20;
+    const bool stream = spec.out_shape.elements * array::dtype_size(spec.out_dtype) >= cpu::least_streamed;
     choose_kernels<T, false, 1>(st, spec.out_dtype, stream);
     return run_stage(st, spec, input, output, nullptr);
 }
@@ -581,7 +581,7 @@ static bool run_fir(const StencilSpec& spec, const void* input, void* output, bo
         st.runs.push_back({&st.weights[static_cast<size_t>(j * width)], static_cast<uint32_t>(width),
                            static_cast<uint32_t>(j), correlate ? st.least : st.most});
     }
-    const bool stream = spec.out_shape.elements * sizeof(T) >= uint64_t{16} << 20;
+    const bool stream = spec.out_shape.elements * sizeof(T) >= cpu::least_streamed;
     if (correlate) choose_kernels<T, true, 1>(st, spec.out_dtype, stream);
     else choose_kernels<T, true, -1>(st, spec.out_dtype, stream);
     return run_stage(st, spec, input, output, enter_lane);
