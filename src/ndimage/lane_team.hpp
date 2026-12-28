@@ -1,6 +1,5 @@
 #pragma once
 // Several parallel phases under one wake-up of the performance cores, which costs about as much as a whole phase.
-#include "runtime/lane_pool.hpp"
 #include "sm/detail/parallel.hpp"
 
 #include <algorithm>
@@ -13,14 +12,15 @@ namespace sm::detail::parallel {
 
 // run() starts the lanes, and each calls work() for the same sequence of phases. The tasks of a phase are split evenly: a
 // lane starts with its own share, so that it finds in its caches what it wrote in earlier phases, then helps the others.
-// Lanes that start late or never are no problem, since whoever is there does the work.
+// Lanes that start late are no problem, since whoever is there does the work.
 class LaneTeam {
 public:
     static constexpr unsigned max_phases = 6;
 
     explicit LaneTeam(unsigned lanes) : lanes_(lanes) {}
 
-    template<class F> void run(F&& lane) { run_parked(lanes_, lane); }
+    // A lane must not throw: the others would wait for its tasks.
+    template<class F> void run(F&& lane) { run_lanes(lanes_, lane); }
 
     // Runs task(i) for tasks of this phase until none is left to claim. Others may still be running.
     template<class F> void work(unsigned lane, unsigned phase, uint32_t tasks, F&& task) {

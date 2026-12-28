@@ -9,6 +9,7 @@
 // that; earlier ones, if the order matters, run on whatever is loaded.
 #include "filters_gpu_fir.hpp"
 #include "filters_cpu_fir.hpp"
+#include "core/device_io.hpp"
 #include "runtime/metal_compute.hpp"
 #include "sm/detail/parallel.hpp"
 #include "sm/detail/trace.hpp"
@@ -71,8 +72,10 @@ class Runner {
 public:
     // Computes the first `limit` rows of the result, in float32 or float64; the
     // buffer has room for all of them if `share`, so that somebody else can add the rest.
-    Runner(sm_context* context, const Rows& rows, const Program& program, uint32_t out_dtype, uint64_t limit, bool share)
-        : context_(context), rows_(rows), program_(program), wide_(out_dtype == SM_FLOAT64), limit_(limit) {
+    // Reads `source` if there is one, instead of what it is given to load().
+    Runner(sm_context* context, const Rows& rows, const Program& program, uint32_t out_dtype, uint64_t limit, bool share,
+           const sm_buffer* source = nullptr)
+        : context_(context), rows_(rows), program_(program), wide_(out_dtype == SM_FLOAT64), limit_(limit), external_(source) {
         const Pass& along = *program.stages[program.pivot].f;
         if (rows.along(along)) {
             behind_ = along.size - 1 - along.before + SM_FIR_SAMPLE_PADDING;
@@ -82,17 +85,22 @@ public:
         }
         for (const Stage& stage : program.stages) (void)pipeline(stage, wide_ && stage.d == result_slot);
         load_weights();
-        // Only the pass along the rows can step over a gap between them.
-        const Pass& head = *program.stages.front().f;
-        const bool only_head = std::all_of(program.stages.begin() + 1, program.stages.end(),
-                                           [](const Stage& stage) { return stage.a != source_slot && stage.b != source_slot; });
         source_row_ = rows.elements;
-        if (rows.along(head) && only_head && rows.elements >= thick_row && rows.elements % (thick_row / 4) == 0)
-            source_row_ += row_gap;
-        source_ = array::allocate(context, rows.count * source_row_ * sizeof(float));
-        source_data_ = reinterpret_cast<float*>(mutable_data(source_.get()));
+        if (!source) {
+            if (wants_gap(program, rows)) source_row_ += row_gap;
+            source_ = array::allocate(context, rows.count * source_row_ * sizeof(float));
+            source_data_ = reinterpret_cast<float*>(mutable_data(source_.get()));
+        }
         result_ = array::allocate(context, (share ? rows.count : roomy(limit)) * rows.elements * (wide_ ? sizeof(double) : sizeof(float)));
         result_data_ = mutable_data(result_.get());
+    }
+
+    // Whether the source is better off with a gap between its rows. Only the
+    // pass along the rows can step over one.
+    static bool wants_gap(const Program& program, const Rows& rows) {
+        return rows.along(*program.stages.front().f) && rows.elements >= thick_row && rows.elements % (thick_row / 4) == 0 &&
+               std::all_of(program.stages.begin() + 1, program.stages.end(),
+                           [](const Stage& stage) { return stage.a != source_slot && stage.b != source_slot; });
     }
 
     // Whether no stage but one looks at other rows, so that the array can be worked off in bands.
@@ -133,21 +141,27 @@ public:
 
     // Encodes and commits everything that `loaded` rows allow and no earlier call did.
     void advance(uint64_t loaded) {
-        const uint64_t end = loaded == loads() ? limit_ : (loaded - std::min(loaded, behind_)) / row_step * row_step;
-        if (end <= done_ || loaded < mirrored_) return;
+        const uint64_t end = reach(loaded);
+        if (!end) return;
         auto batch = std::make_unique<gpu::Batch>(context_);
+        advance(*batch, loaded);
+        batch->commit();
+        batches_.push_back(std::move(batch));
+    }
+    // The same within a batch of the caller's.
+    void advance(gpu::Batch& batch, uint64_t loaded) {
+        const uint64_t end = reach(loaded);
+        if (!end) return;
         const auto pivot = program_.stages.begin() + static_cast<std::ptrdiff_t>(program_.pivot);
         for (auto stage = program_.stages.begin(); stage != pivot; ++stage) {
-            if (!prepared_ && wraps()) encode(*batch, *stage, rows_.count - wraps(), rows_.count);
-            encode(*batch, *stage, prepared_, loaded);
+            if (!prepared_ && wraps()) encode(batch, *stage, rows_.count - wraps(), rows_.count);
+            encode(batch, *stage, prepared_, loaded);
         }
         prepared_ = loaded;
         for (uint64_t first = done_; first < end; first += band_rows_)
             for (auto stage = pivot; stage != program_.stages.end(); ++stage)
-                encode(*batch, *stage, first, std::min(end, first + band_rows_));
+                encode(batch, *stage, first, std::min(end, first + band_rows_));
         done_ = end;
-        batch->commit();
-        batches_.push_back(std::move(batch));
     }
     // Returns the nanoseconds the GPU was at work.
     uint64_t wait() {
@@ -161,8 +175,14 @@ public:
     }
     void drop() { batches_.clear(); } // waits
     BufferPtr take_result() { return std::move(result_); }
+    const sm_buffer* result_buffer() const noexcept { return result_.get(); }
 
 private:
+    // The rows that so many loaded ones allow, or 0 if they are no more than are done.
+    uint64_t reach(uint64_t loaded) const noexcept {
+        const uint64_t end = loaded == loads() ? limit_ : (loaded - std::min(loaded, behind_)) / row_step * row_step;
+        return end <= done_ || loaded < mirrored_ ? 0 : end;
+    }
     static uint64_t round_up(uint64_t rows) noexcept { return (rows + row_step - 1) / row_step * row_step; }
     // Room for so many rows, as a half, a quarter, ... of the array. The buffer
     // cache would lend a buffer up to 1.5 times too large and clear the rest of
@@ -239,7 +259,7 @@ private:
         const int slots[4] = {stage.a, stage.b, stage.d, stage.e};
         gpu::Binding bindings[5];
         for (int i = 0; i < 4; ++i) {
-            const sm_buffer* buffer = slots[i] == source_slot ? source_.get() : result_.get();
+            const sm_buffer* buffer = slots[i] != source_slot ? result_.get() : external_ ? external_ : source_.get();
             if (slots[i] >= first_temporary) {
                 const Temporary& temporary = temporaries_[static_cast<size_t>(slots[i] - first_temporary)];
                 if (!temporary.whole) p.skip[i] = static_cast<uint32_t>(first * rows_.elements);
@@ -256,6 +276,7 @@ private:
     const Program& program_;
     const bool wide_;
     const uint64_t limit_;
+    const sm_buffer* const external_;
     uint64_t source_row_ = 0; // elements between the rows of the source
     uint64_t behind_ = 0, before_ = 0, mirrored_ = 0; // rows that the ones along the edges of a band need
     uint64_t done_ = 0, prepared_ = 0; // rows through all the stages, and through those before the pivot
@@ -337,6 +358,8 @@ private:
 // performance cores, 64 GPU cores).
 struct Balance {
     static constexpr double lead_ns = 700e3;   // what the GPU loses over the cores on starting and reporting
+    static constexpr double round_trip_ns = 350e3; // the same if it has nothing to wait for
+    static constexpr double narrowing = 30.0;      // of float64 that the GPU reads where it lies
     static constexpr double margin_ns = 50e3;  // a division has to gain more than this
 
     // The GPU's clock follows its load, and other machines have other GPUs:
@@ -360,6 +383,11 @@ struct Balance {
             if (stage.g) cost += of(stage.g);
         }
         return cost;
+    }
+    // Whether the GPU alone is quicker than the cores alone with input it need not wait for.
+    static bool gpu_alone(double elements, bool narrows, double lanes, double gpu) {
+        gpu = gpu * static_cast<double>(pace().load(std::memory_order_relaxed)) + (narrows ? narrowing : 0.0);
+        return round_trip_ns + elements * 1e-3 * gpu < elements * 1e-3 * lanes;
     }
     // The part of the elements that is best left to the GPU, 0 to 1.
     static double gpu_part(double elements, double load, double lanes, double gpu) {
@@ -391,6 +419,38 @@ struct Call {
     uint32_t* engine; // set: the performance cores may compute, not only copy
 };
 
+// All on the GPU, reading the input where it lies.
+BufferPtr run_resident(const Call& call, const Program& program, const Rows& rows) {
+    sm_context* const context = call.context;
+    GpuOperationScope operation(context, true);
+    gpu::doorbell();
+    const gpu::Input input(context, call.input, call.shape, /*raw_bool=*/true);
+    Runner runner(context, rows, program, call.out_dtype, rows.count, /*share=*/true, input.get());
+    // Double precision is narrowed band by band, and each filtered while it is
+    // still in the GPU's caches.
+    const uint64_t elements = call.shape.elements;
+    const bool banded = call.input.dtype != SM_FLOAT32 && !runner.wraps() && elements >= (uint64_t{1} << 22);
+    const uint64_t bands = banded ? std::min<uint64_t>(8, rows.count / (2 * row_step) + 1) : 1;
+    runner.allocate_temporaries(bands > 1 ? rows.count / bands + 2 * row_step : rows.count);
+    BufferPtr cast;
+    gpu::Batch batch(context);
+    for (uint64_t band = 0, begin = 0; band < bands; ++band) {
+        // Whole rows, and what conversion can begin at.
+        uint64_t end = rows.count * (band + 1) / bands;
+        if (band + 1 < bands) end = end / gpu::Input::range_step * gpu::Input::range_step;
+        if (end <= begin) continue;
+        input.encode(batch, begin * rows.elements, end * rows.elements);
+        runner.advance(batch, end == rows.count ? runner.loads() : end);
+        begin = end;
+    }
+    if (!array::is_float(call.out_dtype))
+        cast = gpu::encode_store(context, batch, runner.result_buffer(), call.out_dtype, elements, call.dense_safe);
+    call.refusal = input.run(batch, call.check);
+    if (!call.refusal.empty()) return BufferPtr{};
+    operation.complete();
+    return cast ? std::move(cast) : runner.take_result();
+}
+
 BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
     trace_mark("enter");
     sm_context* const context = call.context;
@@ -403,8 +463,16 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
     if (call.engine) filter = LaneFilter::make(program, call.input, call.out_dtype, call.dense_safe);
     const double load_cost = call.input.dtype == SM_FLOAT64 ? 48.0 : 31.0; // copying for the GPU
     const unsigned lanes = lanes_for(static_cast<double>(elements) * 16e-3 * (filter ? filter->cost() : load_cost));
-    if (filter) {
-        const double slower = 16.0 / static_cast<double>(lanes);
+    const double slower = 16.0 / static_cast<double>(lanes);
+    // An earlier result is in the GPU's reach already. The cores then gain
+    // nothing by leaving it some rows: either all of them or none.
+    if (separable && !Runner::wants_gap(program, rows) &&
+        find_owned(context, call.input.data, elements * array::dtype_size(call.input.dtype))) {
+        if (!filter || Balance::gpu_alone(static_cast<double>(elements), call.input.dtype == SM_FLOAT64, filter->cost() * slower,
+                                          Balance::gpu_cost(program)))
+            return run_resident(call, program, rows);
+        limit = 0;
+    } else if (filter) {
         const double load = load_cost * slower;
         const double part = Balance::gpu_part(static_cast<double>(elements), load, filter->cost() * slower,
                                               Balance::gpu_cost(program));

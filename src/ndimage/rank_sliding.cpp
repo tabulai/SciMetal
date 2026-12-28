@@ -12,7 +12,7 @@
 #include "filters.hpp"
 #include "morphology.hpp"
 #include "rank_select.hpp"
-#include "core/worker_team.hpp"
+#include "sm/detail/parallel.hpp"
 #include "shares.hpp"
 
 #include <algorithm>
@@ -267,7 +267,7 @@ template<class In> void filter(const RankPlan& plan, uint32_t axis, const void* 
     const unsigned lanes = static_cast<unsigned>(std::min<uint64_t>(most_lanes, tasks));
 
     parallel::Shares shares(tasks, lanes, 2);
-    parallel::run_team(lanes, [&](unsigned lane) {
+    parallel::run_lanes(lanes, [&](unsigned lane) {
         uint64_t task, end;
         bool fresh;
         if (!shares.next(lane, 1, task, end, fresh)) return;

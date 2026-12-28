@@ -9,7 +9,7 @@
 #include "rank_machine.hpp"
 #include "rank_select.hpp"
 #include "row_layout.hpp"
-#include "core/worker_team.hpp"
+#include "sm/detail/parallel.hpp"
 #include "shares.hpp"
 
 #include <algorithm>
@@ -444,7 +444,7 @@ template<class In> bool filter(const RankPlan& plan, const Layout& layout, const
 
     parallel::Shares shares(items, lanes, 2 * most);
     Budget budget(patience, items);
-    parallel::run_team(lanes, [&](unsigned index) {
+    parallel::run_lanes(lanes, [&](unsigned index) {
         uint64_t begin, end;
         bool fresh;
         if (!shares.next(index, most, begin, end, fresh)) return;

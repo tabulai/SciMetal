@@ -10,7 +10,7 @@
 // there it is the last zero before the split, or else the first one after it.
 #include "minmax_heads.hpp"
 #include "minmax_rows.hpp"
-#include "core/worker_team.hpp"
+#include "sm/detail/parallel.hpp"
 #include "shares.hpp"
 
 #include <atomic>
@@ -53,7 +53,7 @@ template<class T> void merge(int sign, T* __restrict to, const T* __restrict fro
 
 template<class T> bool any_nan(const T* in, uint64_t n) {
     std::atomic<bool> found{false};
-    parallel::run_team(parallel::choose_lanes(n, (uint64_t{1} << 20) / sizeof(T)), [&, next = std::make_shared<std::atomic<uint64_t>>(0)](unsigned) {
+    parallel::run_lanes(parallel::choose_lanes(n, (uint64_t{1} << 20) / sizeof(T)), [&, next = std::make_shared<std::atomic<uint64_t>>(0)](unsigned) {
         constexpr uint64_t block = 16384;
         while (!found.load(std::memory_order_relaxed)) {
             const uint64_t begin = next->fetch_add(block, std::memory_order_relaxed);
@@ -75,7 +75,7 @@ template<class T, bool Max> void follow_down(const Pass& pass, const T* in, T* o
     const int64_t strips = std::max<int64_t>(1, width / strip), items = strips * planes;  // the last strip takes the rest
     const unsigned used = static_cast<unsigned>(std::min(lanes, items));
     parallel::Shares shares(static_cast<uint64_t>(items), used, 2);
-    parallel::run_team(used, [&](unsigned lane) {
+    parallel::run_lanes(used, [&](unsigned lane) {
         std::unique_ptr<Heads<T, Max>> heads;
         std::vector<T> fill(static_cast<size_t>(2 * strip), static_cast<T>(pass.cval)), results(static_cast<size_t>(sign ? 2 * strip : 0));
         int64_t lines = 0;
@@ -152,7 +152,7 @@ template<class T, bool Max> void follow_along(const Pass& pass, const T* in, T* 
     const int64_t pitch = std::max<int64_t>(batch * channels, extreme::Bits<T>::count);
     const unsigned used = static_cast<unsigned>(std::min<int64_t>(parallel::choose_lanes(elements(pass), 65536 / sizeof(T)), items));
     parallel::Shares shares(static_cast<uint64_t>(items), used, 2);
-    parallel::run_team(used, [&](unsigned lane) {
+    parallel::run_lanes(used, [&](unsigned lane) {
         Heads<T, Max> heads(static_cast<int64_t>(pass.size), static_cast<size_t>(pitch));
         SignedZeros<T> zeros(pass);
         const std::unique_ptr<T[]> samples(new T[static_cast<size_t>(length * pitch)]()), results(new T[static_cast<size_t>(length * pitch)]);
@@ -262,7 +262,7 @@ template<class T> void run_down(const Pass& pass, bool is_max, const T* in, T* o
     const int64_t items = (width + strip - 1) / strip * rows, most = std::clamp<int64_t>((int64_t{1} << 20) / (strip * static_cast<int64_t>(sizeof(T))), 8, 64);
     const unsigned used = static_cast<unsigned>(std::min<int64_t>(lanes, items));
     parallel::Shares shares(static_cast<uint64_t>(items), used, 4 + 4 * pass.size);
-    parallel::run_team(used, [&](unsigned lane) {
+    parallel::run_lanes(used, [&](unsigned lane) {
         std::unique_ptr<Down<T>> down;
         std::vector<T> results(sign ? static_cast<size_t>(strip) : 0);
         int64_t current = -1;
@@ -297,7 +297,7 @@ template<class T> void run_along(const Pass& pass, bool is_max, const T* in, T* 
     const int64_t all = groups ? rows * length : width, strips = (all + strip - 1) / strip, items = groups ? strips : strips * rows;
     const unsigned used = static_cast<unsigned>(std::min<int64_t>(lanes, items));
     parallel::Shares shares(static_cast<uint64_t>(items), used, 2);
-    parallel::run_team(used, [&](unsigned lane) {
+    parallel::run_lanes(used, [&](unsigned lane) {
         std::unique_ptr<Stage<T>> stage;
         SignedZeros<T> zeros(pass);
         std::vector<T> results(sign ? static_cast<size_t>(strip) : 0);

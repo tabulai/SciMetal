@@ -11,7 +11,7 @@
 #include "extreme_kernels.hpp"
 #include "minmax_rows.hpp"
 #include "row_layout.hpp"
-#include "core/worker_team.hpp"
+#include "sm/detail/parallel.hpp"
 #include "shares.hpp"
 
 #include <cmath>
@@ -478,7 +478,7 @@ template<class Make> void for_rows(const RowLayout& layout, const Division& divi
     const int64_t width = layout.width(), strips = (width + division.strip - 1) / division.strip, items = strips * layout.rows;
     const unsigned used = static_cast<unsigned>(std::min<int64_t>(division.lanes, items));
     parallel::Shares shares(static_cast<uint64_t>(items), used, 4 + sources);
-    parallel::run_team(used, [&](unsigned lane) {
+    parallel::run_lanes(used, [&](unsigned lane) {
         auto each = make();
         uint64_t begin = 0, end = 0;
         bool fresh = false;
