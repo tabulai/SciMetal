@@ -323,11 +323,8 @@ router::Decision decide(sm_context* context, const auto& plan, const sm_array& i
             router::Times times = rectangle_times(plan.shape, input.dtype, chains, is_resident(context, input, plan.shape), tiles, nans);
             for (const auto& chain : chains)
                 if (!native(chain)) times.cpu *= 2; // the engine in double precision
-            const bool nan_outside = std::any_of(chains.begin(), chains.end(), [](const std::vector<Pass>& chain) {
-                return std::any_of(chain.begin(), chain.end(), [](const Pass& pass) { return pass.mode == SM_NDIMAGE_CONSTANT && std::isnan(pass.cval); });
-            });
-            // The exact engine keeps the digits, and SciPy's order of NaNs, that calls of this size have always had.
-            if ((!fits_single || nan_outside || nans) && !loose) times.gpu = HUGE_VAL;
+            // The exact engine keeps the digits, and SciPy's order of NaNs and zeros, that calls of this size have always had.
+            if ((!fits_single || array::is_float(input.dtype)) && !loose) times.gpu = HUGE_VAL;
             if (nans && std::any_of(chains.begin(), chains.end(), shortens)) times.gpu = HUGE_VAL;
             return router::decide(context, times, route, input.dtype);
         }
