@@ -321,15 +321,15 @@ namespace {
 // meet (applegpu_g13d, windows of 15 and 101, GPU awake). A small array takes
 // the GPU about 0.33 ms, however many passes there are:
 //   window along the rows   float64 7 Mi elements, float32 5 Mi, uint8 1.5 Mi
-//   down the columns        0.7 Mi elements, with windows beyond 64 1.4 Mi
-//   both                    0.3 Mi, 0.6 Mi
+//   down the columns        0.7 Mi elements, with windows beyond 64 1.2 Mi
+//   both                    0.3 Mi, 0.5 Mi
 //   opening, gradient, ...  0.1 Mi, 0.2 Mi
 //   one line of floats, which the CPU engine takes serially  0.17 Mi
-// The figures put the last three rows at about 0.45, 0.23 and 0.25 Mi, because
+// The figures put the last three rows at about 0.45, 0.2 and 0.25 Mi, because
 // a GPU that has been idle for 2 ms needs another 0.4 ms.
 uint64_t cpu_operations(const Pass& pass, uint32_t dtype) {
     const bool floats = dtype == SM_FLOAT32 || dtype == SM_FLOAT64, is_long = pass.size > 64;
-    if (pass.inner != 1) return is_long ? 48 : 100;
+    if (pass.inner != 1) return is_long ? 64 : 100;
     if (floats && pass.outer < 16) return 320 / pass.outer;
     const uint64_t width = array::dtype_size(dtype), row = width == 8 ? 12 : width == 4 ? (floats ? 16 : 24) : 48;
     return is_long ? row * 3 / 2 : row;
@@ -412,12 +412,12 @@ MTL::ComputePipelineState* pipeline(uint32_t element, ShapeIndex shape, const Ti
 
 // When the GPU gets the rows loaded so far, as shares of the input. A command
 // buffer takes 0.15 to 0.25 ms to start, so sending a few rows at once hides much
-// of that behind the loading; on large inputs further bands keep the GPU busy
-// meanwhile, and the last one is short because it is all that is left to do once
-// the input is complete. (Measured: one early batch saves 10 to 20 % of the call
-// from 512 x 512 float64 to 2048 x 2048, more than one costs as much as it saves
-// there; at 4096 x 4096 the exact shares matter less than 5 %.)
-constexpr double early_share[] = {0.05}, streamed_shares[] = {0.15, 0.4, 0.7, 0.9};
+// of that behind the loading, and on large inputs half of the work can be done
+// meanwhile. Each further buffer costs the GPU another 35 us. (Measured from
+// 1024 x 1024 to 4096 x 4096: the early batch saves 5 to 20 % of the call; five
+// buffers instead of three cost 4 % on average and 10 % where the GPU is busiest,
+// two early batches cost 4 % on inputs below 48 MB.)
+constexpr double early_share[] = {0.05}, streamed_shares[] = {0.1, 0.5};
 constexpr uint64_t least_banded_bytes = uint64_t{1} << 20, least_streamed_bytes = uint64_t{48} << 20;
 constexpr uint32_t loader_bands = 20;
 
