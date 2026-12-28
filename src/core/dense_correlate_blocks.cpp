@@ -10,6 +10,10 @@
 // The array is a set of sections, each an image; lanes take rows by tiles of
 // columns. In a tile every row the taps reach has one entry in a table: a
 // converted and extended copy, made when the first output row needs it.
+//
+// A short last axis, such as the channels of a picture, does not make the rows:
+// the axis before it does, with the short one's lines interleaved. Taps that
+// are apart along the short axis read copies of a row whose channels are shifted.
 #include "cpu_neon.hpp"
 #include "cpu_rows.hpp"
 #include "cpu_tiles.hpp"
@@ -213,6 +217,7 @@ using Kernel = bool (*)(const std::vector<Run<T>>&, const T* const*, int64_t, in
 // successive rows of one image: they share a ring of table entries.
 struct Group {
     int64_t offset[SM_MAX_NDIM] = {};  // along those axes
+    int64_t channel = 0;               // along interleaved lines
     int64_t low = 0, high = 0;         // rows reached, relative to the output's
     size_t slot = 0;                   // of its first table entry
     int64_t span() const noexcept { return high - low + 1; }
@@ -240,19 +245,23 @@ struct Stage {
     const uint8_t* source = nullptr;
     uint8_t* target = nullptr;
     int64_t in_columns = 0, in_rows = 1, columns = 0, rows = 1;
+    int64_t lines = 1;                  // interleaved in a row
+    uint32_t channel_mode = 0;          // the boundary from line to line
     int64_t stride[SM_MAX_NDIM] = {};   // of the input, in elements
     int64_t least = 0, most = 0;        // first and last column the taps reach, relative to the output's
     int64_t widest = 0;                 // tile
     size_t entries = 0;                 // of the table
     int64_t prefetch_rows = 0;
 };
+constexpr int64_t most_interleaved = 16;
 template<class T> constexpr int64_t unit = 4 * Simd<T>::N;  // outputs a kernel makes at once
 template<class T> constexpr int64_t whole_units(int64_t n) noexcept { return n - n % unit<T>; }
 
 template<class T>
 class Lane {
 public:
-    explicit Lane(const Stage<T>& stage) : st_(stage), pitch_(room(stage.widest + stage.most - stage.least + unit<T>)) {
+    explicit Lane(const Stage<T>& stage)
+        : st_(stage), pitch_(room(stage.widest + stage.most - stage.least + 2 * (stage.lines - 1) + unit<T>)) {
         using cpu::Workspace;
         const size_t values = static_cast<size_t>(st_.widest + unit<T>);
         const size_t copies = st_.entries * pitch_;
@@ -323,10 +332,12 @@ private:
     // Input columns [from, to), extended, then zeros for the columns a last block reads too many.
     void copy_row(const uint8_t* row, int64_t from, int64_t to, T* out) const {
         const uint32_t mode = st_.spec->mode[st_.spec->out_shape.ndim - 1];
+        const int64_t lines = st_.lines;
         const auto outside = [&](int64_t position) {
-            const int64_t x = extend(position, st_.in_columns, mode);
+            const int64_t at = position >= 0 ? position / lines : (position + 1) / lines - 1;
+            const int64_t x = extend(at, st_.in_columns / lines, mode);
             if (x < 0) *out++ = constant_[0];
-            else convert(row + static_cast<size_t>(x) * st_.in.size, out++, 1);
+            else convert(row + static_cast<size_t>(x * lines + (position - at * lines)) * st_.in.size, out++, 1);
         };
         for (; from < std::min<int64_t>(to, 0); ++from) outside(from);
         const int64_t inside = std::min(to, st_.in_columns);
@@ -338,8 +349,28 @@ private:
         for (; from < to; ++from) outside(from);
         std::fill_n(out, unit<T>, T{0});
     }
+    // Every line of a copied row replaced by the one `channel` places on.
+    void shift_channels(T* values, int64_t count, int64_t channel) const {
+        T held[most_interleaved + 1];
+        size_t from[most_interleaved];
+        const size_t lines = static_cast<size_t>(st_.lines);
+        held[lines] = constant_[0];
+        for (size_t c = 0; c < lines; ++c) {
+            const int64_t x = extend(static_cast<int64_t>(c) + channel, st_.lines, st_.channel_mode);
+            from[c] = x < 0 ? lines : static_cast<size_t>(x);
+        }
+        for (T* const end = values + count; values < end; values += lines) {
+            for (size_t c = 0; c < lines; ++c) held[c] = values[c];
+            for (size_t c = 0; c < lines; ++c) values[c] = held[from[c]];
+        }
+    }
     void run(uint64_t section, int64_t y0, int64_t y1, const Tile& tile) {
-        const int64_t from = tile.begin + st_.least, to = tile.end + st_.most;
+        int64_t from = tile.begin + st_.least, to = tile.end + st_.most;
+        if (st_.lines > 1) {  // no line's place in the row alone
+            const int64_t lines = st_.lines;
+            from = (from >= 0 ? from / lines : (from + 1) / lines - 1) * lines;
+            to = (to >= 0 ? (to + lines - 1) / lines : to / lines) * lines;
+        }
         const int64_t count = tile.end - tile.begin;
         // Entry of extension row `position` of a group: column 0 of that row.
         const auto entry = [&](size_t g, int64_t position) {
@@ -362,6 +393,7 @@ private:
             }
             T* copy = reinterpret_cast<T*>(reinterpret_cast<double*>(copies_) + slot * pitch_);
             copy_row(row, from, to, copy);
+            if (const int64_t channel = st_.groups[g].channel) shift_channels(copy, to - from, channel);
             table_[slot] = copy - from;
         };
         for (size_t g = 0; g < st_.groups.size(); ++g)
@@ -431,6 +463,7 @@ void choose_kernels(Stage<T>& st, uint32_t out_dtype, bool stream) {
     for (const Run<T>& run : st.runs)
         if (run.count != taps) taps = 0;
     switch (taps) {
+    case 1: return set_kernels<T, Grouped, Dir, 1>(st, out_dtype, stream);
     case 3: return set_kernels<T, Grouped, Dir, 3>(st, out_dtype, stream);
     case 5: return set_kernels<T, Grouped, Dir, 5>(st, out_dtype, stream);
     case 7: return set_kernels<T, Grouped, Dir, 7>(st, out_dtype, stream);
@@ -504,45 +537,59 @@ bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* o
 
 template<class T>
 bool run_taps(const StencilSpec& spec, const TapTable& table, const void* input, void* output) {
-    const uint32_t ndim = spec.out_shape.ndim;
     Stage<T> st;
+    StencilSpec view = spec;  // the arrays as the lanes see them
+    const uint32_t last = spec.out_shape.ndim - 1;
+    const uint64_t lines = spec.in_shape.dims[last];
+    const bool interleaved = last > 0 && lines <= most_interleaved && spec.out_shape.dims[last] == lines;
+    if (interleaved) {
+        st.lines = static_cast<int64_t>(lines);
+        st.channel_mode = spec.mode[last];
+        for (array::Shape* shape : {&view.in_shape, &view.out_shape}) {
+            shape->dims[last - 1] *= lines;
+            --shape->ndim;
+        }
+    }
+    const uint32_t ndim = view.out_shape.ndim;
     const size_t count = table.taps.size();
     st.weights.assign(count + 4, T{0});
-    st.least = st.most = table.taps[0].coord[ndim - 1];
-    const auto same_row = [&](const Tap& a, const Tap& b) {
-        return std::equal(a.coord, a.coord + (ndim - 1), b.coord);
-    };
+    const auto column_of = [&](const Tap& tap) { return tap.coord[ndim - 1] * st.lines; };
+    st.least = st.most = column_of(table.taps[0]);
+    // Where rows of taps with the same offsets as `tap`, but for the channel, begin.
+    size_t first_group = 0, first_row = 0;
     for (size_t k = 0; k < count; ++k) {
         const Tap& tap = table.taps[k];
         if constexpr (std::is_same_v<T, double>) st.weights[k] = tap.weight_re_f64;
         else st.weights[k] = tap.weight_re_f32;
-        const int64_t column = tap.coord[ndim - 1];
+        const int64_t column = column_of(tap), channel = interleaved ? tap.coord[last] : 0;
+        const int64_t row = ndim > 1 ? tap.coord[ndim - 2] : 0;
         st.least = std::min(st.least, column);
         st.most = std::max(st.most, column);
-        if (k && same_row(tap, table.taps[k - 1])) {
-            Run<T>& run = st.runs.back();
-            if (column == run.column + run.count) {
-                ++run.count;
-                continue;
-            }
-        } else {
-            // Taps are in raster order, so rows of one group follow each other.
-            const int64_t row = ndim > 1 ? tap.coord[ndim - 2] : 0;
+        // Taps are in raster order, so rows of one group follow each other.
+        const Tap& before = table.taps[k ? k - 1 : 0];
+        if (ndim > 2 && !std::equal(tap.coord, tap.coord + (ndim - 2), before.coord)) first_group = st.groups.size();
+        if (ndim > 1 && !std::equal(tap.coord, tap.coord + (ndim - 1), before.coord)) first_row = st.tap_rows.size();
+        size_t g = first_group;
+        while (g < st.groups.size() && st.groups[g].channel != channel) ++g;
+        if (g == st.groups.size()) {
             Group group;
             for (uint32_t d = 0; d + 2 < ndim; ++d) group.offset[d] = tap.coord[d];
-            if (st.groups.empty() ||
-                !std::equal(group.offset, group.offset + SM_MAX_NDIM, st.groups.back().offset)) {
-                group.low = group.high = row;
-                st.groups.push_back(group);
-            }
-            st.groups.back().high = row;
-            st.tap_rows.push_back({static_cast<uint32_t>(st.groups.size() - 1), row});
+            group.channel = channel;
+            group.low = row;
+            st.groups.push_back(group);
         }
-        st.runs.push_back({&st.weights[k], 1, static_cast<uint32_t>(st.tap_rows.size() - 1), column});
+        st.groups[g].high = row;
+        size_t r = first_row;
+        while (r < st.tap_rows.size() && st.tap_rows[r].group != g) ++r;
+        if (r == st.tap_rows.size()) st.tap_rows.push_back({static_cast<uint32_t>(g), row});
+        if (!st.runs.empty() && st.runs.back().row == r && st.lines == 1 &&
+            column == st.runs.back().column + st.runs.back().count)
+            ++st.runs.back().count;
+        else st.runs.push_back({&st.weights[k], 1, static_cast<uint32_t>(r), column});
     }
     const bool stream = spec.out_shape.elements * array::dtype_size(spec.out_dtype) >= cpu::least_streamed;
     choose_kernels<T, false, 1>(st, spec.out_dtype, stream);
-    return run_stage(st, spec, input, output, nullptr);
+    return run_stage(st, view, input, output, nullptr);
 }
 } // namespace
 
