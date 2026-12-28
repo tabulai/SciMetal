@@ -102,7 +102,7 @@ def test_scipys_filter_tests_pass_on_the_native_routes_in_strict_mode(native_fil
 # float32 and quantize once on output, whereas SciPy's composite references
 # quantize each intermediate derivative/correlation pass into uint32/uint64/int32.
 FLOAT32_ACCURACY = re.compile(r"test_filter_axes(_kwargs)?\[numpy-axes\d+-(gaussian|uniform)_filter\]"
-                              r"|test_derivative_filter_axes\[numpy-gaussian_gradient_magnitude\]"
+                              r"|test_derivative_filter_axes\[numpy-gaussian_(gradient_magnitude|laplace)\]"
                               r"|test_gaussian_laplace0[12]\[numpy-float(32|64)\]")
 INT_INTERMEDIATE_QUANTIZATION = re.compile(
     r"test_(prewitt|sobel)0[123]\[numpy-uint(32|64)\]"

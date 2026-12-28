@@ -76,7 +76,7 @@ def test_strict_savgol_equals_scipy(mode, dtype):
             options = dict(deriv=deriv, delta=.3, axis=axis, mode=mode, cval=-.7)
             with scimetal.precision("strict"):
                 actual = signal.savgol_filter(trace, window, order, **options)
-            assert scimetal.last_route().engine == "cpu"
+            assert scimetal.last_route().engine == ("scipy" if window == 1 else "cpu")
             np.testing.assert_array_equal(actual, scipy_signal.savgol_filter(trace, window, order, **options), strict=True)
 
 

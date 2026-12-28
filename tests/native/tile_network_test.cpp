@@ -221,7 +221,8 @@ void test_kernels() {
     const std::vector<uint8_t> disc5 = {0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0};
     for (const uint32_t mode : {SM_NDIMAGE_NEAREST, SM_NDIMAGE_WRAP, SM_NDIMAGE_REFLECT, SM_NDIMAGE_MIRROR, SM_NDIMAGE_CONSTANT}) {
         compare({{37, 41}, {3, 3}, {}, 4, SM_FLOAT32, 0, mode, {}, 0.375}, true);
-        compare({{2, 4}, {3, 3}, {}, 4, SM_FLOAT32, 0, mode, {1, -1}, -2.5}, true); // a single tile
+        compare({{2, 4}, {3, 3}, {}, 3, SM_FLOAT32, 0, mode, {1, -1}, -2.5}, true); // a single tile
+        compare({{2, 4}, {3, 3}, {}, 4, SM_FLOAT32, 0, mode, {1, -1}, -2.5}, false); // medians of short rows have a kernel of their own
         compare({{40, 33}, {5, 5}, disc5, 12, SM_FLOAT32, 0, mode, {-2, 2}, 0.5}, true);
         compare({{9, 10, 11}, {3, 3, 3}, {}, 13, SM_FLOAT32, 0, mode, {0, 1, 0}, 1.5}, true);
         compare({{50, 23}, {3, 3}, {}, 4, SM_UINT8, 0, mode, {}, 17}, true);
