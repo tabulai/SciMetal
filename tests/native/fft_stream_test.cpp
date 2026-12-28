@@ -1,8 +1,9 @@
 // The streamed FFT engine (stream_plan.hpp, stream_engine.hpp) below the C ABI:
 // what its plans touch, for thousands of requests up to the largest; that
-// every choice the planner has computes the same transform; and its handshake
-// with a running command buffer (runtime/rendezvous.hpp), also when that goes
-// wrong. Under Metal API and shader validation the engine does without the
+// every choice the planner has computes the same transform; that exact plans
+// repeat the older engine (engine.hpp) bit for bit; and its handshake with a
+// running command buffer (runtime/rendezvous.hpp), also when that goes wrong.
+// Under Metal API and shader validation the engine does without the
 // handshake, and threadgroup memory is halved.
 #include "core/array.hpp"
 #include "fft/engine.hpp"
@@ -10,6 +11,7 @@
 #include "fft_reference.hpp"
 #include "runtime/rendezvous.hpp"
 
+#include <bit>
 #include <chrono>
 #include <map>
 #include <string>
@@ -312,6 +314,212 @@ void test_long_batches() {
     }
 }
 
+// ---- Strict precision -----------------------------------------------------------
+// The older engine's stages for a request, as fft.cpp makes them, and what an
+// exact plan has to know of them.
+struct Older {
+    std::vector<fft::Stage> stages; // empty: a pipeline refused, or nothing to do
+    std::shared_ptr<const fft::Plan> last;
+    stream::Exact passes;
+};
+Older older_engine(const stream::Request& r, const fft::Limits& limits) {
+    Older older;
+    uint64_t rows = 1;
+    for (const uint64_t extent : r.outer) rows *= extent;
+    std::vector<uint32_t> axes;
+    const auto add = [&](std::shared_ptr<const fft::Plan> plan, uint64_t count, uint32_t axis) {
+        CHECK(plan != nullptr);
+        older.stages.push_back({std::move(plan), count});
+        axes.push_back(axis);
+    };
+    if (r.last) older.last = fft::plan({r.transform, r.inverse, r.n, 1, rows}, limits).plan;
+    const uint64_t row = !r.last ? r.n : r.inverse ? older.last->input_row : older.last->result_row;
+    const uint32_t last_axis = static_cast<uint32_t>(r.outer.size());
+    if (r.last && !r.inverse) add(older.last, rows, last_axis);
+    uint64_t tail = row, count = rows;
+    for (uint32_t axis = last_axis; axis-- > 0; tail *= r.outer[axis]) {
+        count /= r.outer[axis];
+        if (r.axes >> axis & 1u && r.outer[axis] > 1) add(fft::plan({Transform::c2c, r.inverse, r.outer[axis], tail, count}, limits).plan, count, axis);
+    }
+    if (r.last && r.inverse) add(older.last, rows, last_axis);
+    fft::Refusal refusal;
+    if (older.stages.empty() || fft::refused(older.stages, refusal)) {
+        older.stages.clear();
+        return older;
+    }
+    static constexpr uint32_t radix_of[9] = {13, 11, 8, 7, 6, 5, 4, 3, 2}; // Constants::stockham
+    for (size_t i = 0; i < older.stages.size(); ++i) {
+        const fft::Plan& plan = *older.stages[i].plan;
+        stream::ExactAxis axis{axes[i], plan.request.n, {}, plan.divides_by_n, plan.takes_scale};
+        for (const fft::Step& step : plan.steps) {
+            stream::ExactPass pass{{}, step.kind == fft::Kernel::four_step ? SM_FFT_CUT_FOUR_STEP : SM_FFT_CUT_STRIDED};
+            for (size_t radix = 9; radix-- > 0;)
+                pass.radices.insert(pass.radices.end(), static_cast<size_t>(step.constants.stockham[radix]), radix_of[radix]);
+            axis.passes.push_back(std::move(pass));
+        }
+        older.passes.push_back(std::move(axis));
+    }
+    return older;
+}
+
+std::vector<float> floats_of(BufferPtr buffer) {
+    const ReadView view = read(buffer.get(), context);
+    std::vector<float> values(view.size / sizeof(float));
+    std::memcpy(values.data(), view.data, values.size() * sizeof(float));
+    return values;
+}
+
+// The older engine's result, with the host's part of the work.
+std::vector<float> run_older(const Older& older, const stream::Request& r, const Input& input, double scale) {
+    const fft::Stage& first = older.stages.front();
+    const fft::Load how = older.last ? older.last->load : fft::Load::direct;
+    const fft::Store store = older.last ? older.last->store : fft::Store::direct;
+    uint64_t rows = 1;
+    for (const uint64_t extent : r.outer) rows *= extent;
+    // Scalars per point here and there.
+    const size_t in = input.dtype == SM_COMPLEX64 ? 2 : 1, out = older.last && older.last->input_real ? 1 : 2;
+    const uint64_t have = input.tensor.shape.back(), used = std::min(have, r.transform == Transform::c2r ? r.n / 2 + 1 : r.n);
+    const uint64_t row = older.last ? older.last->input_row : r.n;
+    const uint64_t scalars = first.plan->slots[0] * first.count + first.plan->input_tail_scalars;
+    CHECK(rows * row * out <= scalars);
+    BufferPtr buffer = array::allocate(context, scalars * sizeof(float));
+    float* const to = reinterpret_cast<float*>(mutable_data(buffer.get()));
+    std::fill_n(to, scalars, 0.0f);
+    std::vector<float> from(input.bytes.size() / sizeof(float));
+    std::memcpy(from.data(), input.bytes.data(), input.bytes.size());
+    for (uint64_t i = 0; i < rows; ++i) {
+        float* const target = to + i * row * out;
+        for (uint64_t k = 0; k < used; ++k) {
+            const float twice = how == fft::Load::half_spectrum && k > 0 && 2 * k < r.n ? 2.0f : 1.0f;
+            for (size_t part = 0; part < in; ++part) target[k * out + part] = from[(i * have + k) * in + part] * twice;
+        }
+        if (older.last && older.last->clear_hermitian_imag && older.stages.size() == 1) target[1] = target[r.n + 1] = 0.0f;
+    }
+    double remaining = scale;
+    for (const fft::Stage& stage : older.stages) {
+        if (stage.plan->divides_by_n) remaining *= static_cast<double>(stage.plan->request.n);
+    }
+    const bool direct = store == fft::Store::direct;
+    std::vector<float> all = floats_of(fft::run(context, older.stages, std::move(buffer), direct ? static_cast<float>(remaining) : 1.0f));
+    if (direct) return all;
+    // The leading points of longer rows, or their real parts.
+    const uint64_t long_row = older.last->result_row, points = r.transform == Transform::r2c ? r.n / 2 + 1 : r.n;
+    const size_t parts = r.transform == Transform::r2c ? 2 : 1;
+    std::vector<float> result;
+    for (uint64_t i = 0; i < rows; ++i) {
+        for (uint64_t k = 0; k < points; ++k) {
+            for (size_t part = 0; part < parts; ++part)
+                result.push_back(static_cast<float>(static_cast<double>(all[2 * (i * long_row + k) + part]) * remaining));
+        }
+    }
+    return result;
+}
+
+bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::bit_cast<uint32_t>(a[i]) != std::bit_cast<uint32_t>(b[i]) && !(std::isnan(a[i]) && std::isnan(b[i]))) return false;
+    }
+    return true;
+}
+
+// Powers of two along the transformed axes.
+stream::Request random_exact_request(double bits) {
+    stream::Request r;
+    r.exact = true;
+    r.transform = pick_of<Transform>({Transform::c2c, Transform::c2c, Transform::r2c, Transform::c2r});
+    r.inverse = r.transform == Transform::c2r || (r.transform == Transform::c2c && pick(2));
+    r.last = r.transform != Transform::c2c || pick(4);
+    r.packed = r.transform != Transform::c2c || pick(4);
+    const uint64_t rank = pick(4);
+    uint64_t left = static_cast<uint64_t>(bits);
+    for (uint64_t i = 0; i < rank; ++i) {
+        const uint64_t share = pick(left + 1);
+        if (pick(2)) r.axes |= 1u << i;
+        r.outer.push_back(r.axes >> i & 1u ? uint64_t{1} << share : 1 + pick(uint64_t{1} << share));
+        left -= share;
+    }
+    r.n = uint64_t{1} << std::max<uint64_t>(left, r.transform == Transform::c2c ? 1 : 2);
+    return r;
+}
+
+// Any run of the older engine's stages can be a pass.
+stream::Tuning random_exact_tuning(const stream::Request& r, const Older& older, uint32_t capacity) {
+    stream::Tuning tuning;
+    tuning.digits.resize(r.outer.size() + 1);
+    for (const stream::ExactAxis& axis : older.passes) {
+        const bool rows = axis.axis == r.outer.size();
+        std::vector<uint32_t>& digits = tuning.digits[axis.axis];
+        if (rows && axis.length <= capacity && axis.passes.size() == 1 && (r.transform != Transform::c2c || pick(2))) {
+            digits = {static_cast<uint32_t>(axis.length)};
+            continue;
+        }
+        uint32_t points = 1;
+        for (const stream::ExactPass& pass : axis.passes) {
+            for (const uint32_t radix : pass.radices) {
+                if (points * radix > 256 || (points > 1 && !pick(3))) {
+                    digits.push_back(points);
+                    points = 1;
+                }
+                points *= radix;
+            }
+        }
+        digits.push_back(points);
+    }
+    tuning.band_digit = static_cast<int32_t>(pick(8)) - 2;
+    tuning.bands = pick_of<uint32_t>({0, 2, 4, 8});
+    tuning.pad = pick_of<uint32_t>({UINT32_MAX, 0, 1, 2, 64, 129});
+    return tuning;
+}
+
+// Under strict precision results stay what they were: however an exact plan
+// deals out the older engine's stages, every bit is the same.
+void test_exact() {
+    const fft::Limits limits = fft::device_limits();
+    int own = 0, tuned = 0, banded = 0, inside = 0; // the last two: tuned ones with bands, and with a digit that starts inside an older pass
+    const int calls = validated ? 40 : 260;
+    for (int i = 0; i < calls; ++i) {
+        const double bits = i % 10 == 9 && !validated ? 17.0 + static_cast<double>(pick(5)) : 3.0 + static_cast<double>(pick(12));
+        const stream::Request request = random_exact_request(bits);
+        const Older older = older_engine(request, limits);
+        if (older.stages.empty()) continue;
+        const uint64_t need = request.transform == Transform::c2r ? request.n / 2 + 1 : request.n;
+        const uint64_t have = !request.last || pick(3) ? need : 1 + pick(need + need / 2);
+        Input input = random_input(request, have);
+        if (!pick(6)) {
+            const float odd = pick_of<float>({-0.0f, 1e-42f, 3e38f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()});
+            std::memcpy(input.bytes.data() + 4 * pick(input.bytes.size() / 4), &odd, 4);
+        }
+        double points = request.last ? static_cast<double>(request.n) : 1.0;
+        for (size_t axis = 0; axis < request.outer.size(); ++axis) points *= request.axes >> axis & 1u ? static_cast<double>(request.outer[axis]) : 1.0;
+        const double scale = pick_of<double>({1.0, 1.0 / points, 1.0 / std::sqrt(points)});
+        const std::vector<float> expected = run_older(older, request, input, scale);
+        for (int j = 0; j < 6; ++j) {
+            const stream::Tuning tuning = random_exact_tuning(request, older, static_cast<uint32_t>(limits.group_elements));
+            const auto program = stream::program(request, limits, j ? &tuning : nullptr, [&] { return older.passes; });
+            if (!program) continue;
+            const stream::Plan& plan = *stream::plan_of(*program);
+            const std::vector<float> got = floats_of(stream::run(context, *program, input.source, scale, 1e-30, 1e30));
+            if (!same_bits(got, expected)) {
+                std::fprintf(stderr, "%s of %llu points a row, %s, pad %u, scale %g: not the older engine's bits\n", text(request).c_str(),
+                             static_cast<unsigned long long>(have), plan.description.c_str(), j ? tuning.pad : 0, scale);
+                std::abort();
+            }
+            if (!j) {
+                ++own;
+                continue;
+            }
+            ++tuned;
+            banded += plan.bands.size() > 1;
+            const auto starts_inside = [](const stream::Pass& pass) { return pass.prior > 1; };
+            inside += std::any_of(plan.rest.begin(), plan.rest.end(), starts_inside) ||
+                      std::any_of(plan.bands[0].passes.begin(), plan.bands[0].passes.end(), starts_inside);
+        }
+    }
+    std::printf("exact: %d plans of the planner's own and %d tuned ones, %d in bands, %d with older passes cut up\n", own, tuned, banded, inside);
+    CHECK(own > calls / 2 && tuned > calls && banded > calls / 8 && inside > calls / 8);
+}
+
 // ---- The handshake --------------------------------------------------------------
 // A transform whose input arrives in bands, however small it is.
 stream::Request banded_request(bool wide) {
@@ -471,6 +679,7 @@ int main() {
     test_geometry();
     test_tunings();
     if (!validated) test_long_batches();
+    test_exact();
     test_rendezvous();
     test_declines();
     test_threads();

@@ -473,7 +473,7 @@ def test_declined_batches_use_scipys_worker_threads():
     long = np.tile(x[0], 40)
     tally = counters["fft.fft"]
     native, fell = tally
-    # Under strict, declined calls stay on single-worker SciPy so they remain bit-identical.
+    # Under strict they get as many workers as leave every bit as it is (test_fft_exact.py).
     with scimetal.device("auto"), scimetal.precision("strict"):
         for fn, arg, ref in ((mfft.fft, x, expected),
                              (mfft.fft, long, scipy.fft.fft(long)),
@@ -481,8 +481,10 @@ def test_declined_batches_use_scipys_worker_threads():
             result = fn(arg)
             route = scimetal.last_route()
             assert route.engine == "scipy" and "strict" in route.reason
-            assert "workers=" not in route.reason
             assert result.tobytes() == ref.tobytes()
+        # The caller's own choice of workers is left alone.
+        assert mfft.fft(x, workers=3).tobytes() == scipy.fft.fft(x, workers=3).tobytes()
+        assert "SciPy with" not in scimetal.last_route().reason
     # Under fast/refined, large declined calls (e.g. device="cpu") use SciPy's worker threads.
     with scimetal.device("cpu"), scimetal.precision("fast"):
         before_cpu_fell = tally[1]
@@ -508,16 +510,17 @@ def test_declined_batches_use_scipys_worker_threads():
             assert "workers=" not in scimetal.last_route().reason
         # Too little data to thread, or an axis holding a single transform of a
         # multi-dimensional array (where SciPy's threads cost time): as made.
-        for unthreaded in (x[0], x[:2, :64], x[:16], x[:1].copy(), np.tile(x[0], 40)[None, :]):
+        for unthreaded in (x[0], x[:2, :64], x[:15], x[:1].copy(), np.tile(x[0], 40)[None, :]):
             mfft.fft(unthreaded)
             assert "workers=" not in scimetal.last_route().reason, unthreaded.shape
         mfft.fft2(np.tile(x[0], 40)[None, :])
         assert "workers=" not in scimetal.last_route().reason
-        # One long transform of a 1-D array threads inside SciPy.
+        # One long transform of a 1-D array threads inside SciPy, less well.
         result = mfft.fft(long)
+        some = min(cores, 8)
         if cores > 1:
-            assert f"workers={cores}" in scimetal.last_route().reason
-            assert result.tobytes() == scipy.fft.fft(long, workers=cores).tobytes()
+            assert f"workers={some}" in scimetal.last_route().reason
+            assert result.tobytes() == scipy.fft.fft(long, workers=some).tobytes()
         np.testing.assert_allclose(result, scipy.fft.fft(long), rtol=0, atol=1e-13 * np.abs(result).max())
         # N-D transforms thread too, and SciPy's errors still come from SciPy.
         result = mfft.fft2(x)

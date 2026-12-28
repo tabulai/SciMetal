@@ -126,7 +126,9 @@ int transforms_checked = 0;
 // One native transform against the reference, with everything a successful
 // call promises: dtype, shape, the route report, one command buffer. Single
 // precision takes both engines: fast calls run on the streamed one where it
-// has a plan, strict ones always on the older one. Returns the fast error.
+// has a plan, strict ones on the older one unless every length is a power of
+// two (then on the streamed one again, which repeats the older one's bits:
+// fft_stream_test.cpp). Returns the fast error.
 double check(const Tensor& input, uint32_t dtype, uint32_t kind, uint32_t norm, const std::vector<uint32_t>& axes,
              uint64_t n = 0) {
     const Tensor expected = reference(input, kind, norm, axes, n);
@@ -509,6 +511,9 @@ void test_plan_info() {
     CHECK(info.status == SM_OK && info.passes == 2 && std::string(info.description) == "axis 1: stockham 96; axis 0: strided 64 tail 49");
     info = describe(SM_COMPLEX64, {64, 49}, SM_FFT_C2R, {0, 1}, strict);
     CHECK(info.status == SM_OK && std::string(info.description) == "axis 0: strided 64 tail 49; axis 1: stockham 96");
+    // Powers of two under strict precision: the older engine's stages on the streamed one.
+    info = describe(SM_COMPLEX64, {8, 1024}, SM_FFT_FORWARD, {1}, strict);
+    CHECK(info.status == SM_OK && info.passes == 1 && std::string(info.description) == "exact axis 1: 1024");
     info = describe(SM_COMPLEX64, {2, 3001}, SM_FFT_FORWARD, {1}, route_options());
     CHECK(info.status == SM_ENOTSUP && info.passes == 0 && std::string(info.description).find("3001") != std::string::npos);
     info = describe(SM_COMPLEX64, {2, 64}, SM_FFT_FORWARD, {1}, route_options(SM_EXECUTION_AUTO));
@@ -711,6 +716,9 @@ int main() {
     options.memory_limit_bytes = uint64_t{8} << 30;
     CHECK(sm_context_create(&options, &context) == SM_OK);
     CHECK(fft::device_limits().group_elements == (validated ? 2048 : 4096));
+    // The first strict call of a process fills a table, in a command buffer of its own.
+    CHECK(call(random_tensor({4, 64}, true), SM_COMPLEX64, SM_FFT_FORWARD, SM_FFT_NORM_BACKWARD, {1}, 0,
+               route_options(SM_EXECUTION_GPU, SM_PRECISION_STRICT)).status == SM_OK);
 
     test_plan_classes();
     test_large_powers_of_two();
