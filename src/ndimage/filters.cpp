@@ -2,6 +2,7 @@
 #include "filters.hpp"
 #include "filters_cpu_fir.hpp"
 #if defined(SM_ENABLE_METAL)
+#include "linear_times.hpp"
 #include "minmax_tiles.hpp"
 #include "order_times.hpp"
 #endif
@@ -15,8 +16,12 @@
 
 namespace sm::detail::ndimage {
 namespace {
-// AUTO crossover, calibrated on applegpu_g13d (M1 Ultra, 16 performance
-// cores) with bench/ndimage_filters.py --calibrate.
+// AUTO crossover by work, calibrated on applegpu_g13d (M1 Ultra, 16 performance
+// cores) with bench/ndimage_filters.py --calibrate, for the calls that expected
+// times do not decide (see decide): minima and maxima that change the dtype, and
+// integer results, which stay in double precision below it. SciPy truncates those
+// after every pass and single precision only after the last, so that every other
+// pixel may be off by one. That is the price of large arrays alone.
 //
 // The work unit is the CPU engine's cost in tap operations (routing_work):
 // per pass and element, its arithmetic (one operation per symmetric tap pair,
@@ -31,17 +36,6 @@ namespace {
 // above it sometimes 0.8 times as fast (few taps along the innermost axis):
 // in between, the engines are within half a millisecond of each other.
 constexpr router::Family family{"ndimage.separable_filter", uint64_t{80} << 20};
-// Where the performance cores can filter in single precision (filters_cpu_fir.hpp),
-// that pays long before the GPU's fixed cost does. Two passes or more gain a
-// factor of 1.5 to 3 over the double-precision engine from about here on (0.25 M
-// elements for a 2-D Gaussian of sigma 3, 0.6 M for a sobel); below, 0.1 to 0.2 ms
-// are not worth the digits. One pass gains 1.3 to 1.7 on float32. On float64 most
-// of its time goes into memory traffic, and it takes three times the work to gain
-// anything; and a uniform pass, a running sum in double precision, never does.
-// Integer results are no part of this: SciPy truncates them after every pass and
-// single precision only after the last, so that every other pixel may be off by
-// one. That is the price of large arrays alone.
-constexpr router::Family lane_family{"ndimage.separable_filter", uint64_t{8} << 20};
 // What a dense N-D correlation takes on either engine, fitted to windows of 9 to 169
 // taps on an M1 Ultra: loading the input is most of it on the GPU, unless the array lies
 // in device memory already. The engines meet at 4096^2 for 3x3 taps and at 1024^2 for 13x13.
@@ -272,18 +266,6 @@ uint64_t minmax_operations(const std::vector<Pass>& passes) {
     return operations;
 }
 
-// Uniform filters keep a running sum in double precision on the CPU. It takes the same
-// for any window, and less than single precision, on either engine, from about 16 taps on.
-constexpr uint64_t uniform_single_taps = 16;
-bool running_sum_wins(const std::vector<Pass>& passes) {
-    uint64_t taps = 0;
-    for (const Pass& pass : passes) {
-        if (pass.kind != SM_NDIMAGE_UNIFORM) return false;
-        taps += pass.size;
-    }
-    return taps > uniform_single_taps * passes.size();
-}
-
 // The router's work figure: elements x CPU operations over all passes, or 0
 // (never worth the GPU) when the GPU would have to do disproportionately more.
 uint64_t routing_work(const Plan& plan) {
@@ -292,7 +274,6 @@ uint64_t routing_work(const Plan& plan) {
     uint64_t operations = 0;
     for (const Pass& pass : plan.passes) operations = saturating_add(operations, cpu_operations(pass));
     const uint64_t work = saturating_mul(plan.shape.elements, operations);
-    if (running_sum_wins(plan.passes)) return 0;
     if (gpu_tap_elements(plan) / gpu_taps_per_cpu_operation > work) return 0;
     return work;
 }
@@ -322,38 +303,36 @@ uint64_t composite_routing_work(const CompositePlan& plan) {
     return work;
 }
 
-uint64_t lanes_min_work(const Plan& plan) {
-    if (!array::is_float(plan.out_dtype ? plan.out_dtype : plan.dtype)) return family.gpu_min_work;
-    if (plan.passes.size() != 1) return lane_family.gpu_min_work;
-    if (plan.passes.front().kind == SM_NDIMAGE_UNIFORM) return family.gpu_min_work;
-    return lane_family.gpu_min_work * (plan.dtype == SM_FLOAT64 ? 3 : 1);
-}
-uint64_t lanes_min_work(const CompositePlan& plan) {
-    return array::is_float(plan.out_dtype) ? lane_family.gpu_min_work : family.gpu_min_work;
-}
-
-// The crossover that applies to a plan. Whether the cores cover it only
-// matters between the two.
-router::Family family_for(const auto& plan, const sm_route_options& route, uint64_t work) {
-    const bool between = work >= lanes_min_work(plan) && work < family.gpu_min_work;
-    return between && route.execution == SM_EXECUTION_AUTO && fir::lanes_cover(plan) ? lane_family : family;
-}
-
-// The engine for a plan. Minimum and maximum filters on the tiled kernels go by
-// the engines' times, all others by the work.
+// The engine for a plan, by the times expected of both or, for the few plans
+// without such an estimate, by the work.
 const std::vector<std::vector<Pass>>& chains_of(const CompositePlan& plan) { return plan.chains; }
 std::vector<std::vector<Pass>> chains_of(const Plan& plan) { return {plan.passes}; }
 router::Decision decide(sm_context* context, const auto& plan, const sm_array& input, const sm_route_options& route, uint64_t work) {
 #if defined(SM_ENABLE_METAL)
-    if (route.execution == SM_EXECUTION_AUTO && plan_minmax_tiles(plan)) {
+    if (route.execution == SM_EXECUTION_AUTO && plan.shape.elements) {
         const auto& chains = chains_of(plan);
-        router::Times times = rectangle_times(plan.shape.elements, input.dtype, chains, is_resident(context, input, plan.shape));
-        for (const auto& chain : chains)
-            if (!native_minmax(chain, input.dtype, plan.out_dtype)) times.cpu *= 2; // the engine in double precision
-        return router::decide(context, times, route, input.dtype);
+        const uint32_t out_dtype = plan.out_dtype ? plan.out_dtype : input.dtype;
+        if (plan_minmax_tiles(plan)) {
+            router::Times times = rectangle_times(plan.shape.elements, input.dtype, chains, is_resident(context, input, plan.shape));
+            for (const auto& chain : chains)
+                if (!native_minmax(chain, input.dtype, plan.out_dtype)) times.cpu *= 2; // the engine in double precision
+            return router::decide(context, times, route, input.dtype);
+        }
+        const bool linear = std::all_of(chains.begin(), chains.end(), [](const std::vector<Pass>& chain) {
+            return std::all_of(chain.begin(), chain.end(), [](const Pass& pass) {
+                return pass.kind == SM_NDIMAGE_CORRELATE || pass.kind == SM_NDIMAGE_UNIFORM;
+            });
+        });
+        if (linear) {
+            const LinearPlan wanted{plan.shape, input.dtype, out_dtype, chains};
+            router::Times times{exact_time(wanted), HUGE_VAL};
+            if (times.cpu > 2 * worth_of_digits && (array::is_float(out_dtype) || work >= family.gpu_min_work))
+                times.gpu = single_time(wanted, fir::lanes_cover(plan), is_resident(context, input, plan.shape)) + worth_of_digits;
+            return router::decide(context, times, route, input.dtype);
+        }
     }
 #endif
-    return router::decide(context, family_for(plan, route, work), route, input.dtype, work);
+    return router::decide(context, family, route, input.dtype, work);
 }
 
 // Whether NaN and infinities come out in other places than from the double-

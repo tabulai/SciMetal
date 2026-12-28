@@ -1,0 +1,71 @@
+#include "linear_times.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace sm::detail::ndimage {
+namespace {
+// Bytes per element.
+struct Widths {
+    explicit Widths(const LinearPlan& plan)
+        : in(static_cast<double>(array::dtype_size(plan.in_dtype))), out(static_cast<double>(array::dtype_size(plan.out_dtype))),
+          mean(std::clamp((in + out) / 2, 4.0, 8.0)) {}
+    double in, out, mean;
+};
+// Picoseconds per element, for 16 lanes.
+double exact_cost(const Pass& pass, uint64_t elements, double width) {
+    const double taps = static_cast<double>(pass.size);
+    double cost = 0;
+    if (pass.kind == SM_NDIMAGE_UNIFORM) {
+        // A running sum: every step waits for the one before, so that each line
+        // is the work of one lane, at a nanosecond per element.
+        const double lines = static_cast<double>(elements / pass.length);
+        cost = std::max(45.0, 1010.0 / std::min(lines, 16.0));
+    } else if (pass.symmetry == Symmetry::none) {
+        cost = 22 + 2.8 * taps;
+    } else {
+        cost = 22 + 6.3 * std::floor(taps / 2 + 1); // mirrored samples are added first
+    }
+    if (pass.inner > 1) cost += (width - 4) * 2.5 + (pass.inner >= 16384 ? 20 : 0); // long rows outgrow the caches
+    return cost;
+}
+} // namespace
+
+double exact_time(const LinearPlan& plan) {
+    const Widths width(plan);
+    double cost = 10.0 * static_cast<double>(plan.chains.size() - 1);
+    for (const auto& chain : plan.chains)
+        for (const Pass& pass : chain) cost += exact_cost(pass, plan.shape.elements, width.mean);
+    return 25e3 + static_cast<double>(plan.shape.elements) * 1e-3 * std::max(cost, 3.9 * (width.in + width.out));
+}
+
+double single_time(const LinearPlan& plan, bool covered, bool resident) {
+    const auto [in, out, wide] = Widths(plan);
+    double passes = 0, taps = 0, lanes = 10.0 * static_cast<double>(plan.chains.size()), kernel = 0;
+    for (const auto& chain : plan.chains) {
+        for (const Pass& pass : chain) {
+            const double window = static_cast<double>(pass.size);
+            passes += 1;
+            taps += window;
+            lanes += 16 + 2.1 * window;
+            kernel += 1.3 * (12 + 0.95 * std::max(window, 9.0));
+        }
+    }
+    const double n = static_cast<double>(plan.shape.elements) * 1e-3; // picoseconds to nanoseconds
+    int axes = 0;
+    for (uint32_t d = 0; d < plan.shape.ndim; ++d) axes += plan.shape.dims[d] > 1;
+    if (!covered) {
+        const double load = in == 8 ? 60 : in == 4 ? (resident ? 12 : 42) : resident ? 5 : 20;
+        return 360e3 + n * (load + 11 * passes + 0.65 * taps);
+    }
+    if (axes > 2) return 500e3 + n * (35 + 5 * passes + 0.85 * taps + 5 * (wide - 4));
+    // The best division, as filters_gpu_fir.cpp makes it. The GPU starts 0.7 ms late.
+    constexpr double late = 700e3;
+    lanes += 11 * (wide - 4);
+    const double copy = in == 8 ? 48 : 31, part = std::clamp((lanes - late / n) / (kernel + lanes - copy), 0.0, 1.0);
+    const double divided = std::min(n * lanes, late + n * kernel * part);
+    const double time = 25e3 + std::max(divided, n * std::max(5.0 * (in + out), 40.0)); // at the least the memory traffic
+    if (!resident) return time;
+    return std::min(time, 350e3 + n * (8 + 0.35 * kernel + (in == 4 ? 0 : in == 8 ? 60 : 28)));
+}
+} // namespace sm::detail::ndimage
