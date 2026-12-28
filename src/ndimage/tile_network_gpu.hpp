@@ -18,8 +18,11 @@ struct NetworkFilter {
 // that need the general kernels: values that are not finite or leave the range
 // of float32, or zeros of both signs where a zero is the result, whose sign
 // depends on the order of comparisons. The first call with a new footprint,
-// rank and type starts the compilation on another thread and waits for it no
-// longer than the general kernels would take; until then they serve the calls.
+// rank and type starts the compilation on another thread; the general kernels
+// serve the calls until it is done, unless one would take them so long that
+// waiting pays.
 BufferPtr run_gpu_network(sm_context*, const NetworkFilter&, const sm_array& input);
+// How many calls networks have served in this process, for tests.
+uint64_t network_calls_served() noexcept;
 
 } // namespace sm::detail::ndimage

@@ -9,6 +9,7 @@
 #include "sm/detail/trace.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -35,6 +36,14 @@ struct Kernel {
     enum State { Pending, Ready, Unavailable } state = Pending;
     std::array<uint32_t, 3> tile{}, box{};
     MTL::ComputePipelineState* pipeline = nullptr;
+
+    // An input the network must leave to the general kernels has cost part of a
+    // call by then. After a few in a row only every 64th call tries again.
+    std::atomic<uint32_t> refusals{0}, skipped{0};
+    bool worth_trying() {
+        const uint32_t row = std::min(refusals.load(std::memory_order_relaxed), 6u);
+        return row < 2 || (skipped.fetch_add(1, std::memory_order_relaxed) & ((1u << row) - 1)) == 0;
+    }
 };
 
 struct Job {
@@ -54,28 +63,29 @@ public:
         return compiler;
     }
 
-    // The kernel for a job, or null while (or if) there is none. The first
-    // request for a key waits up to `patience` for its compilation.
-    std::shared_ptr<const Kernel> find(const std::string& key, Job&& job, std::chrono::microseconds patience) {
+    // The kernel for a job, or null while (or if) there is none; waits up to
+    // `patience` for one that is on its way.
+    std::shared_ptr<Kernel> find(const std::string& key, Job&& job, std::chrono::microseconds patience) {
         std::unique_lock lock(mutex_);
-        std::shared_ptr<Kernel>& entry = entries_[key];
-        const bool fresh = !entry;
-        if (fresh) {
-            entry = std::make_shared<Kernel>();
-            job.kernel = entry;
+        auto entry = entries_.find(key);
+        if (entry == entries_.end()) {
+            // A program that goes through footprint after footprint stays with
+            // the general kernels rather than fill the memory with others.
+            if (entries_.size() >= most_kernels || jobs_.size() >= most_waiting) return nullptr;
+            entry = entries_.emplace(key, std::make_shared<Kernel>()).first;
+            job.kernel = entry->second;
             jobs_.push_back(std::move(job));
             if (!thread_) thread_ = new std::thread([this] { work(); });
             wake_.notify_one();
         }
-        const std::shared_ptr<Kernel> kernel = entry;
-        if (kernel->state == Kernel::Pending && (fresh || patience > impatient))
+        const std::shared_ptr<Kernel> kernel = entry->second;
+        if (kernel->state == Kernel::Pending)
             done_.wait_for(lock, patience, [&] { return kernel->state != Kernel::Pending; });
         return kernel->state == Kernel::Ready ? kernel : nullptr;
     }
 
-    static constexpr std::chrono::microseconds impatient{1'000'000};
-
 private:
+    static constexpr size_t most_kernels = 512, most_waiting = 8;
     std::mutex mutex_;
     std::condition_variable wake_, done_;
     std::deque<Job> jobs_;
@@ -105,17 +115,19 @@ private:
             const Job job = std::move(jobs_.front());
             jobs_.pop_front();
             lock.unlock();
-            Kernel built;
-            built.state = Kernel::Unavailable;
+            Kernel::State state = Kernel::Unavailable;
             try {
                 if (const auto program = tiles::build_for_gpu(job.window, job.rank, job.value == Value::Float32)) {
                     const auto pipelines = gpu::compile_pipelines(tiles::kernel_source(*program, job.value, job.store), {"filter"});
-                    built = {Kernel::Ready, program->tile, program->box, pipelines[0]};
+                    job.kernel->tile = program->tile;
+                    job.kernel->box = program->box;
+                    job.kernel->pipeline = pipelines[0];
+                    state = Kernel::Ready;
                 }
             } catch (...) { // the general kernels go on serving this filter
             }
             lock.lock();
-            *job.kernel = built;
+            job.kernel->state = state;
             done_.notify_all();
         }
         stopped_ = true;
@@ -123,20 +135,17 @@ private:
     }
 };
 
-// SM_RANK_NETWORK=0 turns the route off; =2 always waits for the compilation
-// and takes arrays of any size, for tests and measurements.
+// SCIMETAL_RANK_NETWORKS=0 turns the route off; =2 always waits for the
+// compilation and takes arrays of any size, for tests and measurements.
 int network_setting() {
     static const int setting = [] {
-        const char* text = std::getenv("SM_RANK_NETWORK");
+        const char* text = std::getenv("SCIMETAL_RANK_NETWORKS");
         return text && *text ? std::atoi(text) : 1;
     }();
     return setting;
 }
 
-uint32_t band_setting() {
-    static const uint32_t bands = [] { const char* v = std::getenv("SM_BANDS"); return v ? static_cast<uint32_t>(std::atoi(v)) : 4u; }();
-    return bands;
-}
+std::atomic<uint64_t> served_calls{0};
 
 // Describes the filter as a job; false when no network can serve it.
 bool describe(const NetworkFilter& filter, Job& job, ExtendedLayout& layout, std::string& key) {
@@ -250,6 +259,7 @@ std::optional<bool> run_in_place(sm_context* context, const NetworkFilter& filte
         params.row = static_cast<int32_t>(row);
         params.plane = static_cast<int32_t>(plane);
         params.base = static_cast<int32_t>(base);
+        params.negative_zero = 1; // unknown
         return params;
     };
 
@@ -294,14 +304,19 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
     Job job;
     ExtendedLayout layout;
     std::string key;
-    if (!describe(filter, job, layout, key) || layout.elements() > INT32_MAX) return {};
+    // Kernels index with 32 bits, and the margins of a thin array can be many times its size.
+    if (!describe(filter, job, layout, key) || layout.elements() > INT32_MAX ||
+        static_cast<uint64_t>(layout.elements()) > 2 * elements + (1 << 16))
+        return {};
     const Value value = job.value;
     const Store store = job.store;
-    // About what the general kernels take: 0.04 ns for each element and tap.
-    const std::chrono::microseconds general_time(200 + elements * filter.taps.taps.size() / 25'000);
-    const auto kernel = Compiler::instance().find(
-        key, std::move(job), setting == 2 ? std::chrono::microseconds(60'000'000) : general_time);
-    if (!kernel) return {};
+    // The general kernels need about 0.04 ns for each element and tap. Only a
+    // call that takes them longer than a compilation waits for one.
+    std::chrono::microseconds patience(elements * filter.taps.taps.size() / 25'000);
+    if (patience < std::chrono::milliseconds(50)) patience = {};
+    if (setting == 2) patience = std::chrono::minutes(1);
+    const auto kernel = Compiler::instance().find(key, std::move(job), patience);
+    if (!kernel || !kernel->worth_trying()) return {};
     Params params{};
     for (int d = 0; d < 3; ++d) {
         const uint32_t length = static_cast<uint32_t>(layout.dims[d]), tile = kernel->tile[d];
@@ -325,7 +340,12 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
     if (native) constant = static_cast<int64_t>(filter.cval);
     else std::memcpy(&constant, &filter.cval, sizeof filter.cval);
     const auto finish = [&](bool ordinary) -> BufferPtr {
-        if (!ordinary || *reinterpret_cast<const uint32_t*>(read(mixed.get(), context).data)) return {};
+        if (!ordinary || *reinterpret_cast<const uint32_t*>(read(mixed.get(), context).data)) {
+            kernel->refusals.fetch_add(1, std::memory_order_relaxed);
+            return {};
+        }
+        kernel->refusals.store(0, std::memory_order_relaxed);
+        served_calls.fetch_add(1, std::memory_order_relaxed);
         if (store != Store::Float32 || filter.out_dtype == SM_FLOAT32) return std::move(output);
         BufferPtr typed = array::allocate(context, elements * array::dtype_size(filter.out_dtype));
         array::ndimage_cast_from_float(reinterpret_cast<const float*>(read(output.get(), context).data), filter.out_dtype,
@@ -340,12 +360,13 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
 
     // Tile rows (planes in 3-D) start as soon as their input is there, while
     // the rest is still being loaded.
+    const BufferPtr source = array::allocate(context, static_cast<uint64_t>(layout.elements()) * (native ? out_width : 4));
     const int slow = layout.dims[0] > 1 ? 0 : 1;
     const uint32_t tile_rows = params.tiles[slow], tile = kernel->tile[slow], reach = kernel->box[slow];
-    const uint32_t bands = elements >= (uint64_t{1} << 22) && tile_rows >= 64 ? band_setting() : 1;
+    const uint32_t bands = elements >= (uint64_t{1} << 22) && tile_rows >= 64 ? 4 : 1;
     std::vector<std::unique_ptr<gpu::Batch>> batches;
     uint32_t done = 0;
-    const auto ready = [&](const sm_buffer* source, int64_t loaded) {
+    const auto ready = [&](int64_t loaded, bool negative_zero) {
         uint32_t end = tile_rows;
         if (loaded < layout.length(slow)) {
             end = loaded < reach ? 0 : static_cast<uint32_t>((loaded - reach) / tile + 1) / 16 * 16;
@@ -354,18 +375,21 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
         Params band = params;
         band.first[slow] = static_cast<int32_t>(done * tile);
         band.tiles[slow] = end - done;
+        band.negative_zero = negative_zero;
         done = end;
         batches.push_back(std::make_unique<gpu::Batch>(context));
-        encode(context, *batches.back(), *kernel, band, source, output.get(), mixed.get());
+        encode(context, *batches.back(), *kernel, band, source.get(), output.get(), mixed.get());
         batches.back()->commit();
     };
-    const ExtendedInput loaded = load_extended(context, input, layout, native, &constant, bands, ready);
+    const bool ordinary = load_extended(input, layout, native, &constant, source.get(), bands, ready);
     trace_mark("loaded");
-    if (loaded.ordinary)
+    if (ordinary)
         for (auto& batch : batches) batch->wait();
     trace_mark("waited");
     batches.clear(); // waits
-    return finish(loaded.ordinary);
+    return finish(ordinary);
 }
+
+uint64_t network_calls_served() noexcept { return served_calls.load(std::memory_order_relaxed); }
 
 } // namespace sm::detail::ndimage

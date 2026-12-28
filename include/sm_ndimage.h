@@ -273,7 +273,9 @@ typedef struct sm_ndimage_rank_options {
  * register-only sorting/selection networks for 2-D 3x3, 5x5, and 7x7 medians,
  * and Forgetful Selection for arbitrary N-D footprints and ranks with
  * min(rank, K - 1 - rank) + 2 <= 64 (covering all footprints up to 126 taps,
- * including 11x11 and 3x3x3). Exact for float32, bool, int8/16, uint8/16, and
+ * including 11x11 and 3x3x3). A network made for the footprint and rank takes
+ * over with the same results once it is compiled, on another thread, after the
+ * first such call (src/ndimage/tile_network_gpu.hpp). Exact for float32, bool, int8/16, uint8/16, and
  * representable (|x| < 2^24) int32/64/uint32/64; for float64 under FAST/REFINED,
  * values are float32-rounded (absolute error <= 2^-24 * max|input, cval|). */
 sm_status sm_ndimage_rank_filter(sm_context*, const sm_array* input,

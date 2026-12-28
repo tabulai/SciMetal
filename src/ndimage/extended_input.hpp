@@ -28,21 +28,21 @@ struct ExtendedLayout {
     int64_t elements() const noexcept { return length(0) * length(1) * length(2); }
 };
 
-struct ExtendedInput {
-    BufferPtr buffer;
-    // False when a value needs a closer look than this loader takes: one that is
-    // not finite or leaves the float32 range, an inexact integer, or no value
-    // of normal float32 magnitude at all.
-    bool ordinary = true;
-};
-
-// Copies `input` as float32, or in its own dtype if `native`; `cval` is the
-// sample of SM_NDIMAGE_CONSTANT in the same type. The copy is made in `bands`
-// runs of slices along the slowest axis longer than one, and ready(buffer, n)
-// is called whenever the first n slices are complete, for growing n up to all:
-// one call at a time, from any lane, while the others go on copying.
-ExtendedInput load_extended(sm_context*, const sm_array& input, const ExtendedLayout&, bool native, const void* cval,
-                            uint32_t bands, const std::function<void(const sm_buffer*, int64_t)>& ready);
+// Copies `input` to `target`, layout.elements() entries of float32, or of the
+// input's own dtype if `native`; `cval` is the sample of SM_NDIMAGE_CONSTANT in
+// the same type. The copy is made in `bands` runs of slices along the slowest
+// axis longer than one, and ready(n, negative_zero) is called whenever the first
+// n slices are complete, for growing n up to all: one call at a time, from any
+// lane, while the others go on copying. `negative_zero` tells whether -0 occurs
+// among them (or elsewhere).
+//
+// False when some value needs a closer look than this loader takes: a NaN, an
+// infinity among float64 values, one outside the range float32 holds exactly
+// (integers) or at all, or none of normal float32 magnitude. The copy then ends
+// early, possibly after some calls of `ready`. The caller owns `target` because
+// what those calls started may read it even when one of them throws.
+bool load_extended(const sm_array& input, const ExtendedLayout&, bool native, const void* cval, sm_buffer* target,
+                   uint32_t bands, const std::function<void(int64_t, bool)>& ready);
 // The copies for several boxes of outputs, one after another in one buffer.
 BufferPtr load_boxes(sm_context*, const sm_array& input, const std::vector<ExtendedLayout>& boxes, bool native,
                      const void* cval);
