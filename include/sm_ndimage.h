@@ -294,7 +294,7 @@ sm_status sm_ndimage_distance_transform_edt(sm_context*, const sm_array* input,
 
 /* Four-connected components. Labels are int32, numbered in row-major order.
  * The image must contain between one and 2^31 - 3 pixels. SM_EXECUTION_AUTO
- * runs on the CPU, except for large masks of few rows or few columns. */
+ * runs on the CPU, except for very long masks less than 64 columns wide. */
 sm_status sm_ndimage_label(sm_context*, const sm_array* input, const sm_route_options*,
                            sm_array_result* out, uint32_t* count, sm_route_info* info);
 

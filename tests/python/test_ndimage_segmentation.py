@@ -82,11 +82,23 @@ def test_distances_along_the_longest_axes(shape):
         assert got.tobytes() == reference.distance_transform_edt(mask).tobytes()
 
 
-def test_long_masks_of_few_rows_are_labeled_on_the_gpu():
-    mask = np.random.default_rng(3).random((8, 1 << 18)) < .6
-    assert_labels(mask)
+# With few rows, the lanes share blocks of columns instead of strips.
+@pytest.mark.parametrize("shape", [(1, 70001), (3, 70000), (16, 40000), (100, 33000), (70001, 1), (40000, 5)])
+def test_labels_of_masks_with_few_rows_or_columns(shape):
+    rng = np.random.default_rng(shape[1])
+    y, x = np.ogrid[:shape[0], :shape[1]]
+    masks = [rng.random(shape) < density for density in (.35, .6, .9, .999)]
+    masks += [np.ones(shape, bool), (x + y) % 2 == 0, np.broadcast_to(y % 2 == 0, shape).copy(),
+              (x % 7 != 0) | (y == shape[0] - 1)]
+    for mask in masks:
+        with scimetal.device("cpu"):
+            assert_labels(mask)
+            assert scimetal.last_route().engine == "cpu"
+
+
+def test_long_narrow_masks_are_labeled_on_the_gpu():
+    assert_labels(np.random.default_rng(3).random((1 << 19, 4)) < .6)
     assert scimetal.last_route().engine == ("gpu" if _native.has_metal() else "cpu")
-    assert_cpu_engines_match(mask[:, :32767].copy())
 
 
 def test_nonzero_byte_masks():
