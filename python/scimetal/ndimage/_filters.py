@@ -69,7 +69,7 @@ def _has_self_overlap(arr: np.ndarray) -> bool:
     return False
 
 
-def _input(input):
+def _input(input, break_even=_BREAK_EVEN_ELEMENTS):
     if type(input) is not np.ndarray:
         _decline("input is not a plain NumPy array")
     if input.dtype.char not in _REAL_CHARS or not input.dtype.isnative:
@@ -78,7 +78,7 @@ def _input(input):
         _decline("0-d, empty and more than 8-dimensional arrays go to SciPy")
     if not input.flags.aligned:
         _decline("input data is not aligned")
-    _native.decline_small(input.size, _BREAK_EVEN_ELEMENTS)
+    _native.decline_small(input.size, break_even)
     return input
 
 

@@ -9,12 +9,12 @@ import scimetal.ndimage as sm_nd
 @pytest.mark.parametrize("name,args", [
     ("median_filter", ()), ("percentile_filter", (25,)), ("rank_filter", (1,)),
 ])
-def test_wide_boolean_rank_uses_scipy_sliding_window(name, args):
+def test_wide_boolean_rank_window_runs_natively(name, args):
     x = np.random.default_rng(12).integers(0, 2, size=65536).astype(bool)
     kwargs = dict(size=1001, mode="wrap", origin=13)
     with scimetal.device("auto"), scimetal.precision("fast"):
         result = getattr(sm_nd, name)(x, *args, **kwargs)
-        assert scimetal.last_route().engine == "scipy"
+        assert scimetal.last_route().engine == "cpu"
     np.testing.assert_array_equal(result, getattr(sp_nd, name)(x, *args, **kwargs))
 
 

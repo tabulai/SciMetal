@@ -231,9 +231,25 @@ uint64_t gpu_tap_elements(const Plan& plan) {
     return saturating_mul(plan.shape.elements, taps);
 }
 
+// Minimum and maximum filters that keep the dtype run in it (minmax_simd.cpp).
+// For float64 that costs about 2 operations per element and pass, or half if
+// the GPU needs its two-pass kernels. All narrower types win at any size.
+bool native_minmax(const std::vector<Pass>& passes, uint32_t dtype, uint32_t out_dtype) {
+    return (!out_dtype || out_dtype == dtype) && std::all_of(passes.begin(), passes.end(), [](const Pass& pass) {
+        return (pass.kind == SM_NDIMAGE_MINIMUM || pass.kind == SM_NDIMAGE_MAXIMUM) && pass.size <= 4096;
+    });
+}
+uint64_t minmax_operations(const std::vector<Pass>& passes) {
+    uint64_t operations = 0;
+    for (const Pass& pass : passes) operations += minmax_identity(pass) ? 0 : gpu_minmax_use_vanherk(pass) ? 1 : 2;
+    return operations;
+}
+
 // The router's work figure: elements x CPU operations over all passes, or 0
 // (never worth the GPU) when the GPU would have to do disproportionately more.
 uint64_t routing_work(const Plan& plan) {
+    if (native_minmax(plan.passes, plan.dtype, plan.out_dtype))
+        return plan.dtype == SM_FLOAT64 ? saturating_mul(plan.shape.elements, minmax_operations(plan.passes)) : 0;
     uint64_t operations = 0;
     for (const Pass& pass : plan.passes) operations = saturating_add(operations, cpu_operations(pass));
     const uint64_t work = saturating_mul(plan.shape.elements, operations);
@@ -250,6 +266,11 @@ uint64_t composite_tap_elements(const CompositePlan& plan) {
 
 uint64_t composite_routing_work(const CompositePlan& plan) {
     uint64_t operations = 0;
+    if (plan.chains.size() == 2 && native_minmax(plan.chains[0], plan.in_dtype, plan.out_dtype) &&
+        native_minmax(plan.chains[1], plan.in_dtype, plan.out_dtype)) {
+        operations = minmax_operations(plan.chains[0]) + minmax_operations(plan.chains[1]) + 1;
+        return plan.in_dtype == SM_FLOAT64 ? saturating_mul(plan.shape.elements, operations) : 0;
+    }
     for (const auto& chain : plan.chains) {
         for (const Pass& pass : chain) operations = saturating_add(operations, cpu_operations(pass));
     }
