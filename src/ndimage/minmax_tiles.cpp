@@ -88,8 +88,7 @@ bool append_chain(TileProgram& program, const std::vector<Pass>& passes, uint32_
         TileStage stage;
         stage.op = op_of(pass);
         stage.cval = pass.cval;
-        if (pass.inner <= longest_stride) {
-            if (margin_of(pass.size, pass.inner) > longest_row_margin) return false;
+        if (pass.inner <= longest_stride && margin_of(pass.size, pass.inner) <= longest_row_margin) {
             stage.height = pass.outer;
             stage.width = pass.length * pass.inner;
             stage.size_x = pass.size;
