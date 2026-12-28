@@ -158,8 +158,8 @@ What gains least: single-precision transforms, linear filters on volumes of more
 samples, one-dimensional minima and maxima of large `float64` images, and strict FFT convolutions,
 which SciPy computes. A few calls are slower than in 0.1.2, mostly because they are computed in
 double precision now: moving averages over some volumes (up to 1.3×), a minimum or maximum along
-the rows of a `float64` image that holds a single NaN (1.3×), and minima of colour images with
-NaNs whose window is longer than the colour axis (2×).
+the rows of a `float64` image that holds a single NaN (up to 1.5×), and minima of colour images
+with NaNs whose window is longer than the colour axis (2×).
 
 New helpers:
 

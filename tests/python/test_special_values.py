@@ -11,6 +11,9 @@ from scimetal import _native, ndimage
 CROSS = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], bool)
 CORNER = np.array([[1, 1, 0], [1, 1, 1], [0, 1, 1]], bool)
 
+# Large arrays follow the rule of the GPU's kernels, on either engine; without a GPU all calls follow SciPy.
+gpu_rule = pytest.mark.skipif(not _native.has_metal(), reason="there is no GPU that could take the call")
+
 
 def special(shape, dtype, seed, nans=1e-3):
     random = np.random.default_rng(seed)
@@ -52,6 +55,7 @@ def windows(x, sizes):
     return np.lib.stride_tricks.sliding_window_view(padded, sizes)
 
 
+@gpu_rule
 @pytest.mark.parametrize("dtype", ["f", "d"])
 def test_nans_rank_above_every_number_on_large_arrays(dtype):
     x = special((500, 610), dtype, 4)
@@ -63,7 +67,7 @@ def test_nans_rank_above_every_number_on_large_arrays(dtype):
             time.sleep(.1)
 
 
-@pytest.mark.skipif(not _native.has_metal(), reason="the rule for large arrays is that of the GPU's kernels")
+@gpu_rule
 @pytest.mark.parametrize("dtype", ["f", "d"])
 def test_large_minimum_starts_with_the_first_sample_of_a_window(dtype):
     # Along each axis a window that begins with a NaN gives NaN; NaNs elsewhere are passed over.
@@ -82,6 +86,7 @@ def test_windows_longer_than_a_line_follow_scipy():
         np.testing.assert_array_equal(actual, getattr(scipy_ndimage, name)(x, size=(3, 19)), strict=True)
 
 
+@gpu_rule
 @pytest.mark.parametrize("dtype", ["f", "d"])
 @pytest.mark.parametrize("size", [(91, 1), (1, 251)])
 def test_long_windows_along_one_axis(size, dtype):
@@ -139,7 +144,7 @@ def test_sliding_extremes_follow_scipy_past_nans(mode, dtype):
                 assert_same_bits(actual, getattr(scipy_ndimage, name)(x, **options))
 
 
-@pytest.mark.skipif(not _native.has_metal(), reason="the rule for large arrays is that of the GPU's kernels")
+@gpu_rule
 @pytest.mark.parametrize("dtype", ["f", "d"])
 @pytest.mark.parametrize("size", [9, 40, 75])
 def test_large_closing_starts_with_the_first_sample_of_a_window(size, dtype):
@@ -160,6 +165,7 @@ def test_large_closing_starts_with_the_first_sample_of_a_window(size, dtype):
     np.testing.assert_array_equal(actual.astype("f"), expected.astype("f"), strict=True)
 
 
+@gpu_rule
 @pytest.mark.parametrize("dtype", ["f", "d"])
 @pytest.mark.parametrize("shape", [(60_000, 2), (50_000, 3), (30_000, 5), (15_000, 12), (300, 310, 3), (400, 300, 2)])
 def test_nans_rank_above_every_number_on_narrow_arrays(shape, dtype):

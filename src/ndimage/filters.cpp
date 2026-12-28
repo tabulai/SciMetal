@@ -286,12 +286,12 @@ uint64_t gpu_tap_elements(const Plan& plan) {
 // Minimum and maximum filters that keep the dtype run in it (minmax_simd.cpp).
 // For float64 that costs about 2 operations per element and pass, or half if
 // the GPU needs its two-pass kernels. All narrower types win at any size.
-bool native_minmax(const std::vector<Pass>& passes, uint32_t dtype, uint32_t out_dtype) {
+[[maybe_unused]] bool native_minmax(const std::vector<Pass>& passes, uint32_t dtype, uint32_t out_dtype) {
     return (!out_dtype || out_dtype == dtype) && std::all_of(passes.begin(), passes.end(), [](const Pass& pass) {
         return (pass.kind == SM_NDIMAGE_MINIMUM || pass.kind == SM_NDIMAGE_MAXIMUM) && pass.size <= 4096;
     });
 }
-uint64_t minmax_operations(const std::vector<Pass>& passes) {
+[[maybe_unused]] uint64_t minmax_operations(const std::vector<Pass>& passes) {
     uint64_t operations = 0;
     for (const Pass& pass : passes) operations += minmax_identity(pass) ? 0 : gpu_minmax_use_vanherk(pass) ? 1 : 2;
     return operations;
@@ -331,7 +331,7 @@ uint64_t composite_routing_work(const CompositePlan& plan) {
 // precision engine. A uniform filter's running sum carries them to the end of the
 // line; a weight that vanishes in float32 turns an infinity into NaN; and minimum
 // and maximum depend on the order in which NaNs are compared.
-bool nonfinite_differs(const std::vector<Pass>& passes) {
+[[maybe_unused]] bool nonfinite_differs(const std::vector<Pass>& passes) {
     return std::any_of(passes.begin(), passes.end(), [](const Pass& pass) {
         if (pass.kind != SM_NDIMAGE_CORRELATE) return true;
         return std::any_of(pass.weights, pass.weights + pass.size, [](double w) {
@@ -339,7 +339,7 @@ bool nonfinite_differs(const std::vector<Pass>& passes) {
         });
     });
 }
-bool fills_with_nonfinite(const std::vector<Pass>& passes) {
+[[maybe_unused]] bool fills_with_nonfinite(const std::vector<Pass>& passes) {
     return std::any_of(passes.begin(), passes.end(), [](const Pass& pass) {
         return pass.mode == SM_NDIMAGE_CONSTANT && !std::isfinite(pass.cval);
     });
@@ -348,7 +348,7 @@ bool fills_with_nonfinite(const std::vector<Pass>& passes) {
 // Whether NaNs keep a plan's minima and maxima from the GPU. Its kernels for long windows, which work
 // in blocks, spread them over a whole block, and only the exact engine can tell the sample that a window
 // longer than its line begins with.
-bool nans_go_to_cpu(const std::vector<Pass>& passes) {
+[[maybe_unused]] bool nans_go_to_cpu(const std::vector<Pass>& passes) {
     return shortens(passes) || std::any_of(passes.begin(), passes.end(), [](const Pass& pass) {
         return (pass.kind == SM_NDIMAGE_MINIMUM || pass.kind == SM_NDIMAGE_MAXIMUM) && gpu_minmax_use_vanherk(pass);
     });
@@ -359,7 +359,7 @@ bool nans_go_to_cpu(const std::vector<Pass>& passes) {
 // loses digits on the GPU: such arrays go there only if the work is large, too.
 const std::vector<std::vector<Pass>>& chains_of(const CompositePlan& plan) { return plan.chains; }
 std::vector<std::vector<Pass>> chains_of(const Plan& plan) { return {plan.passes}; }
-router::Decision decide(sm_context* context, const auto& plan, const sm_array& input, const sm_route_options& route, uint64_t work) {
+router::Decision decide(sm_context* context, [[maybe_unused]] const auto& plan, const sm_array& input, const sm_route_options& route, uint64_t work) {
 #if defined(SM_ENABLE_METAL)
     if (route.execution == SM_EXECUTION_AUTO && plan.shape.elements) {
         const auto& chains = chains_of(plan);

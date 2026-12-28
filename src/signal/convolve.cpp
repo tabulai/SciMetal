@@ -264,7 +264,7 @@ bool prefer_fir(uint64_t taps, uint64_t outputs, bool wide) {
     return fir_time(taps, wide) <= (wide ? 1.5 : 1.0) * dense_gpu_time(taps, outputs, wide);
 }
 // More than one axis, on all cores: outputs near the ends of an axis cost a lot more.
-double dense_cpu_time(const array::Shape& s1, const array::Shape& s2, const array::Shape& out, bool wide, bool complex) {
+[[maybe_unused]] double dense_cpu_time(const array::Shape& s1, const array::Shape& s2, const array::Shape& out, bool wide, bool complex) {
     double inner = 1.0;
     for (uint32_t d = 0; d < out.ndim; ++d) {
         const uint64_t n1 = s1.dims[d], n2 = s2.dims[d];
