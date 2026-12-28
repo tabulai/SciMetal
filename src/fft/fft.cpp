@@ -641,13 +641,9 @@ stream::Exact older_passes(const Call& call, const Limits& limits) {
         axis.takes_scale = plan.takes_scale;
         for (const Step& step : plan.steps) {
             stream::ExactPass pass;
-            for (size_t radix = 9; radix-- > 0;) {
-                for (int32_t n = 0; n < step.constants.stockham[radix]; ++n) {
-                    pass.radices.push_back(radix_of[radix]);
-                    pass.points *= radix_of[radix];
-                }
-            }
             pass.cut = step.kind == Kernel::four_step ? SM_FFT_CUT_FOUR_STEP : SM_FFT_CUT_STRIDED;
+            for (size_t radix = 9; radix-- > 0;)
+                pass.radices.insert(pass.radices.end(), static_cast<size_t>(step.constants.stockham[radix]), radix_of[radix]);
             axis.passes.push_back(std::move(pass));
         }
         result.push_back(std::move(axis));

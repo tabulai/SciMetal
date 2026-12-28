@@ -50,12 +50,21 @@
 //
 // Exact passes. sm_fft_exact_<elements> has the layout of sm_fft_pass and the
 // arithmetic of the older engine (fft_kernels.h) to the last bit. One pass
-// makes one or several passes of that engine. Function constants 0..3 are the
-// register groups that share its radix stages (SM_FFT_GROUP): the first, up to
-// two between, the last. Where an older pass ends (SM_FFT_CUT_*), the points
-// take its twiddle factors, whose exponents count `after` points for every
-// step of the points still to be transformed in this pass; `period` is the
-// product of this pass' points and `after`.
+// makes any run of that engine's radix stages, of one or several of its
+// passes. Function constants 0..3 are the register groups that share the
+// stages (SM_FFT_GROUP): the first, up to two between, the last. Constant 10
+// is how many points of the first older pass were transformed before this
+// one, and the form `prior` the frequency they have come to. Where an older
+// pass ends (SM_FFT_CUT_*), the points take its twiddle factors, whose
+// exponents count `after` points for every step of the points still to be
+// transformed in this pass; `period` is the product of constant 10, this pass'
+// points and `after`.
+//
+// sm_fft_exact_roots fills the table of roots of unity that binding 3 holds.
+// A root for a power of two depends on the quotient k / p alone, so the table
+// has the bits that every pass would compute: entry p + k is get_twiddle(k, p),
+// and entry 2 SM_FFT_ROOTS + p + k sm_fft_twiddle(k, p), for p up to
+// SM_FFT_ROOTS. Reading them takes half the time of computing them.
 //
 // Real transforms follow the older engine too. Rows of up to a pass' points
 // are transformed two at a time, pair_in and pair_out elements apart, as the
@@ -64,12 +73,15 @@
 // frequency K = point + s key_step of the row that `in` locates
 // (SM_FFT_IN_REAL, SM_FFT_IN_SPECTRUM), and its last stores frequency or
 // sample K = mirror + k out_step, of the frequencies the first half only
-// (SM_FFT_OUT_HALF, SM_FFT_OUT_REAL).
+// (SM_FFT_OUT_HALF, SM_FFT_OUT_REAL). Gaps may follow every key_step elements
+// of the source: samples K and K + key_step are in_step floats apart; a gap
+// between frequencies is in_gap elements long, after one that repeats the
+// first of the next run.
 struct MSFFTForm {
     sm_u32 base, x, y, z, w, a, b;
 };
 struct MSFFTPassParams {
-    MSFFTForm in, out, point, mirror;
+    MSFFTForm in, out, point, mirror, prior;
     sm_u32 in_step, out_step, key_step;
     sm_u32 period;
     sm_u32 limit_x, limit;
@@ -81,6 +93,7 @@ struct MSFFTPassParams {
     sm_u32 after;
     sm_i32 length;          // what SM_FFT_PASS_DIVIDE and the real stores divide by
     sm_u32 pair_in, pair_out;
+    sm_u32 in_gap;
     sm_u32 zero;            // 0, which the compiler must not know
     sm_u32 reserved;
 };
@@ -110,18 +123,22 @@ struct MSFFTPassParams {
 #define SM_FFT_PASS_DIVIDE 256u  // exact passes: divide by the length
 
 // A register group: the radices of one or two stages (the second is 1 if there
-// is one), and whether an older pass ends after them.
+// is one), and what twiddle factors follow each, if an older pass ends there.
 #define SM_FFT_GROUP(first, second, cut_first, cut_second) \
-    ((first) | (second) << 4 | (cut_first) << 8 | (cut_second) << 10)
+    ((first) | (second) << 4 | (cut_first) << 8 | (cut_second) << 11)
 #define SM_FFT_GROUP_POINTS(g) (((g) & 15u) * ((g) >> 4 & 15u))
+#define SM_FFT_CUT_FIRST(g) ((g) >> 8 & 7u)
+#define SM_FFT_CUT_SECOND(g) ((g) >> 11 & 7u)
 #define SM_FFT_CUT_STRIDED 1u    // a pass of sm_fft_strided: sm_fft_twiddle
 #define SM_FFT_CUT_FOUR_STEP 2u  // MLX's first four-step pass: get_twiddle
+#define SM_FFT_CUT_TABLE 4u      // ... either from the table: periods up to SM_FFT_ROOTS
+#define SM_FFT_ROOTS 65536u
 
 #define SM_FFT_SPLIT_THREADS 256u
 #define SM_FFT_SPLIT_GROUP 1024u
 
 #ifndef __METAL_VERSION__
-static_assert(sizeof(MSFFTForm) == 28 && sizeof(MSFFTPassParams) == 176,
+static_assert(sizeof(MSFFTForm) == 28 && sizeof(MSFFTPassParams) == 208,
               "kernel parameter layouts changed: update fft_pass.h and kernels together");
 #endif
 
