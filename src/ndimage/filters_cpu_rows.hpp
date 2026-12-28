@@ -1,10 +1,13 @@
 #pragma once
-// The chains of a composite filter combined into rows of a float result, in
-// the result's own arithmetic (arm64).
+// The chains of a composite filter combined into rows of the result, in the
+// result's own arithmetic (arm64).
 #include "core/cpu_rows.hpp"
 #include "filters_cpu_fused.hpp"
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
+#include <cmath>
+#include <type_traits>
+
 namespace sm::detail::ndimage::rows {
 using cpu::Vec;
 
@@ -106,6 +109,71 @@ void combine_rows(const Combine* ops, const double* const* values, size_t chains
             for (size_t c = 0; c < chains; ++c) combine_eight(ops[c], sum, E::cast(values[c] + i));
             return sum;
         });
+    }
+}
+
+// Integers wrap around; a root is cut off, and that of a negative number is 0.
+template<class T>
+void combine_integers(Combine op, T* __restrict sum, const T* __restrict x, size_t n) noexcept {
+    using U = std::common_type_t<std::make_unsigned_t<T>, unsigned>;  // as int, squares of 16 bits would overflow
+    const auto square = [](T v) { return static_cast<U>(v) * static_cast<U>(v); };
+    const auto root = [](T v) {
+        // Below 2^16 the root of a number that is no square is further from the
+        // next integer than a float32 rounds.
+        using Real = std::conditional_t<sizeof(T) <= 2, float, double>;
+        return v < 0 ? T{0} : static_cast<T>(std::sqrt(static_cast<Real>(v)));
+    };
+    const auto each = [&](auto&& f) SM_INLINE_LAMBDA {
+        for (size_t i = 0; i < n; ++i) sum[i] = f(static_cast<U>(sum[i]), x[i]);
+    };
+    switch (op) {
+    case Combine::add: each([&](U s, T v) { return static_cast<T>(s + static_cast<U>(v)); }); break;
+    case Combine::sub: each([&](U s, T v) { return static_cast<T>(s - static_cast<U>(v)); }); break;
+    case Combine::square: each([&](U, T v) { return static_cast<T>(square(v)); }); break;
+    case Combine::square_add: each([&](U s, T v) { return static_cast<T>(s + square(v)); }); break;
+    case Combine::square_sqrt: each([&](U, T v) { return root(static_cast<T>(square(v))); }); break;
+    case Combine::square_add_sqrt: each([&](U s, T v) { return root(static_cast<T>(s + square(v))); }); break;
+    default: each([](U, T v) { return v; }); break;  // write, and xor_op as above
+    }
+}
+
+// combine_rows by dtype; null for bool, whose arithmetic is logic (store_combined).
+using CombineRows = void (*)(const Combine* ops, const double* const* values, size_t chains, void* target,
+                             size_t count, bool stream) noexcept;
+template<class T>
+void combine_rows_of(const Combine* ops, const double* const* values, size_t chains, void* target, size_t count,
+                     bool stream) noexcept {
+    T* out = static_cast<T*>(target);
+    if constexpr (std::is_floating_point_v<T>) {
+        combine_rows<T>(ops, values, chains, out, count, stream);
+    } else {
+        constexpr size_t block = 256;
+        for (size_t i = 0; i < count; i += block) {
+            const size_t n = std::min(block, count - i);
+            alignas(16) T sum[block], x[block];
+            if (reads_target(ops[0])) std::memcpy(sum, out + i, n * sizeof(T));
+            for (size_t c = 0; c < chains; ++c) {
+                const bool alone = c == 0 && ops[0] == Combine::write;
+                cpu::store_row<T>(values[c] + i, alone ? sum : x, n);
+                if (!alone) combine_integers(ops[c], sum, x, n);
+            }
+            std::memcpy(out + i, sum, n * sizeof(T));
+        }
+    }
+}
+inline CombineRows combine_rows_for(uint32_t dtype) noexcept {
+    switch (dtype) {
+    case SM_FLOAT64: return &combine_rows_of<double>;
+    case SM_FLOAT32: return &combine_rows_of<float>;
+    case SM_UINT8: return &combine_rows_of<uint8_t>;
+    case SM_UINT16: return &combine_rows_of<uint16_t>;
+    case SM_UINT32: return &combine_rows_of<uint32_t>;
+    case SM_UINT64: return &combine_rows_of<uint64_t>;
+    case SM_INT8: return &combine_rows_of<int8_t>;
+    case SM_INT16: return &combine_rows_of<int16_t>;
+    case SM_INT32: return &combine_rows_of<int32_t>;
+    case SM_INT64: return &combine_rows_of<int64_t>;
+    default: return nullptr;
     }
 }
 } // namespace sm::detail::ndimage::rows

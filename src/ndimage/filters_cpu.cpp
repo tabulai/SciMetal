@@ -12,7 +12,6 @@
 // Results do not depend on the split or on the thread count.
 #include "filters.hpp"
 #include "filters_cpu_fused.hpp"
-#include "core/cpu_tiles.hpp"  // TIMING EXPERIMENT ONLY
 #include "sm/detail/parallel.hpp"
 
 #include <algorithm>
@@ -1784,9 +1783,8 @@ BufferPtr run_cpu(sm_context* context, const Plan& plan, const void* input) {
     }
     if (run_cpu_minmax(context, plan, input, mutable_data(result.get()))) return result;
     const size_t correlations = fused_stages(plan.shape, plan.passes);
-    if (const size_t trips = correlations ? correlations : uniform_stages(plan.shape, plan.passes)) {
+    if (const size_t trips = correlations ? correlations : uniform_stages(plan.shape, plan.passes, plan.dtype, out_dtype)) {
         const BufferPtr between = trips > 1 ? array::allocate(context, bytes) : BufferPtr();
-        for (int repeat = cpu::tune("LF_REPEAT", 1); repeat--;)  // TIMING EXPERIMENT ONLY
         (correlations ? run_fused : run_uniform)(plan.shape, plan.passes, plan.dtype, out_dtype, input,
                                                  mutable_data(result.get()),
                                                  between ? mutable_data(between.get()) : nullptr);
@@ -1828,8 +1826,13 @@ BufferPtr run_cpu_composite(sm_context* context, const CompositePlan& plan, cons
     if (plan.combine_op != SM_NDIMAGE_COMBINE_MORPH_LAPLACE) {
         std::vector<Combine> combine;
         for (size_t k = 0; k < plan.chains.size(); ++k) combine.push_back(static_cast<Combine>(combine_of(k)));
-        if (run_fused_chains(plan.shape, plan.chains, combine, plan.in_dtype, plan.out_dtype, input,
-                             mutable_data(result.get())))
+        BufferPtr between[2];
+        const auto scratch = [&](size_t i) {
+            if (!between[i]) between[i] = array::allocate(context, out_bytes);
+            return mutable_data(between[i].get());
+        };
+        if (run_fused_composite(plan.shape, plan.chains, combine, plan.in_dtype, plan.out_dtype, input,
+                                mutable_data(result.get()), scratch))
             return result;
     }
 

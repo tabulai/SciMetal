@@ -26,7 +26,6 @@ namespace sm::detail::dense_correlate {
 #if defined(__aarch64__) && defined(__ARM_NEON)
 namespace {
 using cpu::RowOps;
-using cpu::tune;
 
 // ---- vectors of the sums' type ------------------------------------------------
 template<class T> struct Simd;
@@ -246,7 +245,6 @@ struct Stage {
     int64_t widest = 0;                 // tile
     size_t entries = 0;                 // of the table
     int64_t prefetch_rows = 0;
-    int kind = tune("LF_DENSE_KIND", 2);
 };
 template<class T> constexpr int64_t unit = 4 * Simd<T>::N;  // outputs a kernel makes at once
 template<class T> constexpr int64_t whole_units(int64_t n) noexcept { return n - n % unit<T>; }
@@ -306,8 +304,21 @@ private:
         return y < 0 ? nullptr : image + static_cast<size_t>(y * st_.in_columns) * st_.in.size;
     }
     void convert(const uint8_t* row, T* out, int64_t n) const {
-        if constexpr (std::is_same_v<T, double>) st_.in.load(row, out, static_cast<size_t>(n));
-        else std::memcpy(out, row, static_cast<size_t>(n) * sizeof(T));
+        if constexpr (std::is_same_v<T, double>) {
+            st_.in.load(row, out, static_cast<size_t>(n));
+        } else if (st_.spec->in_dtype == SM_FLOAT32) {
+            std::memcpy(out, row, static_cast<size_t>(n) * sizeof(T));
+        } else {
+            double values[64];
+            for (int64_t i = 0; i < n; i += 64) {
+                const size_t count = static_cast<size_t>(std::min<int64_t>(64, n - i));
+                st_.in.load(row + static_cast<size_t>(i) * st_.in.size, values, count);
+                for (size_t j = 0; j < count; ++j) out[static_cast<size_t>(i) + j] = static_cast<T>(values[j]);
+            }
+        }
+        // The signal functions take a bool as 0 or 1, ndimage as the byte it is.
+        if (st_.grouped && st_.spec->in_dtype == SM_BOOL)
+            for (int64_t i = 0; i < n; ++i) out[i] = static_cast<T>(out[i] != T{0});
     }
     // Input columns [from, to), extended, then zeros for the columns a last block reads too many.
     void copy_row(const uint8_t* row, int64_t from, int64_t to, T* out) const {
@@ -347,7 +358,7 @@ private:
                 const int64_t left = std::max<int64_t>(from, 0), right = std::min(to, st_.in_columns);
                 if (left < right)
                     cpu::prefetch(images_[g] + static_cast<size_t>((position + st_.prefetch_rows) * st_.in_columns + left) *
-                                                   st_.in.size, static_cast<size_t>(right - left) * st_.in.size, st_.kind);
+                                                   st_.in.size, static_cast<size_t>(right - left) * st_.in.size);
             }
             T* copy = reinterpret_cast<T*>(reinterpret_cast<double*>(copies_) + slot * pitch_);
             copy_row(row, from, to, copy);
@@ -452,9 +463,8 @@ bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* o
 
     // Tiles whose rows stay in the L1 cache, of a width that all blocks of the kernels divide.
     constexpr int64_t step = 96;
-    const int64_t budget = (static_cast<int64_t>(tune("LF_DENSE_KB", 96)) << 10) / static_cast<int64_t>(sizeof(T));
-    const int64_t tile = std::clamp<int64_t>(budget / static_cast<int64_t>(st.entries) / step * step, step,
-                                             tune("LF_DENSE_TILE", 960));
+    constexpr int64_t budget = (96 << 10) / static_cast<int64_t>(sizeof(T));
+    const int64_t tile = std::clamp<int64_t>(budget / static_cast<int64_t>(st.entries) / step * step, step, 960);
     // One tile for a remainder of up to half a tile more.
     for (int64_t begin = 0; begin < st.columns;) {
         const int64_t left = st.columns - begin, end = left <= tile + tile / 2 ? st.columns : begin + tile;
@@ -463,7 +473,7 @@ bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* o
         begin = end;
     }
     if (st.entries * static_cast<size_t>(st.widest + st.most - st.least) > size_t{1} << 27) return false;
-    st.prefetch_rows = std::clamp<int64_t>(tune("LF_DENSE_PF", 8192) / (st.widest * static_cast<int64_t>(st.in.size)), 1, 32);
+    st.prefetch_rows = cpu::rows_ahead(st.widest * static_cast<int64_t>(st.in.size));
 
     uint64_t work = 0, taps = 0;
     for (const Run<T>& run : st.runs) taps += run.count;
@@ -475,6 +485,8 @@ bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* o
     grid.columns = st.columns;
     grid.sections = spec.out_shape.elements / grid.rows / static_cast<uint64_t>(st.columns);
     grid.tiles = st.tiles.size();
+    grid.operations = taps;
+    grid.neighbours = st.entries > st.groups.size();
     cpu::Schedule schedule(grid, lanes);
     parallel::run_lanes(lanes, [&](unsigned) {
         if (enter_lane) enter_lane();
@@ -528,7 +540,7 @@ bool run_taps(const StencilSpec& spec, const TapTable& table, const void* input,
         }
         st.runs.push_back({&st.weights[k], 1, static_cast<uint32_t>(st.tap_rows.size() - 1), column});
     }
-    const bool stream = spec.out_shape.elements * array::dtype_size(spec.out_dtype) >= uint64_t{16} << 20;
+    const bool stream = spec.out_shape.elements * array::dtype_size(spec.out_dtype) >= cpu::least_streamed;
     choose_kernels<T, false, 1>(st, spec.out_dtype, stream);
     return run_stage(st, spec, input, output, nullptr);
 }
@@ -536,7 +548,7 @@ bool run_taps(const StencilSpec& spec, const TapTable& table, const void* input,
 
 bool run_blocks(const StencilSpec& spec, const TapTable& table, const void* input, void* output) {
     if (!spec.in_shape.elements || !spec.out_shape.elements || table.taps.empty() || table.is_complex_weights ||
-        !array::is_real(spec.in_dtype) || !array::is_real(spec.out_dtype) || tune("LF_OFF", 0))
+        !array::is_real(spec.in_dtype) || !array::is_real(spec.out_dtype))
         return false;
     // Taps that skip the outside rather than read a constant there.
     if (spec.omit_oob && !table.all_interior) return false;
@@ -566,14 +578,14 @@ static bool run_fir(const StencilSpec& spec, const void* input, void* output, bo
         st.runs.push_back({&st.weights[static_cast<size_t>(j * width)], static_cast<uint32_t>(width),
                            static_cast<uint32_t>(j), correlate ? st.least : st.most});
     }
-    const bool stream = spec.out_shape.elements * sizeof(T) >= uint64_t{16} << 20;
+    const bool stream = spec.out_shape.elements * sizeof(T) >= cpu::least_streamed;
     if (correlate) choose_kernels<T, true, 1>(st, spec.out_dtype, stream);
     else choose_kernels<T, true, -1>(st, spec.out_dtype, stream);
     return run_stage(st, spec, input, output, enter_lane);
 }
 
 bool run_fir_blocks(const StencilSpec& spec, const void* input, void* output, bool correlate, void (*enter_lane)()) {
-    if (!spec.in_shape.elements || !spec.out_shape.elements || tune("LF_OFF", 0)) return false;
+    if (!spec.in_shape.elements || !spec.out_shape.elements) return false;
     return spec.out_dtype == SM_FLOAT32 ? run_fir<float>(spec, input, output, correlate, enter_lane)
                                         : run_fir<double>(spec, input, output, correlate, enter_lane);
 }

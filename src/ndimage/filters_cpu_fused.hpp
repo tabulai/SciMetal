@@ -5,6 +5,7 @@
 // pass engine in filters_cpu.cpp, bit for bit.
 #include "filters.hpp"
 
+#include <functional>
 #include <vector>
 
 namespace sm::detail::ndimage {
@@ -20,14 +21,17 @@ size_t fused_stages(const array::Shape&, const std::vector<Pass>& passes);
 void run_fused(const array::Shape&, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype,
                const void* input, void* output, void* scratch);
 
-// Several chains over the same input in one trip, combined in order with
-// `combine`. False, having written nothing, when they cannot share one.
-bool run_fused_chains(const array::Shape&, const std::vector<std::vector<Pass>>& chains,
-                      const std::vector<Combine>& combine, uint32_t in_dtype, uint32_t out_dtype, const void* input,
-                      void* output);
+// Chains of correlation passes over the same input, combined in order with
+// `combine`: passes they begin with in common run once, and the last passes of
+// several chains in one trip where they read the same rows. scratch(0) and
+// scratch(1) are asked for when needed and return arrays of the output's size.
+// False, having written nothing, when a pass is not covered.
+bool run_fused_composite(const array::Shape&, const std::vector<std::vector<Pass>>& chains,
+                         const std::vector<Combine>& combine, uint32_t in_dtype, uint32_t out_dtype, const void* input,
+                         void* output, const std::function<void*(size_t)>& scratch);
 
 // The same for uniform passes (filters_cpu_uniform.cpp).
-size_t uniform_stages(const array::Shape&, const std::vector<Pass>& passes);
+size_t uniform_stages(const array::Shape&, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype);
 void run_uniform(const array::Shape&, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype,
                  const void* input, void* output, void* scratch);
 

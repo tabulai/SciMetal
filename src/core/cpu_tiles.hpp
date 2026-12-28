@@ -9,27 +9,31 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <new>
-#include <vector>
 
 namespace sm::detail::cpu {
 
-inline int tune(const char* name, int fallback) {
-    const char* v = std::getenv(name);
-    return v ? std::atoi(v) : fallback;
-}
-
-// Rows are read tile by tile, a pattern the hardware prefetchers lose at every tile's edge.
-inline void prefetch(const void* p, size_t bytes, int kind = 2) noexcept {
+// Brings a block of memory into the L2 cache. Engines that read rows tile by
+// tile need it: the hardware prefetchers lose the pattern at every tile's edge.
+inline void prefetch(const void* p, size_t bytes) noexcept {
     const char* line = static_cast<const char*>(p);
-    if (kind == 0) for (size_t offset = 0; offset < bytes; offset += 128) __builtin_prefetch(line + offset, 0, 0);
-    else if (kind == 1) for (size_t offset = 0; offset < bytes; offset += 128) __asm__("prfm pldl2strm, [%0]" : : "r"(line + offset));
-    else if (kind == 2) for (size_t offset = 0; offset < bytes; offset += 128) __builtin_prefetch(line + offset, 0, 2);
-    else if (kind == 3) for (size_t offset = 0; offset < bytes; offset += 128) __builtin_prefetch(line + offset, 0, 3);
+    for (size_t offset = 0; offset < bytes; offset += 128) __builtin_prefetch(line + offset, 0, 2);
 }
+// How many rows ahead, for tiles of `row_bytes`: far enough for the memory's
+// latency, and no further because rows a power of two apart compete for the
+// few ways of a cache set.
+constexpr int64_t rows_ahead(int64_t row_bytes) noexcept { return std::clamp<int64_t>(4096 / row_bytes, 2, 32); }
 
-// ---- lane workspaces --------------------------------------------------------
+// Output bytes from which stores go around the caches. Lanes would only push
+// each other's lines out of them, and whoever reads the result next finds it
+// sooner in the system cache than dirty in another cluster's.
+constexpr uint64_t least_streamed = uint64_t{1} << 20;
+
+// ---- workspaces ----------------------------------------------------------------
+// Memory for one call, carved into blocks that start on cache lines, and kept
+// for the next: fresh pages cost a fault each. A lane's stays with its thread,
+// in the caches next to it, and no lane waits for another to get one. What the
+// calling thread takes for all lanes together comes from a pool.
 struct Arena {
     struct Free {
         void operator()(double* p) const noexcept { std::free(p); }
@@ -37,24 +41,11 @@ struct Arena {
     std::unique_ptr<double, Free> memory;
     size_t capacity = 0;  // doubles
 };
-// Kept between calls, up to this size: fresh memory costs a page fault per 16 KiB.
-constexpr size_t largest_kept_workspace = size_t{1} << 20;
-class ArenaPool {
-public:
-    static ArenaPool& shared();
-    Arena take(size_t doubles);
-    void give(Arena arena) noexcept;
-
-private:
-    ArenaPool() { idle_.reserve(parallel::max_lanes); }
-    std::mutex mutex_;
-    std::vector<Arena> idle_;
-};
-// One lane's workspace, carved into blocks that start on cache lines.
 class Workspace {
 public:
-    explicit Workspace(size_t doubles) : arena_(ArenaPool::shared().take(doubles)), next_(arena_.memory.get()) {}
-    ~Workspace() { ArenaPool::shared().give(std::move(arena_)); }
+    enum class Of { lane, call };
+    explicit Workspace(size_t doubles, Of of = Of::lane) : of_(of), arena_(take(doubles, of)), next_(arena_.memory.get()) {}
+    ~Workspace() { give(std::move(arena_), of_); }
     Workspace(const Workspace&) = delete;
     Workspace& operator=(const Workspace&) = delete;
     // The room carve(n) takes.
@@ -66,6 +57,10 @@ public:
     }
 
 private:
+    static Arena take(size_t doubles, Of of);
+    static void give(Arena arena, Of of) noexcept;
+
+    const Of of_;
     Arena arena_;
     double* next_;
 };
@@ -76,11 +71,13 @@ struct Grid {
     size_t tiles = 1;                 // tiles of columns
     int64_t columns = 0;              // elements per row
     int64_t overlap = 0;              // columns a block that starts inside a row computes again
+    uint64_t operations = 1;          // per element, for blocks that are worth a lane's while
+    bool neighbours = true;           // blocks read the rows around their own
 };
 // Every block reads the rows around it once more, so blocks should have many
-// rows. An image of very wide rows is cut between tiles only. Otherwise lanes
-// take runs of whole rows that shrink with what is left, and the last few per
-// cent go in pieces: few rows by some of the tiles.
+// rows: lanes take runs of whole rows that shrink with what is left, and the
+// last few per cent go in pieces, few rows by some of the tiles. Where rows are
+// few but long everything goes in such pieces.
 class Schedule {
 public:
     struct Block {
@@ -97,8 +94,11 @@ private:
     const Grid grid_;
     const uint64_t total_;
     const unsigned lanes_;
-    const int guide_ = tune("LF_GUIDE", 105);
-    uint64_t least_ = 0, piece_rows_ = 0, split_ = 1, runs_end_ = 0, pieces_ = 0;
+    uint64_t least_ = 0;                     // rows of a run
+    uint64_t runs_end_ = 0;                  // the row at which pieces begin
+    uint64_t piece_rows_ = 1, split_ = 1;    // pieces: rows, and parts of a row
+    uint64_t groups_ = 0;                    // of piece_rows_ in a section, when all goes in pieces
+    uint64_t pieces_ = 0;
     std::atomic<uint64_t> next_row_{0}, next_piece_{0};
 };
 
