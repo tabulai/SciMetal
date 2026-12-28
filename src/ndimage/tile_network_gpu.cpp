@@ -37,12 +37,13 @@ struct Kernel {
     std::array<uint32_t, 3> tile{}, box{};
     MTL::ComputePipelineState* pipeline = nullptr;
 
-    // An input the network must leave to the general kernels has cost part of a
-    // call by then. After a few in a row only every 64th call tries again.
+    // An input the network must leave to the general kernels has cost part of a call
+    // by then. After two in a row only some of the calls try again, each 4th to 16th.
     std::atomic<uint32_t> refusals{0}, skipped{0};
+    std::atomic<bool> promised{false}; // to a caller that chose its route by it
     bool worth_trying() {
-        const uint32_t row = std::min(refusals.load(std::memory_order_relaxed), 6u);
-        return row < 2 || (skipped.fetch_add(1, std::memory_order_relaxed) & ((1u << row) - 1)) == 0;
+        const uint32_t row = std::min(refusals.load(std::memory_order_relaxed), 4u);
+        return row < 2 || (skipped.fetch_add(1, std::memory_order_relaxed) + 1) % (1u << row) == 0;
     }
 };
 
@@ -312,7 +313,9 @@ bool gpu_network_ready(const NetworkFilter& filter, std::chrono::microseconds pa
     if (!has_network(filter, job, layout, key)) return false;
     if (network_setting() == 2) patience = std::chrono::minutes(1);
     const auto kernel = Compiler::instance().find(key, std::move(job), patience);
-    return kernel && kernel->refusals.load(std::memory_order_relaxed) < 2;
+    if (!kernel || !kernel->worth_trying()) return false;
+    kernel->promised.store(true, std::memory_order_relaxed);
+    return true;
 }
 
 BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, const sm_array& input) {
@@ -331,7 +334,7 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
     if (patience < std::chrono::milliseconds(50)) patience = {};
     if (setting == 2) patience = std::chrono::minutes(1);
     const auto kernel = Compiler::instance().find(key, std::move(job), patience);
-    if (!kernel || !kernel->worth_trying()) return {};
+    if (!kernel || !(kernel->promised.exchange(false, std::memory_order_relaxed) || kernel->worth_trying())) return {};
     Params params{};
     for (int d = 0; d < 3; ++d) {
         const uint32_t length = static_cast<uint32_t>(layout.dims[d]), tile = kernel->tile[d];

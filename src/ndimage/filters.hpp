@@ -8,6 +8,7 @@
 #include "sm_ndimage.h"
 #include "core/array.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -77,6 +78,29 @@ inline int64_t extend(int64_t position, int64_t length, uint32_t mode) noexcept 
 inline bool minmax_identity(const Pass& pass) noexcept {
     return (pass.kind == SM_NDIMAGE_MINIMUM || pass.kind == SM_NDIMAGE_MAXIMUM) &&
            (pass.size == 1 || (pass.length == 1 && pass.mode != SM_NDIMAGE_CONSTANT));
+}
+
+// A pass with the same samples in the window at every position, and no more than
+// 2 * length + 1 positions if the window reaches past both ends everywhere. For
+// filters that only ask which samples there are, not where or how often.
+inline Pass shortened(Pass pass) noexcept {
+    const uint64_t n = pass.length;
+    if (!n || pass.size <= n) return pass;
+    switch (pass.mode) {
+    case SM_NDIMAGE_REFLECT: // repeats after 2 n positions
+        if (pass.size >= 2 * n) pass.before = pass.after = n;
+        break;
+    case SM_NDIMAGE_MIRROR:
+        if (n > 1 && pass.size >= 2 * n - 2) pass.before = pass.after = n - 1;
+        break;
+    case SM_NDIMAGE_WRAP:
+        pass.before = n / 2, pass.after = n - 1 - n / 2;
+        break;
+    default: // one value beyond each end, the constant or the last sample
+        pass.before = std::min(pass.before, n), pass.after = std::min(pass.after, n);
+    }
+    pass.size = pass.before + pass.after + 1;
+    return pass;
 }
 
 // True when a 1-D min/max pass is eligible for the 2-pass van Herk GPU path

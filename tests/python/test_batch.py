@@ -87,7 +87,7 @@ def test_repeated_arrays_are_read_in_place_and_stay_ordinary(monkeypatch):
     for _ in range(3):
         np.testing.assert_array_equal(ndimage.median_filter(x, 3), want)
         time.sleep(0.02)
-    assert _adopt._seen[id(x)].handle is not None
+    assert _adopt._seen[id(x)].handles
     x[100:200] = 7          # written in place: the next call must see it
     np.testing.assert_array_equal(ndimage.median_filter(x, 3), ndimage.median_filter(x.copy(), 3))
     np.testing.assert_array_equal(ndimage.median_filter(x[5:], 3), ndimage.median_filter(x[5:].copy(), 3))

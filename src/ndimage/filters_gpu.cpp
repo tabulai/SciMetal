@@ -527,8 +527,8 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
         encode_cast(*batches.back());
     } else if (banded) {
         uint64_t done = 0;
-        single[0] = array::load_single_banded(
-            context, input, plan.shape, &report, /*raw_bool=*/true, rows, bands,
+        array::load_single_banded(
+            context, input, plan.shape, single[0], &report, /*raw_bool=*/true, rows, bands,
             [&](const sm_buffer* source, uint64_t loaded) {
                 const uint64_t end = loaded == rows ? rows : (loaded - std::min(loaded, reach)) / row_step * row_step;
                 if (end <= done) return;

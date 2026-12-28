@@ -274,21 +274,21 @@ private:
     // thread or another, whenever the first `rows` of its `total` rows are
     // there; each batch is committed at once.
     template <class Encode>
-    BufferPtr load(const sm_array& input, const array::Shape& shape, array::ConvertReport& report, int64_t total,
-                   uint32_t bands, Encode&& encode) {
+    void load(BufferPtr& buffer, const sm_array& input, const array::Shape& shape, array::ConvertReport& report, int64_t total,
+              uint32_t bands, Encode&& encode) {
         if (bands > 1 && shape.elements >= min_banded_elements && total >= 512) {
-            return array::load_single_banded(context_, input, shape, &report, false, static_cast<uint64_t>(total), bands,
-                                             [&](const sm_buffer* source, uint64_t rows) {
+            array::load_single_banded(context_, input, shape, buffer, &report, false, static_cast<uint64_t>(total), bands,
+                                      [&](const sm_buffer* source, uint64_t rows) {
                 gpu::Batch& batch = new_batch();
                 encode(batch, gpu::bind(source, context_), static_cast<int64_t>(rows));
                 batch.commit();
             });
+            return;
         }
-        BufferPtr buffer = array::load_single(context_, input, shape, &report);
+        buffer = array::load_single(context_, input, shape, &report);
         gpu::Batch& batch = new_batch();
         encode(batch, bind(buffer), total);
         batch.commit();
-        return buffer;
     }
     void load_second() { second_ = array::load_single(context_, *p_.in2, p_.s2, &report2_); }
     // Both inputs on all lanes; first_ready() runs as soon as in1 is complete.
@@ -367,7 +367,7 @@ private:
         if (p_.reverse_out || !cut.overlap() || axis.n1 < block + first || inside_end - inside_begin < 4 * lanes)
             inside_begin = inside_end = 0;
         int64_t done = 0;
-        first_ = load(*p_.in1, p_.s1, report1_, axis.n1, 4, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+        load(first_, *p_.in1, p_.s1, report1_, axis.n1, 4, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
             if (batches_.size() == 1) {
                 SMFusedLineParams kernel{};
                 std::memcpy(kernel.edge_in, params.edge_in, sizeof(kernel.edge_in));
@@ -590,7 +590,7 @@ private:
         };
         if (p_.s2.elements * 4 <= p_.s1.elements) { // the second input is there at once
             load_second();
-            first_ = load(*p_.in1, p_.s1, report1_, rows.n1, 2, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+            load(first_, *p_.in1, p_.s1, report1_, rows.n1, 2, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
                 if (batches_.size() == 1) encode_second(batch, bind(second_), 0, rows.n2);
                 advance(batch, source, loaded, true);
             });
@@ -604,11 +604,11 @@ private:
             batch.commit();
             return;
         }
-        first_ = load(*p_.in1, p_.s1, report1_, rows.n1, 2, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+        load(first_, *p_.in1, p_.s1, report1_, rows.n1, 2, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
             advance(batch, source, loaded, false);
         });
         int64_t second_done = 0;
-        second_ = load(*p_.in2, p_.s2, report2_, rows.n2, p_.reverse2 ? 1 : 2, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+        load(second_, *p_.in2, p_.s2, report2_, rows.n2, p_.reverse2 ? 1 : 2, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
             const int64_t ready = loaded == rows.n2 ? loaded : loaded / lanes_x * lanes_x;
             encode_second(batch, source, second_done, ready);
             second_done = ready;

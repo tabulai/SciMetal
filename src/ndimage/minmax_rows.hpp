@@ -3,6 +3,7 @@
 // the array's own type. Stages chain: the rows of one are the input of the
 // next, made as they are needed, so that the intermediate arrays of an opening
 // never leave the L2 cache.
+#include "core/lane_memory.hpp"
 #include "extreme_kernels.hpp"
 #include "filters.hpp"
 
@@ -27,22 +28,7 @@ template<class T> struct StagePlan {
     int64_t group_length = 1;
 };
 
-// Uninitialized storage that is kept between uses.
-template<class T> class Scratch {
-public:
-    T* reserve(size_t n) {
-        if (n > size_) {
-            data_.reset(new T[n]);
-            size_ = n;
-        }
-        return data_.get();
-    }
-    T* get() const noexcept { return data_.get(); }
-
-private:
-    std::unique_ptr<T[]> data_;
-    size_t size_ = 0;
-};
+template<class T> using Scratch = cpu::LaneArray<T>;
 
 // The largest extreme of `size` neighbours in few steps: each step joins up to
 // eight runs of the length reached so far, at the given distances.

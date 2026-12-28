@@ -33,8 +33,9 @@ router::Times rectangle_times(const array::Shape& shape, uint32_t dtype, const s
     for (const auto& chain : chains) {
         const bool original = std::all_of(chain.begin(), chain.end(), minmax_identity); // the input itself, as in a top-hat
         if (original) cpu += volume ? 24 : 12, gpu += volume ? 8 : 12;
-        for (const Pass& pass : chain) {
-            if (minmax_identity(pass)) continue;
+        for (const Pass& given : chain) {
+            if (minmax_identity(given)) continue;
+            const Pass pass = shortened(given);
             const double window = static_cast<double>(pass.size), most = std::min(window, 128.0);
             cpu += volume ? 7.3 + 0.24 * window : 4 + (pass.inner == 1 ? 0.045 : 0.175) * window;
             gpu += volume ? 8.5 + 0.3 * most : 4 + 0.19 * most;
@@ -49,9 +50,15 @@ router::Times rectangle_times(const array::Shape& shape, uint32_t dtype, const s
 namespace {
 // What the CPU spends on the ends of the rows, for each row that a window takes samples from:
 // next to nothing in most arrays, and nearly all of its time where rows are a few samples long.
+// Trailing axes that the window leaves alone are not rows but channels (row_layout.hpp).
 double row_ends(const array::Shape& shape, const MorphTapTable& table) {
-    if (shape.ndim < 2 || !shape.elements) return 0;
-    const uint32_t last = shape.ndim - 1;
+    if (!shape.elements) return 0;
+    uint32_t last = shape.ndim - 1;
+    const auto still = [&](uint32_t axis) {
+        return std::all_of(table.taps.begin(), table.taps.end(), [&](const MorphTap& tap) { return tap.coord[axis] == 0; });
+    };
+    while (last > 0 && still(last)) --last;
+    if (last == 0) return 0;
     double rows = 1;
     for (size_t k = 1; k < table.taps.size(); ++k)
         rows += !std::equal(table.taps[k].coord, table.taps[k].coord + last, table.taps[k - 1].coord);

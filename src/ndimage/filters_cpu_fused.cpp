@@ -647,7 +647,7 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
     st.target = static_cast<uint8_t*>(output);
     st.doubles_in = in_dtype == SM_FLOAT64;
     const bool floats = out_dtype == SM_FLOAT64 || out_dtype == SM_FLOAT32;
-    st.lines = !st.chains[0].has_down && st.chains[0].across.length < static_cast<int64_t>(short_row);
+    st.lines = st.chains.size() == 1 && !st.chains[0].has_down && st.chains[0].across.length < static_cast<int64_t>(short_row);
     st.direct = st.chains.size() == 1 && st.combine[0] == Combine::write && floats && !st.lines;
     st.stream = floats && shape.elements * st.out.size >= cpu::least_streamed;
     uint64_t work_per_element = 0;

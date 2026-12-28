@@ -55,7 +55,12 @@ typedef struct sm_fft_options {
      * or 2 (m - 1) for SM_FFT_C2R with m input points. Must be 0 when the last
      * axis is not transformed. */
     uint64_t n;
-    uint64_t reserved[2];
+    /* Threads the user asked for where host_threads is the caller's choice; 0
+     * otherwise. Double precision loses digits on the GPU: under
+     * SM_EXECUTION_AUTO it goes there only if that also pays against so many. */
+    uint32_t asked_threads;
+    uint32_t reserved32;
+    uint64_t reserved;
 } sm_fft_options;
 
 /* Transforms `input` along the listed axes. The result has the input's shape

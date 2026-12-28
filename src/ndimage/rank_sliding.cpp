@@ -9,6 +9,7 @@
 // by radix: the sorted samples are dealt out to their blocks in order.
 // Windows with NaNs, and zeros where the window has a -0.0, whose results
 // depend on SciPy's order of comparisons, are recomputed one at a time.
+#include "core/lane_memory.hpp"
 #include "filters.hpp"
 #include "morphology.hpp"
 #include "rank_select.hpp"
@@ -54,7 +55,7 @@ struct Packed {
 // Radix sort of entries by their keys, 11 bits per pass.
 template<class Entry> class Sorter {
 public:
-    explicit Sorter(size_t most) : from_(new Entry[most]), to_(new Entry[most]), counts_(buckets * 6) {}
+    explicit Sorter(size_t most) : from_(most), to_(most), counts_(buckets * 6) {}
     Entry* entries() noexcept { return from_.get(); }
 
     // `varying`: the bits in which any two keys differ.
@@ -90,7 +91,7 @@ private:
             Entry* const to = to_.get();
             const int shift = low + p * digit;
             for (size_t i = 0; i < n; ++i) to[start[(from[i].sort() & mask) >> shift & (buckets - 1)]++] = from[i];
-            from_.swap(to_);
+            std::swap(from_, to_);
         }
     }
     // Insertion sort of an almost sorted sequence; false if it takes too many moves.
@@ -109,7 +110,7 @@ private:
         return true;
     }
 
-    std::unique_ptr<Entry[]> from_, to_;
+    cpu::LaneArray<Entry> from_, to_;
     std::vector<uint32_t> counts_;
 };
 
@@ -118,7 +119,7 @@ template<class T> class Slider {
 public:
     // At most `most` samples in all lines of a run.
     Slider(size_t width, size_t rank, size_t most)
-        : width_(width), rank_(rank), sorter_(most), samples_(new T[most]), nodes_(most + 2 * (most / width) + 2),
+        : width_(width), rank_(rank), sorter_(most), samples_(most), nodes_(most + 2 * (most / width) + 2),
           window_(width) {}
 
     // The samples of a line, which has outputs + width - 1 of them.
@@ -242,7 +243,7 @@ private:
 
     size_t width_, rank_, lines_ = 0, outputs_ = 0;
     Sorter<std::conditional_t<sizeof(T) == 8, Wide, Packed>> sorter_;
-    std::unique_ptr<T[]> samples_;
+    cpu::LaneArray<T> samples_;
     std::vector<Node> nodes_;
     std::vector<double> window_;
 };
@@ -272,8 +273,8 @@ template<class In> void filter(const RankPlan& plan, uint32_t axis, const void* 
         bool fresh;
         if (!shares.next(lane, 1, task, end, fresh)) return;
         Slider<T> slider(width, plan.rank, together * (outputs + width - 1));
-        const std::unique_ptr<T[]> results(new T[together * outputs]);
-        do {
+        const cpu::LaneArray<T> results(together * outputs);
+        do for (; task < end; ++task) {
             const uint64_t first_line = task / parts * together, count = std::min(together, lines - first_line);
             const int64_t from = static_cast<int64_t>(task % parts * outputs);
             const uint64_t n = std::min(outputs, length - static_cast<uint64_t>(from));

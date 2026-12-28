@@ -53,6 +53,9 @@ struct CacheEntry {
 // evidently being kept rather than released, spares are prepared in advance.
 constexpr uint64_t spare_min_capacity = uint64_t{1} << 20;
 constexpr uint32_t max_spares = 2;
+// Each spare adds to the storage in circulation, so none are made while much of it lies
+// idle: with arrays of ever new sizes they would pile up.
+constexpr uint64_t most_idle(uint64_t capacity) { return std::max(5 * capacity, uint64_t{256} << 20); }
 struct Demand {
     uint32_t misses = 0;    // recent checkouts that found nothing idle
     uint32_t spares = 0;    // in the cache or being prepared
@@ -92,6 +95,7 @@ struct State {
     std::list<CacheEntry> cache;
     std::multimap<uint64_t, std::list<CacheEntry>::iterator> cache_index;
     std::map<uint64_t, Demand> demand; // by capacity
+    uint64_t preparing = 0; // bytes of the spares on their way, part of `pending`
     std::condition_variable spare_ready;
     std::vector<std::shared_ptr<ArenaSlab>> active_slabs;
     std::vector<std::shared_ptr<ArenaSlab>> idle_slabs;
@@ -638,11 +642,12 @@ void prepare_spares(const std::shared_ptr<State>& state, uint64_t capacity) {
     static const bool enabled = [] { const char* v = std::getenv("SCIMETAL_SPARES"); return !v || std::atoi(v) != 0; }();
     Demand& demand = state->demand[capacity];
     while (enabled && demand.spares < max_spares && state->open && state->cached <= state->cache_limit &&
+           state->cached + state->preparing + capacity <= most_idle(capacity) &&
            capacity <= state->cache_limit - state->cached && state->total() <= state->limit / 2 &&
            capacity <= state->limit / 2 - state->total()) {
         struct Task { std::shared_ptr<State> state; uint64_t capacity; };
         auto task = std::make_unique<Task>(Task{state, capacity});
-        state->pending += capacity;
+        state->pending += capacity, state->preparing += capacity;
         ++demand.spares, ++demand.preparing;
         dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), task.release(), [](void* context) {
             const std::unique_ptr<Task> task(static_cast<Task*>(context));
@@ -652,7 +657,7 @@ void prepare_spares(const std::shared_ptr<State>& state, uint64_t capacity) {
             try { item.raw = allocate_ready_metal(task->capacity); } catch (...) {}
             std::lock_guard lock(state.mutex);
             Demand& demand = state.demand[task->capacity];
-            state.pending -= task->capacity;
+            state.pending -= task->capacity, state.preparing -= task->capacity;
             --demand.preparing;
             bool kept = false;
             if (item.raw.metal && state.open) {
@@ -798,7 +803,7 @@ BufferPtr allocate_reserved(sm_context* context, Reservation& reservation, uint6
             held.bytes = matched;
             if (spare) {
                 --state.demand[matched].spares;
-                prepare_spares(context->state, matched);
+                if (matched == capacity) prepare_spares(context->state, matched);
             }
         } else if (large) {
             Demand& demand = state.demand[capacity];

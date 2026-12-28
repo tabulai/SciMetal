@@ -34,7 +34,8 @@ struct Problem {
 // broadcast, one real and one complex input, or more than 2^30 values in a row.
 std::optional<Problem> describe(const sm_array& in1, const sm_array& in2, const FftConvPlan& plan);
 // Whether single precision holds every value on the way if these are the
-// largest magnitudes of the two inputs, all of whose values are finite.
+// largest magnitudes of the two inputs, all of whose values are finite. 0
+// stands for an input of zeros, not of values that single precision loses.
 bool in_range(const Problem& problem, double peak1, double peak2);
 
 int64_t ceil_div(int64_t a, int64_t b);

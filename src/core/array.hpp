@@ -54,15 +54,16 @@ struct ConvertReport;
 // growing n up to `rows`. Calls come one at a time but on any lane, while the
 // other lanes go on converting, so `ready` should only encode and commit.
 // By the time it hears of a row, `nonfinite` is set if there was a NaN or an
-// infinity up to that row.
-BufferPtr load_single_banded(sm_context*, const sm_array&, const Shape&, ConvertReport*, bool raw_bool, uint64_t rows,
-                             uint32_t bands, const std::function<void(const sm_buffer*, uint64_t)>& ready,
-                             std::atomic<bool>* nonfinite = nullptr);
+// infinity up to that row. The buffer goes into `target` before the first call:
+// the GPU may still be reading it when a later one throws.
+void load_single_banded(sm_context*, const sm_array&, const Shape&, BufferPtr& target, ConvertReport*, bool raw_bool, uint64_t rows,
+                        uint32_t bands, const std::function<void(const sm_buffer*, uint64_t)>& ready,
+                        std::atomic<bool>* nonfinite = nullptr);
 // The same for integers that stay integers: `dtype` is the array's own (SM_UINT8
 // for bool, copied as its bytes), or 32 bits for a 64-bit array, where
 // report->inexact_int tells that some value did not fit.
-BufferPtr load_integer_banded(sm_context*, const sm_array&, const Shape&, uint32_t dtype, ConvertReport*, uint64_t rows,
-                              uint32_t bands, const std::function<void(const sm_buffer*, uint64_t)>& ready);
+void load_integer_banded(sm_context*, const sm_array&, const Shape&, BufferPtr& target, uint32_t dtype, ConvertReport*, uint64_t rows,
+                         uint32_t bands, const std::function<void(const sm_buffer*, uint64_t)>& ready);
 
 struct ConvertReport {
     bool overflowed = false;     // finite double magnitude >= 0x1.ffffffp127 (rounded to +-inf in float32)

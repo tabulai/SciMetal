@@ -105,8 +105,9 @@ bool folds_once(const Pass& pass) {
 
 // Appends the passes of one chain as stages from the input to `destination`,
 // the last one storing `combine` with its operands. False if they do not fit.
-bool append_chain(TileProgram& program, const std::vector<Pass>& passes, uint32_t combine, uint32_t operand_a,
+bool append_chain(TileProgram& program, std::vector<Pass> passes, uint32_t combine, uint32_t operand_a,
                   uint32_t operand_b, uint32_t destination) {
+    for (Pass& pass : passes) pass = shortened(pass);
     std::vector<TileStage> stages;
     for (size_t i = 0; i < passes.size(); ++i) {
         const Pass& pass = passes[i];
@@ -604,11 +605,11 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
         }
     } else if (native) {
         const bool narrowed = array::dtype_size(input.dtype) > width;
-        buffers[input_slot] = array::load_integer_banded(context, input, program.shape, program.element,
-                                                         narrowed ? &report : nullptr, rows, bands, loaded_rows);
+        array::load_integer_banded(context, input, program.shape, buffers[input_slot], program.element,
+                                   narrowed ? &report : nullptr, rows, bands, loaded_rows);
     } else if (banded) {
-        buffers[input_slot] = array::load_single_banded(context, input, program.shape, &report, /*raw_bool=*/true, rows, bands,
-                                                        loaded_rows, &nonfinite_loaded);
+        array::load_single_banded(context, input, program.shape, buffers[input_slot], &report, /*raw_bool=*/true, rows, bands,
+                                  loaded_rows, &nonfinite_loaded);
     } else {
         buffers[input_slot] = array::load_single(context, input, program.shape, &report, /*raw_bool=*/true);
     }

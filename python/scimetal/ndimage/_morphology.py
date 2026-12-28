@@ -339,8 +339,8 @@ def _route_rank_1d(array, out_dtype, width: int, rank: int, mode: int, cval: flo
 
     if _constant_rank_1d(array, out_dtype, width, mode, cval):
         return True
-    if width <= 15:
-        return False
+    if width <= 15 or array.dtype != out_dtype:
+        return False    # SciPy 1.18.1 stores results of the input's type in an output of any other
     if array.dtype == out_dtype and width <= _LONGEST_SLIDING_RANK:
         # The native CPU engine, for windows of any length. SciPy's own 1-D
         # algorithm orders NaNs and zeros of both signs in ways only it reproduces.
@@ -414,8 +414,12 @@ def _constant_rank_1d(array, out_dtype, width, mode, cval):
 
 def _rank_common(function: str, input, rank_arg, size, footprint, output, mode, cval, origin, operation: str, axes):
     warn_ignored = (size is not None) and (footprint is not None)
-    array = _input(input, **_rank_cost(size, footprint, np.ndim(input)))
+    # SciPy's own 1-D filter must not get an output of another type: it writes past the end of a narrower one.
+    converting = output is not None and np.ndim(input) == 1
+    array = _input(input, shortest_line=0) if converting else _input(input, **_rank_cost(size, footprint, np.ndim(input)))
     target, out_dtype = _output(output, array)
+    if converting and out_dtype == array.dtype:
+        array = _input(input, **_rank_cost(size, footprint, np.ndim(input)))
     axes_t = _axes(axes, array.ndim, allow_negative_scalar=False)
     num_axes = len(axes_t)
 

@@ -17,23 +17,27 @@ namespace sm::detail::parallel {
 
 class Shares {
 public:
-    // At most 2^32 - 1 items. Ranges shorter than `worthwhile` are not divided.
-    Shares(uint64_t items, unsigned lanes, uint64_t worthwhile) noexcept
-        : lanes_(std::max(lanes, 1u)), worthwhile_(std::max<uint64_t>(worthwhile, 2)) {
+    // Ranges shorter than `worthwhile` are not divided.
+    Shares(uint64_t items, unsigned lanes, uint64_t worthwhile) noexcept : items_(items), lanes_(std::max(lanes, 1u)) {
+        while (items >> shift_ >= UINT32_MAX) ++shift_;
+        worthwhile_ = std::max<uint64_t>(worthwhile >> shift_, 2);
+        const uint64_t groups = (items + (uint64_t{1} << shift_) - 1) >> shift_;
         for (unsigned i = 0; i < lanes_; ++i)
-            ranges_[i].span.store(pack(items * i / lanes_, items * (i + 1) / lanes_), std::memory_order_relaxed);
+            ranges_[i].span.store(pack(groups * i / lanes_, groups * (i + 1) / lanes_), std::memory_order_relaxed);
     }
-    // The next up to `most` items for a lane; `fresh` tells that they do not
-    // follow the previous ones. False once nothing is left to take.
+    // The next items for a lane, up to `most` or one group; `fresh` tells that they
+    // do not follow the previous ones. False once nothing is left to take.
     bool next(unsigned lane, uint64_t most, uint64_t& begin, uint64_t& end, bool& fresh) noexcept {
         fresh = !std::exchange(ranges_[lane].started, true);
+        const uint64_t step = std::max<uint64_t>(most >> shift_, 1);
         for (;;) {
             std::atomic<uint64_t>& own = ranges_[lane].span;
             uint64_t span = own.load(std::memory_order_relaxed);
             while (first(span) < last(span)) {
-                begin = first(span);
-                end = std::min(begin + most, last(span));
-                if (own.compare_exchange_weak(span, pack(end, last(span)), std::memory_order_relaxed)) return true;
+                const uint64_t from = first(span), to = std::min(from + step, last(span));
+                begin = from << shift_;
+                end = std::min(to << shift_, items_);
+                if (own.compare_exchange_weak(span, pack(to, last(span)), std::memory_order_relaxed)) return true;
             }
             if (!take(lane)) return false;
             fresh = true;
@@ -66,7 +70,8 @@ private:
         bool started = false;  // read and written by its lane only
     };
     Range ranges_[max_lanes];
-    unsigned lanes_;
+    uint64_t items_;
+    unsigned lanes_, shift_ = 0;  // ranges count groups of 2^shift_ items, since each end has 32 bits
     uint64_t worthwhile_;
 };
 

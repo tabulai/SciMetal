@@ -156,10 +156,12 @@ def _length(value):
 
 def _transform(x, kind, norm, axes, n, threads, function):
     # The router weighs the GPU against SciPy on the threads it would get.
+    asked = 0
     if not threads:
+        asked = 1
         threads = 1 if _config.get_precision() == "strict" else _useful_threads(x, kind)
     try:
-        return _native_fft.transform(x, _native_fft.options(kind, norm, axes, n, threads), function)
+        return _native_fft.transform(x, _native_fft.options(kind, norm, axes, n, threads, asked), function)
     except Declined:
         raise
     except NotAccelerated as why:

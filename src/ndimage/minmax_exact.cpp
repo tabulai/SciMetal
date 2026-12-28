@@ -81,7 +81,7 @@ template<class T, bool Max> void follow_down(const Pass& pass, const T* in, T* o
         int64_t lines = 0;
         uint64_t item = 0, end = 0;
         bool fresh = false;
-        while (shares.next(lane, 1, item, end, fresh)) {
+        while (shares.next(lane, 1, item, end, fresh)) for (; item < end; ++item) {
             const int64_t s = static_cast<int64_t>(item) % strips, n = s == strips - 1 ? width - s * strip : strip;
             const int64_t first = static_cast<int64_t>(item) / strips * length * width + s * strip;
             if (n != lines) heads = std::make_unique<Heads<T, Max>>(static_cast<int64_t>(pass.size), static_cast<size_t>(n)), lines = n;
@@ -159,7 +159,7 @@ template<class T, bool Max> void follow_along(const Pass& pass, const T* in, T* 
         std::vector<T> fill(static_cast<size_t>(pitch), static_cast<T>(pass.cval)), some(sign ? static_cast<size_t>(batch * width) : 0);
         uint64_t item = 0, end = 0;
         bool fresh = false;
-        while (shares.next(lane, 1, item, end, fresh)) {
+        while (shares.next(lane, 1, item, end, fresh)) for (; item < end; ++item) {
             const int64_t first = static_cast<int64_t>(item) * batch, count = std::min(batch, rows - first);
             const T* const x = in + first * width;
             T* const target = out + first * width;
@@ -304,7 +304,7 @@ template<class T> void run_along(const Pass& pass, bool is_max, const T* in, T* 
         int64_t current = -1;
         uint64_t item = 0, end = 0;
         bool fresh = false;
-        while (shares.next(lane, 1, item, end, fresh)) {
+        while (shares.next(lane, 1, item, end, fresh)) for (; item < end; ++item) {
             const int64_t r = static_cast<int64_t>(item) / strips, left = static_cast<int64_t>(item) % strips * strip, n = std::min(strip, all - left);
             const T* const x = in + r * width;
             T* const target = out + r * width + left;

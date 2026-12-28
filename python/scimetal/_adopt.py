@@ -28,7 +28,7 @@ ENABLED = os.environ.get("SCIMETAL_ADOPT", "0") == "1"
 
 
 class _Seen:
-    __slots__ = ("owner", "data", "nbytes", "uses", "handle")
+    __slots__ = ("owner", "data", "nbytes", "uses", "handles")
 
 
 _seen: dict[int, _Seen] = {}
@@ -38,12 +38,15 @@ _worker: threading.Thread | None = None
 
 def _forget(key: int) -> None:
     seen = _seen.pop(key, None)
-    if seen is not None and seen.handle is not None:
-        _release(seen.handle)
-        seen.handle = None
+    if seen is not None:
+        _release(seen)
 
 
-def _release(handle) -> None:
+def _release(seen: _Seen) -> None:
+    try:
+        handle = seen.handles.pop()     # one of the threads that come here at a time gets it
+    except IndexError:
+        return
     # Looked up rather than imported: arrays also die while the interpreter
     # shuts down, and then the process gives the mapping back anyway.
     native = sys.modules.get("scimetal._native") if sys.modules else None
@@ -61,10 +64,9 @@ def _adopt_forever() -> None:
         except Exception:
             status = -1
         if status == 0:
-            seen.handle = handle
+            seen.handles.append(handle)
             if _seen.get(key) is not seen:      # pushed out meanwhile
-                _release(handle)
-                seen.handle = None
+                _release(seen)
         # Last: this may be the final reference, and then `_forget` runs here.
         del owner, seen
 
@@ -84,7 +86,7 @@ def note(array: np.ndarray, data: int) -> None:
             _forget(next(iter(_seen)))
         seen = _Seen()
         seen.owner = weakref.ref(owner, lambda _, key=key: _forget(key))
-        seen.data, seen.nbytes, seen.uses, seen.handle = owner.__array_interface__["data"][0], owner.nbytes, 1, None
+        seen.data, seen.nbytes, seen.uses, seen.handles = owner.__array_interface__["data"][0], owner.nbytes, 1, []
         _seen[key] = seen
         return
     seen.uses += 1

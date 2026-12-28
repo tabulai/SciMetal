@@ -472,7 +472,7 @@ void test_routing_and_errors() {
         options.abi_version = 2;
         CHECK(sm_fft_transform(context, &array, &options, &route, &result, nullptr) == SM_EINVAL);
         options.abi_version = SM_FFT_ABI_VERSION;
-        options.reserved[1] = 1;
+        options.reserved = 1;
         CHECK(sm_fft_transform(context, &array, &options, &route, &result, nullptr) == SM_EINVAL);
         CHECK(result.buffer == nullptr);
     }

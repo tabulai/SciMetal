@@ -5,6 +5,7 @@
 // Results of windows with NaNs or zeros of both signs depend on SciPy's order of
 // comparisons: these are recomputed, in bulk where all samples of a window compare
 // alike, as in masked images, and else one window at a time.
+#include "core/lane_memory.hpp"
 #include "morphology.hpp"
 #include "rank_machine.hpp"
 #include "rank_select.hpp"
@@ -115,14 +116,17 @@ public:
           pointers_(sources_ * phases_), window_(plan.taps.taps.size()), samples_of_(window_.size()), alike_(machine_.tiles()) {
         const size_t tiles = segment / phases_ + 1 + static_cast<size_t>(program.reach) + 2 * vector;
         stride_ = (tiles * sizeof(T) + 127) / 128 * 128 / sizeof(T);
-        samples_.reset(new T[stride_ * phases_ * slots_.size() + 128 / sizeof(T)]);
+        samples_.reserve(stride_ * phases_ * slots_.size() + 128 / sizeof(T));
         const size_t chunk = machine_.tiles() * phases_;
-        buffer_.reset(new T[chunk * channels_ * taps_.size()]);
+        buffer_.reserve(chunk * channels_ * taps_.size());
         if (channels_ > 1) {
-            gathered_.reset(new In[stride_ * phases_]);
-            pixels_.reset(new In[chunk * channels_]);
+            gathered_.reserve(stride_ * phases_);
+            pixels_.reserve(chunk * channels_);
         }
     }
+
+    // Pays for the samples selected since the last payment.
+    void settle() noexcept { budget_.pay(std::exchange(spent_, 0)); }
 
     // Output rows r .. r + program.rows - 1, which lie in one plane if they exist, pixels x .. x + n - 1.
     // Incomplete if the budget is exceeded.
@@ -393,9 +397,6 @@ private:
         }
     }
 
-    struct Release {
-        template<class V> void operator()(V* p) const noexcept { delete[] p; }
-    };
     const RankPlan& plan_;
     Budget& budget_;
     const RowLayout& rows_;
@@ -415,8 +416,8 @@ private:
     std::vector<Mark> alike_;           // per window
     size_t among_alike_[2] = {SIZE_MAX, SIZE_MAX};
     uint64_t spent_ = 0;
-    std::unique_ptr<T[], Release> samples_, buffer_;
-    std::unique_ptr<In[], Release> gathered_, pixels_;
+    cpu::LaneArray<T> samples_, buffer_;
+    cpu::LaneArray<In> gathered_, pixels_;
     uint64_t clock_ = 0;
 };
 
@@ -456,6 +457,7 @@ template<class In> bool filter(const RankPlan& plan, const Layout& layout, const
                 lane.run(plane * all.height + static_cast<int64_t>(group) * rows, static_cast<int64_t>(x), std::min(segment, width - x), output);
             }
         } while (!budget.exceeded() && shares.next(index, most, begin, end, fresh));
+        lane.settle();
     });
     return !budget.exceeded();
 }

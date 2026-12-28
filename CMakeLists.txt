@@ -25,7 +25,7 @@ set(SM_METAL_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/metal-cpp"
 # `mscore_test` to exercise `sm::detail::*` directly.
 add_library(mscore_obj OBJECT
   src/runtime/storage.cpp src/core/array.cpp src/core/router.cpp src/core/dense_correlate.cpp
-  src/core/dense_correlate_blocks.cpp src/core/cpu_tiles.cpp)
+  src/core/dense_correlate_blocks.cpp src/core/cpu_tiles.cpp src/core/lane_memory.cpp)
 set_target_properties(mscore_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(mscore_obj PUBLIC include)
 target_include_directories(mscore_obj PRIVATE src)

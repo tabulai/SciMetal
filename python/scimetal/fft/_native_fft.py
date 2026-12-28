@@ -18,7 +18,8 @@ class Options(ctypes.Structure):
                 ("kind", ctypes.c_uint32), ("norm", ctypes.c_uint32),
                 ("axis_count", ctypes.c_uint32), ("axes", ctypes.c_uint32 * _native.SM_MAX_NDIM),
                 ("host_threads", ctypes.c_uint32), ("n", ctypes.c_uint64),
-                ("reserved", ctypes.c_uint64 * 2)]
+                ("asked_threads", ctypes.c_uint32), ("reserved32", ctypes.c_uint32),
+                ("reserved", ctypes.c_uint64)]
 
 
 class PlanInfo(ctypes.Structure):
@@ -64,10 +65,10 @@ def auto_min_points() -> int:
     return _auto_min_points
 
 
-def options(kind: int, norm: int, axes, n: int = 0, host_threads: int = 1) -> Options:
+def options(kind: int, norm: int, axes, n: int = 0, host_threads: int = 1, asked_threads: int = 0) -> Options:
     threads = max(1, min(int(host_threads), (1 << 32) - 1))
     result = Options(struct_size=ctypes.sizeof(Options), abi_version=SM_FFT_ABI_VERSION, kind=kind,
-                     norm=norm, axis_count=len(axes), host_threads=threads, n=n)
+                     norm=norm, axis_count=len(axes), host_threads=threads, n=n, asked_threads=asked_threads)
     for index, axis in enumerate(axes):
         result.axes[index] = axis
     return result

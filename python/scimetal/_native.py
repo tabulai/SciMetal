@@ -358,10 +358,21 @@ def _disown() -> None:
     _context_state = (0, -1)
 
 
-def _warm_up() -> None:
-    """Start Metal while the program is still loading its data: on first use it takes 50 to 100 ms."""
-    if os.environ.get("SCIMETAL_WARM_UP", "1") == "0":
+_warm = False
+
+
+def warm_up() -> None:
+    """Start Metal in the background, while the program is still loading its data.
+
+    Otherwise the first call does it, which takes 50 to 100 ms. SCIMETAL_WARM_UP=1
+    has the import do the same. It is not the default because of programs that fork:
+    a process that has used Metal, and Accelerate with it, leaves its children
+    without either, so that even NumPy's linear algebra may crash in them.
+    """
+    global _warm
+    if _warm:
         return
+    _warm = True
     try:
         lib = library()
         lib.sm_warm_up.restype = lib.sm_warm_up_finish.restype = None
@@ -372,4 +383,5 @@ def _warm_up() -> None:
     os.register_at_fork(after_in_child=_disown)
 
 
-_warm_up()
+if os.environ.get("SCIMETAL_WARM_UP", "0") == "1":
+    warm_up()

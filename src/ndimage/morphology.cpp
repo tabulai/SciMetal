@@ -7,6 +7,8 @@
 #include "sm/detail/parallel.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -215,17 +217,36 @@ static router::Decision decide(sm_context* context, const sm_route_options& rout
 }
 
 #if defined(SM_ENABLE_METAL)
+// Whether zeros of both signs may meet in a window: engines pick either.
+bool has_both_zeros(const float* samples, uint64_t elements, uint32_t mode, double cval) {
+    std::atomic<uint32_t> seen{mode != SM_NDIMAGE_CONSTANT || static_cast<float>(cval) != 0 ? 0u : std::signbit(cval) ? 2u : 1u};
+    parallel::parallel_for(elements, uint64_t{1} << 16, [&](unsigned, uint64_t begin, uint64_t end) {
+        constexpr uint64_t block = 1 << 14;
+        for (uint64_t i = begin; i < end && seen.load(std::memory_order_relaxed) != 3; i += block) {
+            uint32_t plus = 0, minus = 0;
+            for (uint64_t k = i; k < std::min(i + block, end); ++k) {
+                const uint32_t bits = std::bit_cast<uint32_t>(samples[k]);
+                plus |= bits == 0, minus |= bits == 0x80000000u;
+            }
+            if (plus | minus) seen.fetch_or(plus | minus << 1, std::memory_order_relaxed);
+        }
+    });
+    return seen.load() == 3;
+}
+
 // What the GPU will give for a call, by `run(plan, samples)` of a CPU engine. Null for
-// arrays that the GPU may treat in another way: it orders NaNs differently, and declines
-// samples that do not fit float32. They go to the GPU at once.
+// arrays that the GPU may treat in another way: it orders NaNs and zeros of both signs
+// differently, and declines samples that do not fit float32. They go to the GPU at once.
 template<class Plan> static BufferPtr stand_in(sm_context* context, Plan plan, const sm_array& input, auto&& run) {
     array::ConvertReport report;
     const BufferPtr samples = array::load_single(context, input, plan.shape, &report);
     if (report.has_nonfinite || report.filter_input_range_error() ||
         (plan.mode == SM_NDIMAGE_CONSTANT && !std::isfinite(static_cast<float>(plan.cval))))
         return nullptr;
+    const void* const values = mutable_data(samples.get());
+    if (has_both_zeros(static_cast<const float*>(values), plan.shape.elements, plan.mode, plan.cval)) return nullptr;
     plan.in_dtype = SM_FLOAT32;
-    return run(plan, mutable_data(samples.get()));
+    return run(plan, values);
 }
 #endif
 

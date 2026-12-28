@@ -26,13 +26,14 @@ from ._config import (device, get_device, get_precision, precision, set_device,
 from ._dispatch import NotAccelerated, PrecisionWarning, Route, explain, last_route
 from ._fallback import install_finder as _install_finder
 from ._batch import asarray, batch_map
+from ._native import warm_up
 
 __version__ = "0.1.2"
 
 _install_finder()
 
 __all__ = ["NotAccelerated", "PrecisionWarning", "Route", "accelerated", "asarray", "batch_map", "device", "explain", "get_device",
-           "get_precision", "last_route", "precision", "set_device", "set_precision", "set_small_inputs"]
+           "get_precision", "last_route", "precision", "set_device", "set_precision", "set_small_inputs", "warm_up"]
 
 
 def accelerated() -> dict[str, list[str]]:

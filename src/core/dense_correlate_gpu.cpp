@@ -102,10 +102,10 @@ array::ConvertReport small_integer_report(uint32_t dtype) {
 using Ready = std::function<void(const sm_buffer*, uint64_t)>;
 
 // array::load_single_banded for inputs the kernels read in their own type.
-BufferPtr copy_banded(sm_context* ctx, const sm_array& input, const array::Shape& shape, uint64_t rows,
-                      uint32_t bands, const Ready& ready) {
+void copy_banded(sm_context* ctx, const sm_array& input, const array::Shape& shape, BufferPtr& buffer, uint64_t rows,
+                 uint32_t bands, const Ready& ready) {
     const uint64_t bytes = shape.elements * array::dtype_size(input.dtype), row = bytes / rows;
-    BufferPtr buffer = array::allocate(ctx, bytes);
+    buffer = array::allocate(ctx, bytes);
     uint8_t* const target = mutable_data(buffer.get()); // before the first commit: afterwards it would wait for the GPU
     const auto* source = static_cast<const uint8_t*>(input.data);
     constexpr uint64_t chunk_bytes = uint64_t{1} << 18;
@@ -132,7 +132,6 @@ BufferPtr copy_banded(sm_context* ctx, const sm_array& input, const array::Shape
             }
         }
     });
-    return buffer;
 }
 
 const char* kernel_for(const StencilSpec& spec) {
@@ -299,12 +298,12 @@ BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TilePlan& pl
             next = std::max(next, end);
             batch.commit();
         };
-        source = raw ? copy_banded(ctx, input, spec.in_shape, in_rows, bands, ready)
-                     : array::load_single_banded(ctx, input, spec.in_shape, need_report ? &report : nullptr,
-                                                 /*raw_bool=*/true, in_rows, bands, ready);
+        if (raw) copy_banded(ctx, input, spec.in_shape, source, in_rows, bands, ready);
+        else array::load_single_banded(ctx, input, spec.in_shape, source, need_report ? &report : nullptr,
+                                       /*raw_bool=*/true, in_rows, bands, ready);
     } else if (in_place) {
     } else if (raw) {
-        source = copy_banded(ctx, input, spec.in_shape, in_rows, 1, [](const sm_buffer*, uint64_t) {});
+        copy_banded(ctx, input, spec.in_shape, source, in_rows, 1, [](const sm_buffer*, uint64_t) {});
     } else {
         source = array::load_single(ctx, input, spec.in_shape, need_report ? &report : nullptr, /*raw_bool=*/true);
     }

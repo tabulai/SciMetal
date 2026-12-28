@@ -20,7 +20,10 @@ def asarray(x) -> np.ndarray:
     many times. Results of SciMetal calls already are such arrays.
     """
     array = np.asarray(x)
-    return _native.astype(array, array.dtype)
+    try:
+        return _native.astype(array, array.dtype)
+    except _native.NotAccelerated:      # a type or shape that no native call takes
+        return array.copy()
 
 
 def batch_map(function, items, workers: int = 4):
@@ -31,11 +34,15 @@ def batch_map(function, items, workers: int = 4):
     ``2 * workers`` results wait to be taken. The precision and device in
     force here apply to every call.
     """
+    return _batch(function, items, workers, contextvars.copy_context())
+
+
+def _batch(function, items, workers, context):
     pending = collections.deque()
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         try:
             for item in items:
-                pending.append(pool.submit(contextvars.copy_context().run, function, item))
+                pending.append(pool.submit(context.copy().run, function, item))
                 if len(pending) >= 2 * workers:
                     yield pending.popleft().result()
             while pending:

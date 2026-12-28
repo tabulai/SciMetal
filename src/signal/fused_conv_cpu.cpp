@@ -318,13 +318,13 @@ public:
     BufferPtr run() {
         if (!reached(false)) survey(in1_, 0);
         if (!reached(true)) survey(in2_, 1);
-        if (!usable()) return {};
+        if (!usable(false)) return {};
         switch (plan_.kind) {
         case Plan::Line: line(); break;
         case Plan::Long: long_line(); break;
         case Plan::Plane: plane(); break;
         }
-        return usable() ? std::move(result_) : BufferPtr{};
+        return usable(true) ? std::move(result_) : BufferPtr{};
     }
 
 private:
@@ -351,7 +351,7 @@ private:
     }
 
     // --- range of the inputs ------------------------------------------------
-    bool usable() const { // whether the engine can take all values seen so far
+    bool usable(bool complete) const { // whether the engine can take all values seen so far
         double peak[2] = {};
         for (const Peaks& lane : peaks_)
             for (int k = 0; k < 2; ++k)
@@ -360,7 +360,24 @@ private:
                     if (!(value <= 0x1p127)) return false; // NaN or infinite
                     peak[k] = std::max(peak[k], value);
                 }
+        if (complete && ((peak[0] == 0 && vanished(in1_)) || (peak[1] == 0 && vanished(in2_)))) return false;
         return in_range(p_, peak[0], peak[1]);
+    }
+    // For an input of nothing but zeros in T: whether it held doubles too small for T.
+    bool vanished(const Input& in) const {
+        if (!in.wide || sizeof(T) == sizeof(double)) return false;
+        constexpr int64_t part = 1 << 15;
+        const int64_t total = in.rows * in.cols * (in.complex ? 2 : 1);
+        const double* const values = static_cast<const double*>(in.data);
+        std::atomic<bool> found{false};
+        run_phases<1>(threads_, {ceil_div(total, part)}, [&](int, int64_t item, unsigned) noexcept {
+            if (found.load(std::memory_order_relaxed)) return;
+            const int64_t begin = item * part, end = std::min(begin + part, total);
+            uint32_t any = 0;
+            for (int64_t i = begin; i < end; ++i) any |= values[i] != 0.0;
+            if (any) found.store(true, std::memory_order_relaxed);
+        });
+        return found.load();
     }
     // Whether each value of an input takes part in some kept value of the
     // result. The transforms leave out the others, but SciPy multiplies them

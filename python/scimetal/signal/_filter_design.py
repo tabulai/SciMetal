@@ -83,6 +83,8 @@ def savgol_filter(x, window_length, polyorder, deriv=0, delta=1.0, axis=-1,
         raise NotAccelerated("unsupported Savitzky–Golay parameters")
     if delta == 0:
         raise NotAccelerated("exceptional sample spacing uses SciPy")
+    if _config.get_precision() == "strict" and (_config.get_device() == "gpu" or window_length == 1):
+        raise NotAccelerated("strict results come from the CPU engine, or for a window of one sample from SciPy")
     # For short traces, fitting both edges accounts for most of the work.
     if mode == "interp" and x.shape[axis] < 4 * int(window_length):
         raise NotAccelerated("trace is short relative to the interpolation window")

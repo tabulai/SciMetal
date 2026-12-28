@@ -277,8 +277,6 @@ uint64_t minmax_operations(const std::vector<Pass>& passes) {
 // The router's work figure: elements x CPU operations over all passes, or 0
 // (never worth the GPU) when the GPU would have to do disproportionately more.
 uint64_t routing_work(const Plan& plan) {
-    if (native_minmax(plan.passes, plan.dtype, plan.out_dtype))
-        return plan.dtype == SM_FLOAT64 ? saturating_mul(plan.shape.elements, minmax_operations(plan.passes)) : 0;
     uint64_t operations = 0;
     for (const Pass& pass : plan.passes) operations = saturating_add(operations, cpu_operations(pass));
     const uint64_t work = saturating_mul(plan.shape.elements, operations);
@@ -295,11 +293,6 @@ uint64_t composite_tap_elements(const CompositePlan& plan) {
 
 uint64_t composite_routing_work(const CompositePlan& plan) {
     uint64_t operations = 0;
-    if (plan.chains.size() == 2 && native_minmax(plan.chains[0], plan.in_dtype, plan.out_dtype) &&
-        native_minmax(plan.chains[1], plan.in_dtype, plan.out_dtype)) {
-        operations = minmax_operations(plan.chains[0]) + minmax_operations(plan.chains[1]) + 1;
-        return plan.in_dtype == SM_FLOAT64 ? saturating_mul(plan.shape.elements, operations) : 0;
-    }
     for (const auto& chain : plan.chains) {
         for (const Pass& pass : chain) operations = saturating_add(operations, cpu_operations(pass));
     }
@@ -312,7 +305,8 @@ uint64_t composite_routing_work(const CompositePlan& plan) {
 }
 
 // The engine for a plan, by the times expected of both or, for the few plans
-// without such an estimate, by the work.
+// without such an estimate, by the work. Input that single precision cannot hold
+// loses digits on the GPU: such arrays go there only if the work is large, too.
 const std::vector<std::vector<Pass>>& chains_of(const CompositePlan& plan) { return plan.chains; }
 std::vector<std::vector<Pass>> chains_of(const Plan& plan) { return {plan.passes}; }
 router::Decision decide(sm_context* context, const auto& plan, const sm_array& input, const sm_route_options& route, uint64_t work) {
@@ -320,11 +314,19 @@ router::Decision decide(sm_context* context, const auto& plan, const sm_array& i
     if (route.execution == SM_EXECUTION_AUTO && plan.shape.elements) {
         const auto& chains = chains_of(plan);
         const uint32_t out_dtype = plan.out_dtype ? plan.out_dtype : input.dtype;
+        const bool fits_single = input.dtype == SM_FLOAT32 || array::is_small_int(input.dtype);
+        const auto native = [&](const std::vector<Pass>& chain) { return native_minmax(chain, input.dtype, plan.out_dtype); };
         if (plan_minmax_tiles(plan)) {
             router::Times times = rectangle_times(plan.shape, input.dtype, chains, is_resident(context, input, plan.shape));
             for (const auto& chain : chains)
-                if (!native_minmax(chain, input.dtype, plan.out_dtype)) times.cpu *= 2; // the engine in double precision
+                if (!native(chain)) times.cpu *= 2; // the engine in double precision
+            if (!fits_single && work < family.gpu_min_work) times.gpu = HUGE_VAL;
             return router::decide(context, times, route, input.dtype);
+        }
+        if (std::all_of(chains.begin(), chains.end(), native)) {
+            uint64_t operations = chains.size() - 1;
+            for (const auto& chain : chains) operations += minmax_operations(chain);
+            work = input.dtype == SM_FLOAT64 ? std::min(work, saturating_mul(plan.shape.elements, operations)) : 0;
         }
         const bool linear = std::all_of(chains.begin(), chains.end(), [](const std::vector<Pass>& chain) {
             return std::all_of(chain.begin(), chain.end(), [](const Pass& pass) {
@@ -338,7 +340,8 @@ router::Decision decide(sm_context* context, const auto& plan, const sm_array& i
             const LinearPlan wanted{plan.shape, input.dtype, out_dtype, chains};
             router::Times times{exact_time(wanted), HUGE_VAL};
             // Doubles gain so little from lying in device memory that they take one route wherever they lie.
-            if (times.cpu > 2 * worth_of_digits && (array::is_float(out_dtype) || work >= family.gpu_min_work)) {
+            // So do results of integer type, where a last digit may decide between two integers.
+            if (times.cpu > 2 * worth_of_digits && ((fits_single && array::is_float(out_dtype)) || work >= family.gpu_min_work)) {
                 const bool resident = input.dtype != SM_FLOAT64 && is_resident(context, input, plan.shape);
                 times.gpu = single_time(wanted, fir::lanes_cover(plan), resident) + worth_of_digits;
             }

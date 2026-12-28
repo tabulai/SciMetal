@@ -2,6 +2,7 @@
 // Runs the network programs of rank_network.hpp with NEON: every instruction
 // is one compiled loop over a chunk of tiles, reading and writing arrays that
 // stay in the L1 cache.
+#include "core/lane_memory.hpp"
 #include "order_simd.hpp"
 #include "rank_network.hpp"
 
@@ -157,9 +158,7 @@ public:
         const size_t room = (register_bytes / sizeof(T) - static_cast<size_t>(program.reach)) / vector - 1;
         const size_t cached = (size_t{88} << 10) / (16 * static_cast<size_t>(std::max(program.registers, 1)));
         tiles_ = std::min(room, std::max<size_t>(cached, 16)) * vector;
-        memory_.reset(static_cast<char*>(std::aligned_alloc(
-            128, (register_bytes * static_cast<size_t>(program.registers) + 127) / 128 * 128)));
-        if (!memory_) throw std::bad_alloc();
+        memory_.reserve(register_bytes * static_cast<size_t>(program.registers));
         for (size_t i = 0; i < program.operands.size(); ++i) {
             const Operand& x = program.operands[i];
             if (x.value < 0) inputs_.push_back(static_cast<uint32_t>(i));
@@ -189,14 +188,11 @@ private:
     T* locate(const Operand& x) const noexcept {
         return reinterpret_cast<T*>(memory_.get() + register_bytes * static_cast<size_t>(x.value)) + x.shift;
     }
-    struct Free {
-        void operator()(char* p) const noexcept { std::free(p); }
-    };
     const Program& program_;
     std::vector<T*> pointers_;
     std::vector<uint32_t> inputs_;
     std::vector<Step<T>> steps_;
-    std::unique_ptr<char, Free> memory_;
+    cpu::LaneArray<char> memory_;
     const T* const* sources_ = nullptr;
     size_t tiles_ = 0;
 };

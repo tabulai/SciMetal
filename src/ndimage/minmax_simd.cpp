@@ -274,7 +274,6 @@ std::vector<Piece> split(const std::vector<Pass>& passes, const View& main) {
 
 bool supported(const std::vector<Pass>& passes) {
     return std::all_of(passes.begin(), passes.end(), [](const Pass& pass) {
-        // Windows far longer than the line reduce to its extreme, which the exact passes detect.
         return (pass.kind == SM_NDIMAGE_MINIMUM || pass.kind == SM_NDIMAGE_MAXIMUM) &&
                pass.size <= 4096 && pass.size <= 2 * pass.length + 1 && pass.length > 1;
     });
@@ -332,6 +331,7 @@ bool run(sm_context* context, const array::Shape& shape, uint32_t dtype, const s
     std::vector<std::vector<Pass>> chains = all;
     for (size_t c = 0; c < chains.size(); ++c) {
         std::erase_if(chains[c], minmax_identity);
+        for (Pass& pass : chains[c]) pass = shortened(pass);
         if (chains[c].empty() && !all[c].empty() && (dtype == SM_INT64 || dtype == SM_UINT64)) return false;
         if (!supported(chains[c])) return false;
     }

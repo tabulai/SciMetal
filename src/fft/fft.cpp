@@ -47,7 +47,9 @@ namespace {
 //           two to four times that per point.
 //
 // Strict precision has its rule from before the streamed engine: the time that
-// the GPU saves over the older engine's cost must come to its fixed cost.
+// the GPU saves over the older engine's cost must come to its fixed cost, against
+// the threads that the user asked for. Double precision loses digits on the GPU,
+// so it has to pass that rule as well.
 constexpr double device_fixed_ns = 300e3;
 constexpr double device_ns_per_point = 0.35;
 constexpr double device_ns_per_point_double = 1.0;
@@ -83,13 +85,14 @@ struct Call {
     double scale = 1.0;              // SciPy's normalisation for the whole call
     double points = 0.0, host_ns = 0.0; // for the router: rows times n, and what they take SciPy on one thread
     double host_threads = 1.0;
+    double asked_threads = 1.0;
 };
 
 Call parse(uint32_t dtype, const array::Shape& shape, const sm_fft_options* options) {
     if (!options) throw Error(SM_EINVAL, "null FFT options");
     if (options->struct_size != sizeof(sm_fft_options) || options->abi_version != SM_FFT_ABI_VERSION)
         throw Error(SM_EINVAL, "FFT options size or ABI version mismatch");
-    if (options->reserved[0] || options->reserved[1]) throw Error(SM_EINVAL, "FFT options reserved fields must be zero");
+    if (options->reserved32 || options->reserved) throw Error(SM_EINVAL, "FFT options reserved fields must be zero");
     if (options->norm > SM_FFT_NORM_FORWARD) throw Error(SM_EINVAL, "unknown FFT normalisation");
     if (options->axis_count < 1 || options->axis_count > shape.ndim)
         throw Error(SM_EINVAL, "an FFT transforms between one and all of the input's axes");
@@ -176,6 +179,7 @@ Call parse(uint32_t dtype, const array::Shape& shape, const sm_fft_options* opti
     call.points = points;
     call.host_ns = host_ns;
     call.host_threads = static_cast<double>(std::max<uint32_t>(options->host_threads, 1));
+    call.asked_threads = options->asked_threads ? static_cast<double>(options->asked_threads) : call.host_threads;
     return call;
 }
 
@@ -835,10 +839,11 @@ router::Decision route(sm_context* context, const Call& call, const sm_route_opt
     const auto by_time = [&] { return router::decide(context, expected_times(call, call.host_threads), options, call.in_dtype); };
     const auto by_saving = [&] {
         const double device = call.points * (array::is_double(call.in_dtype) ? device_ns_per_point_double : device_ns_per_point);
-        const double saved = std::clamp(call.host_ns / call.host_threads - required_advantage * device, 0.0, 1.8e19);
+        const double saved = std::clamp(call.host_ns / call.asked_threads - required_advantage * device, 0.0, 1.8e19);
         return router::decide(context, family, options, call.in_dtype, static_cast<uint64_t>(saved));
     };
-    const router::Decision decision = options.precision == SM_PRECISION_STRICT ? by_saving() : by_time();
+    router::Decision decision = options.precision == SM_PRECISION_STRICT ? by_saving() : by_time();
+    if (decision.engine == SM_EXECUTION_GPU && options.precision != SM_PRECISION_STRICT && array::is_double(call.in_dtype)) decision = by_saving();
     if (decision.engine != SM_EXECUTION_GPU) {
         if (options.execution == SM_EXECUTION_CPU)
             throw Error(SM_ENOTSUP, "there is no native CPU FFT; SciPy's is used");
