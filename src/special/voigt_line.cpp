@@ -198,7 +198,7 @@ void VoigtLine::build_table(double y, double amplitude, uint32_t n) noexcept {
         double cubic[4 * split] = {};
         for (uint32_t m = 0; m < terms; ++m)
             for (uint32_t j = 0; j < 4 * split; ++j) cubic[j] = fma(c[m][k], refine.map[m][j], cubic[j]);
-        for (uint32_t j = 0; j < 4 * split; ++j) table_[split * k][j] = static_cast<float>(cubic[j]);
+        for (uint32_t j = 0; j < 4 * split; ++j) table_[split * k + j / 4][j % 4] = static_cast<float>(cubic[j]);
     }
 }
 
