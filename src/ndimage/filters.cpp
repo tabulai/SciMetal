@@ -39,7 +39,10 @@ constexpr router::Family family{"ndimage.separable_filter", uint64_t{80} << 20};
 // What a dense N-D correlation takes on either engine, fitted to windows of 9 to 169
 // taps on an M1 Ultra: loading the input is most of it on the GPU, unless the array lies
 // in device memory already. The engines meet at 4096^2 for 3x3 taps and at 1024^2 for 13x13.
-router::Times dense_times(sm_context* context, const sm_array& input, const array::Shape& shape, uint64_t tap_count) {
+// Windows one sample wide that reach over many images take the general CPU engine
+// (core/dense_correlate_blocks.cpp), at 6 to 11 ps for each tap of an element.
+router::Times dense_times(sm_context* context, const sm_array& input, const array::Shape& shape, uint64_t tap_count,
+                          const uint32_t* window) {
     const uint32_t width = array::dtype_size(input.dtype);
     const double taps = static_cast<double>(std::max<uint64_t>(1, tap_count)), volume = shape.ndim > 2 ? 1 : 0;
 #if defined(SM_ENABLE_METAL)
@@ -49,7 +52,10 @@ router::Times dense_times(sm_context* context, const sm_array& input, const arra
     (void)context;
 #endif
     const double load = width == 8 ? (resident ? 50 : 66) : width == 4 ? (resident ? 12 : 48) : resident ? 5 : width == 2 ? 30 : 22;
-    const double cpu = (width == 8 ? 45 + 3.3 * taps : 22 + 3.6 * taps) + 30 * volume; // picoseconds per element
+    uint64_t images = 1;
+    for (uint32_t d = 0; d + 2 < shape.ndim; ++d) images *= window[d]; // no more than 2^20
+    const bool scattered = images >= 7 && window[shape.ndim - 1] == 1 && array::is_float(input.dtype);
+    const double cpu = scattered ? 30 + 8.5 * taps : (width == 8 ? 45 + 3.3 * taps : 22 + 3.6 * taps) + 30 * volume; // picoseconds per element
     const double gpu = load + 0.45 * taps + 40 * volume;
     const double thousands = static_cast<double>(shape.elements) * 1e-3;
     if (const router::Sums setting = router::sums_setting(); setting != router::Sums::by_time)
@@ -674,7 +680,7 @@ sm_status sm_ndimage_dense_filter(sm_context* context, const sm_array* input,
                         if (std::fabs(dense_options->weights[i]) > DBL_EPSILON) ++dense_taps;
                     }
                     const router::Decision decision =
-                        router::decide(context, ndimage::dense_times(context, *input, shape, dense_taps), *options, input->dtype);
+                        router::decide(context, ndimage::dense_times(context, *input, shape, dense_taps, dense_options->wshape), *options, input->dtype);
                     if (decision.engine == SM_EXECUTION_GPU) {
 #if defined(SM_ENABLE_METAL)
                         std::string reason;
@@ -713,7 +719,7 @@ sm_status sm_ndimage_dense_filter(sm_context* context, const sm_array* input,
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
 
         const router::Decision decision =
-            router::decide(context, ndimage::dense_times(context, *input, shape, taps.taps.size()), route, input->dtype);
+            router::decide(context, ndimage::dense_times(context, *input, shape, taps.taps.size(), dense_options->wshape), route, input->dtype);
 
         sm::detail::BufferPtr result;
         uint32_t engine = shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU};

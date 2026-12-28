@@ -587,6 +587,12 @@ bool run_taps(const StencilSpec& spec, const TapTable& table, const void* input,
             ++st.runs.back().count;
         else st.runs.push_back({&st.weights[k], 1, static_cast<uint32_t>(r), column});
     }
+    // Taps that read every row at one place share nothing. When each output row
+    // also needs new rows from many images, the general engine, which reads long
+    // rows in place, is ahead of tiles of copies; but it converts integers slowly.
+    if (st.runs.size() == count && !interleaved && st.groups.size() >= 7 && view.in_shape.dims[ndim - 1] >= 64 &&
+        array::is_float(spec.in_dtype))
+        return false;
     const bool stream = spec.out_shape.elements * array::dtype_size(spec.out_dtype) >= cpu::least_streamed;
     choose_kernels<T, false, 1>(st, spec.out_dtype, stream);
     return run_stage(st, view, input, output, nullptr);
