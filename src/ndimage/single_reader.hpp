@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <arm_neon.h>
 #include <cmath>
+#include <cstring>
 #include <type_traits>
 
 namespace sm::detail::ndimage::fir {
@@ -47,17 +48,42 @@ public:
     }
 
 private:
+    // Raises `top` to the finite ones among a vector's magnitudes; `infinite` gets nonzero lanes for infinities.
+    static void add_magnitudes(const float* p, float32x4_t& top, uint32x4_t& infinite) {
+        const float32x4_t a = vabsq_f32(vld1q_f32(p)), inf = vdupq_n_f32(INFINITY);
+        top = vmaxq_f32(top, vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a), vcltq_f32(a, inf))));
+        infinite = vorrq_u32(infinite, vceqq_f32(a, inf));
+    }
+    static void add_magnitudes(const double* p, float64x2_t& top, uint32x4_t& infinite) {
+        const float64x2_t a = vabsq_f64(vld1q_f64(p)), inf = vdupq_n_f64(INFINITY);
+        top = vmaxq_f64(top, vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(a), vcltq_f64(a, inf))));
+        infinite = vorrq_u32(infinite, vreinterpretq_u32_u64(vceqq_f64(a, inf)));
+    }
+
     // The largest magnitude settles a run without infinities and NaN, which FMAX keeps.
-    void settle(double most, const auto* in, size_t n) {
+    template <class T> void settle(double most, const T* in, size_t n) {
         if (most < static_cast<double>(INFINITY)) {
             max_finite_ = std::max(max_finite_, most);
             return;
         }
-        for (size_t i = 0; i < n; ++i) {
-            const double a = std::fabs(static_cast<double>(in[i]));
-            if (std::isfinite(a)) max_finite_ = std::max(max_finite_, a);
-            else nonfinite_ = true, infinite_ |= std::isinf(a);
+        nonfinite_ = true;
+        constexpr size_t vector = 16 / sizeof(T);
+        std::conditional_t<sizeof(T) == 4, float32x4_t, float64x2_t> tops[4] = {};
+        uint32x4_t infinite = vdupq_n_u32(0);
+        size_t i = 0;
+        for (; i + 4 * vector <= n; i += 4 * vector) {
+            _Pragma("clang loop unroll(full)") for (size_t k = 0; k < 4; ++k) add_magnitudes(in + i + k * vector, tops[k], infinite);
         }
+        T values[4 * vector];
+        std::memcpy(values, tops, sizeof values);
+        double top = static_cast<double>(*std::max_element(values, values + 4 * vector));
+        infinite_ |= vmaxvq_u32(infinite) != 0;
+        for (; i < n; ++i) {
+            const double a = std::fabs(static_cast<double>(in[i]));
+            if (std::isfinite(a)) top = std::max(top, a);
+            else infinite_ |= std::isinf(a);
+        }
+        max_finite_ = std::max(max_finite_, top);
     }
     void take(const float* __restrict__ in, float* __restrict__ to, size_t n) {
         float32x4_t top[4] = {};
