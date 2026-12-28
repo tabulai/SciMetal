@@ -127,31 +127,39 @@ task. The setters `set_precision`, `set_device`, and `set_small_inputs` change p
 ## Unreleased: new engines
 
 Median times on an M1 Ultra (16 performance cores, 64-core GPU, macOS 26.5.1, SciPy 1.18.1),
-version 0.1.2 and this one in alternating bursts:
+version 0.1.2 and this one in alternating bursts, with some other work on the machine:
 
 | Workload | 0.1.2 `fast` | now | 0.1.2 `strict` | now |
 |---|---:|---:|---:|---:|
-| `gaussian_filter` 4096², σ=3 (`float64`) | 3.66 ms | 1.81 ms (2.0×) | 7.27 ms | 3.91 ms (1.9×) |
-| `gaussian_laplace` 4096², σ=3 (`float64`) | 6.03 ms | 2.68 ms (2.3×) | 14.9 ms | 7.68 ms (1.9×) |
-| `sobel` 4096² (`float64`) | 1.99 ms | 1.44 ms (1.4×) | 4.12 ms | 1.47 ms (2.8×) |
-| `sobel` 1024² (`float64`) | 0.94 ms | 0.10 ms (9×) | 0.80 ms | 0.22 ms (3.7×) |
-| `minimum_filter` 4096², size 15 (`uint8`) | 3.60 ms | 0.30 ms (12×) | 5.51 ms | 0.34 ms (16×) |
-| `median_filter` 4096², 5×5 (`float64`) | 2.99 ms | 1.34 ms (2.2×) | 406 ms | 5.19 ms (78×) |
-| `percentile_filter` 4096², p=25, 5×5 (`float64`) | 16.3 ms | 1.31 ms (12×) | 419 ms | 6.09 ms (69×) |
-| `median_filter` 256³, 3×3×3 (`float32`) | 21.2 ms | 1.49 ms (14×) | 454 ms | 4.43 ms (103×) |
-| `grey_opening` 4096², size 15 (`float64`) | 3.36 ms | 1.73 ms (2.0×) | 12.5 ms | 4.32 ms (2.9×) |
-| `distance_transform_edt` 2048², solid square | 5.90 ms | 0.39 ms (15×) | 5.93 ms | 0.39 ms (15×) |
-| `label` 2048², random mask | 0.78 ms | 0.26 ms (3.0×) | 0.78 ms | 0.29 ms (2.7×) |
-| `fft2` 4096² (`complex128`) | 6.45 ms | 3.17 ms (2.0×) | 201 ms | 17.8 ms (11×) |
-| `fft` 4096 × 4096 (`complex64`) | 2.03 ms | 1.63 ms (1.2×) | 2.01 ms | 1.65 ms (1.2×) |
-| `fftconvolve` 4096² × 4096² (`float64`) | 24.1 ms | 8.43 ms (2.9×) | 184 ms | 179 ms (1.0×) |
-| `convolve` 2^24 × 1025 (`float64`) | 3.83 ms | 1.69 ms (2.3×) | 128 ms | 132 ms (1.0×) |
-| `savgol_filter` 4096², window 31 (`float32`) | 8.82 ms | 1.13 ms (7.8×) | 118 ms | 8.27 ms (14×) |
-| `freqz_sos` 24 sections × 65,536 | 1.46 ms | 0.19 ms (7.9×) | 23.0 ms | 0.19 ms (125×) |
-| `voigt_profile` 2^20 (`float32`) | 0.54 ms | 0.083 ms (6.5×) | 64.8 ms | 4.40 ms (15×) |
+| `gaussian_filter` 4096², σ=3 (`float64`) | 3.40 ms | 1.83 ms (1.9×) | 7.34 ms | 3.95 ms (1.9×) |
+| `gaussian_laplace` 4096², σ=3 (`float64`) | 6.01 ms | 2.65 ms (2.3×) | 14.8 ms | 7.67 ms (1.9×) |
+| `sobel` 4096² (`float64`) | 2.13 ms | 1.46 ms (1.5×) | 4.17 ms | 1.44 ms (2.9×) |
+| `sobel` 1024² (`float64`) | 0.85 ms | 0.11 ms (8.0×) | 0.50 ms | 0.10 ms (4.9×) |
+| `minimum_filter` 4096², size 15 (`uint8`) | 3.81 ms | 0.27 ms (14×) | 5.59 ms | 0.24 ms (23×) |
+| `median_filter` 4096², 5×5 (`float64`) | 3.00 ms | 1.37 ms (2.2×) | 405 ms | 5.39 ms (75×) |
+| `percentile_filter` 4096², p=25, 5×5 (`float64`) | 16.2 ms | 1.32 ms (12×) | 401 ms | 6.27 ms (64×) |
+| `median_filter` 256³, 3×3×3 (`float32`) | 21.2 ms | 1.46 ms (15×) | 445 ms | 4.41 ms (101×) |
+| `grey_opening` 4096², size 15 (`float64`) | 3.76 ms | 1.83 ms (2.1×) | 13.4 ms | 4.60 ms (2.9×) |
+| `distance_transform_edt` 2048², solid square | 6.05 ms | 0.42 ms (14×) | 6.07 ms | 0.36 ms (17×) |
+| `label` 2048², random mask | 0.72 ms | 0.26 ms (2.7×) | 0.95 ms | 0.25 ms (3.7×) |
+| `fft2` 4096² (`complex128`) | 6.32 ms | 3.18 ms (2.0×) | 206 ms | 17.9 ms (11×) |
+| `fft` 4096 × 4096 (`complex64`) | 2.00 ms | 1.62 ms (1.2×) | 1.96 ms | 1.59 ms (1.2×) |
+| `fftconvolve` 4096² × 4096² (`float64`) | 24.1 ms | 8.44 ms (2.9×) | 174 ms | 173 ms (1.0×) |
+| `convolve` 2^24 × 1025 (`float64`) | 3.85 ms | 1.67 ms (2.3×) | 134 ms | 129 ms (1.0×) |
+| `savgol_filter` 4096², window 31 (`float32`) | 8.91 ms | 1.15 ms (7.8×) | 115 ms | 8.18 ms (14×) |
+| `freqz_sos` 24 sections × 65,536 | 1.51 ms | 0.18 ms (8.2×) | 22.0 ms | 0.18 ms (119×) |
+| `voigt_profile` 2^20 (`float32`) | 0.55 ms | 0.080 ms (6.9×) | 61.9 ms | 4.34 ms (14×) |
 
-What gains least: complex64 and float32 transforms, linear filters on volumes of more than
-about 160³ samples, and strict FFT convolutions, which SciPy computes.
+The GPU raises its clock when one call follows another without a pause. In such loops 0.1.2 is
+quicker as well, and the gains on large arrays are smaller: `gaussian_filter` 1.4×, `sobel` 1.3×
+and `median_filter` 5×5 1.6× at 4096² (`float64`), `fft2` 1.4× (`complex64`: 1.1×).
+
+What gains least: single-precision transforms, linear filters on volumes of more than about 160³
+samples, one-dimensional minima and maxima of large `float64` images, and strict FFT convolutions,
+which SciPy computes. A few calls are slower than in 0.1.2, mostly because they are computed in
+double precision now: moving averages over some volumes (up to 1.3×), a minimum or maximum along
+the rows of a `float64` image that holds a single NaN (1.3×), and minima of colour images with
+NaNs whose window is longer than the colour axis (2×).
 
 New helpers:
 
@@ -167,17 +175,23 @@ What to know:
 
 - The engine is chosen per call by the times expected of the CPU and the GPU. More `fast` calls
   than before run on the cores, many of them in double precision; `last_route()` tells.
+  `float32` images may in turn be filtered in single precision at smaller sizes than before.
 - Rank filters and footprints of a new shape get a GPU kernel compiled for them in the
   background. Until it is ready, 0.1 to 0.6 s the first time, the engines that are there answer,
-  with the same results.
+  with the same results. (On a GPU chosen with `set_device("gpu")`, subnormal numbers may count
+  as zero until then.)
 - NaNs, infinities and zeros of both signs: `strict` calls and small `fast` calls follow SciPy
-  bit for bit. Large `fast` calls on floating-point arrays follow the GPU's conventions: a zero
-  may have either sign where a window holds both; NaN ranks above every number in rank, median and
-  percentile filters, as in `numpy.sort`; a minimum or maximum is NaN if the first sample of the
-  window is, taken axis by axis for rectangular windows, and passes over NaNs elsewhere.
+  bit for bit, except that a zero may have another sign in small `fast` rank filters of
+  one-dimensional arrays. Large `fast` calls on floating-point arrays, those that 0.1.2 sent to
+  the GPU, follow the GPU's conventions: a zero may have either sign where a window holds both;
+  NaN ranks above every number in rank, median and percentile filters, as in `numpy.sort`; a
+  minimum or maximum is NaN if the first sample of the window is, taken axis by axis for
+  rectangular windows, and passes over NaNs elsewhere.
 - One call keeps up to 16 cores busy. Linear and rank filters leave more to the GPU while other
   threads or processes want the cores. If many of them filter large arrays at the same time,
   `scimetal.set_device("gpu")` gives the highest total throughput.
+- `SCIMETAL_ADOPT=1` (experimental) lets repeated calls on one array read it in place. The
+  array cannot be resized then, and a repeated call may differ from the first in the last digits.
 
 ## New in 0.1.2
 
