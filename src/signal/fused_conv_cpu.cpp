@@ -64,7 +64,7 @@ inline void read_values(const From* from, int64_t count, bool complex, T* re, T*
     };
     const int64_t width = complex ? 2 : 1;
     int64_t k = 0;
-    for (; k + L <= count; k += L) step(from + k * width, re + k, im + k);
+    for (; k + L <= count; k += L) step(from + k * width, re + k, complex ? im + k : nullptr);
     if (k < count) {
         From rest[2 * L] = {};
         T last_re[L], last_im[L];
@@ -87,7 +87,7 @@ inline void write_values(const T* re, const T* im, int64_t count, bool complex, 
     };
     const int64_t width = complex ? 2 : 1;
     int64_t k = 0;
-    for (; k + L <= count; k += L) step(re + k, im + k, to + k * width);
+    for (; k + L <= count; k += L) step(re + k, complex ? im + k : nullptr, to + k * width);
     if (k == count) return;
     T last_re[L] = {}, last_im[L] = {};
     To rest[2 * L];
