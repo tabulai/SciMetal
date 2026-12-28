@@ -11,6 +11,8 @@
 //          arithmetic is vectorized across them, row by row.
 // Results do not depend on the split or on the thread count.
 #include "filters.hpp"
+#include "filters_cpu_fused.hpp"
+#include "core/cpu_tiles.hpp"  // TIMING EXPERIMENT ONLY
 #include "sm/detail/parallel.hpp"
 
 #include <algorithm>
@@ -1760,6 +1762,10 @@ void dispatch_identity(uint64_t elements, uint32_t src_dtype, uint32_t dst_dtype
 }
 } // namespace
 
+void store_combined(uint32_t dtype, Combine combine, const double* values, void* target, size_t count) {
+    store_from_double_generic(dtype, static_cast<StoreOp>(combine), values, target, 1, count);
+}
+
 BufferPtr run_cpu(sm_context* context, const Plan& plan, const void* input) {
     const uint32_t out_dtype = plan.out_dtype ? plan.out_dtype : plan.dtype;
     uint64_t bytes = 0;
@@ -1775,6 +1781,15 @@ BufferPtr run_cpu(sm_context* context, const Plan& plan, const void* input) {
         return result;
     }
     if (run_cpu_minmax(context, plan, input, mutable_data(result.get()))) return result;
+    const size_t correlations = fused_stages(plan.shape, plan.passes);
+    if (const size_t trips = correlations ? correlations : uniform_stages(plan.shape, plan.passes)) {
+        const BufferPtr between = trips > 1 ? array::allocate(context, bytes) : BufferPtr();
+        for (int repeat = cpu::tune("LF_REPEAT", 1); repeat--;)  // TIMING EXPERIMENT ONLY
+        (correlations ? run_fused : run_uniform)(plan.shape, plan.passes, plan.dtype, out_dtype, input,
+                                                 mutable_data(result.get()),
+                                                 between ? mutable_data(between.get()) : nullptr);
+        return result;
+    }
     BufferPtr scratch = count > 1 ? array::allocate(context, bytes) : BufferPtr();
     const void* src = input;
     uint32_t src_dtype = plan.dtype;
@@ -1797,6 +1812,25 @@ BufferPtr run_cpu_composite(sm_context* context, const CompositePlan& plan, cons
     if (!elements) return result;
     if (run_cpu_minmax_composite(context, plan, input, mutable_data(result.get()))) return result;
 
+    const auto combine_of = [&](size_t k) {
+        const bool is_first = k == 0, is_last = k + 1 == plan.chains.size();
+        if (plan.combine_op == SM_NDIMAGE_COMBINE_SQRT_SUM_SQ) {
+            if (is_last) return is_first ? StoreOp::square_sqrt : StoreOp::square_add_sqrt;
+            return is_first ? StoreOp::square : StoreOp::square_add;
+        }
+        if (is_first) return StoreOp::write;
+        if (plan.combine_op == SM_NDIMAGE_COMBINE_SUB) return StoreOp::sub;
+        // SUM and MORPH_LAPLACE both compute chain_0 + chain_1 first.
+        return plan.combine_op == SM_NDIMAGE_COMBINE_XOR ? StoreOp::xor_op : StoreOp::add;
+    };
+    if (plan.combine_op != SM_NDIMAGE_COMBINE_MORPH_LAPLACE) {
+        std::vector<Combine> combine;
+        for (size_t k = 0; k < plan.chains.size(); ++k) combine.push_back(static_cast<Combine>(combine_of(k)));
+        if (run_fused_chains(plan.shape, plan.chains, combine, plan.in_dtype, plan.out_dtype, input,
+                             mutable_data(result.get())))
+            return result;
+    }
+
     size_t max_passes = 0;
     for (const auto& chain : plan.chains) max_passes = std::max(max_passes, chain.size());
 
@@ -1812,22 +1846,7 @@ BufferPtr run_cpu_composite(sm_context* context, const CompositePlan& plan, cons
     for (size_t k = 0; k < num_chains; ++k) {
         const auto& chain = plan.chains[k];
         const bool is_first = (k == 0);
-        const bool is_last = (k + 1 == num_chains);
-
-        StoreOp final_op = StoreOp::write;
-        if (plan.combine_op == SM_NDIMAGE_COMBINE_SQRT_SUM_SQ) {
-            if (is_first && is_last) final_op = StoreOp::square_sqrt;
-            else if (is_first) final_op = StoreOp::square;
-            else if (is_last) final_op = StoreOp::square_add_sqrt;
-            else final_op = StoreOp::square_add;
-        } else if (plan.combine_op == SM_NDIMAGE_COMBINE_SUB) {
-            final_op = is_first ? StoreOp::write : StoreOp::sub;
-        } else if (plan.combine_op == SM_NDIMAGE_COMBINE_XOR) {
-            final_op = is_first ? StoreOp::write : StoreOp::xor_op;
-        } else {
-            // SUM and MORPH_LAPLACE both compute chain_0 + chain_1 first.
-            final_op = is_first ? StoreOp::write : StoreOp::add;
-        }
+        const StoreOp final_op = combine_of(k);
 
         if (chain.empty()) {
             dispatch_identity(elements, plan.in_dtype, plan.out_dtype, input, result_ptr, final_op);

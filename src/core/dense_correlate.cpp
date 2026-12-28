@@ -1,5 +1,6 @@
 // Shared dense N-D correlation primitive: tap builder and threaded CPU engine.
 #include "dense_correlate.hpp"
+#include "cpu_tiles.hpp"  // TIMING EXPERIMENT ONLY
 #include "sm/detail/parallel.hpp"
 
 #include <algorithm>
@@ -44,39 +45,6 @@ void for_each_item(uint64_t items, uint64_t grain, unsigned lanes, Make&& make, 
             for (uint64_t item = begin; item < end; ++item) fn(item, workspace);
         }
     });
-}
-
-inline int64_t extend(int64_t position, int64_t length, uint32_t mode) noexcept {
-    if (position >= 0 && position < length) return position;
-    switch (mode) {
-    case Nearest:
-        return position < 0 ? 0 : length - 1;
-    case Wrap: {
-        if (position >= -length && position < 0) return position + length;
-        if (position >= length && position < 2 * length) return position - length;
-        const int64_t m = position % length;
-        return m < 0 ? m + length : m;
-    }
-    case Reflect: {
-        if (position >= -length && position < 0) return -1 - position;
-        if (position >= length && position < 2 * length) return 2 * length - 1 - position;
-        const int64_t period = 2 * length;
-        int64_t m = position % period;
-        if (m < 0) m += period;
-        return m < length ? m : period - 1 - m;
-    }
-    case Mirror: {
-        if (length == 1) return 0;
-        if (position > -length && position < 0) return -position;
-        if (position >= length && position <= 2 * length - 2) return 2 * length - 2 - position;
-        const int64_t period = 2 * length - 2;
-        int64_t m = position % period;
-        if (m < 0) m += period;
-        return m < length ? m : period - m;
-    }
-    default:
-        return -1;
-    }
 }
 
 inline double fma_step(double a, double b, double c) noexcept { return __builtin_fma(a, b, c); }
@@ -806,6 +774,8 @@ BufferPtr run_scipy_fir(sm_context* ctx, const StencilSpec& spec, const void* in
         throw Error(SM_EOVERFLOW, "strict FIR output byte size overflows");
     auto result = array::allocate(ctx, out_bytes);
     void* out = mutable_data(result.get());
+    for (int repeat = cpu::tune("LF_REPEAT", 1); --repeat > 0;) run_fir_blocks(spec, input, out, correlate, &check_fir_fpcr);  // TIMING EXPERIMENT ONLY
+    if (run_fir_blocks(spec, input, out, correlate, &check_fir_fpcr)) return result;
     auto run = [&]<class T>() {
         const auto* src = static_cast<const T*>(input);
         auto* dst = static_cast<T*>(out);
@@ -846,6 +816,8 @@ BufferPtr run_cpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps
     const bool in_c = array::is_complex(spec.in_dtype);
     const bool out_c = array::is_complex(spec.out_dtype);
     if (!in_c && !out_c && !taps.is_complex_weights) {
+        for (int repeat = cpu::tune("LF_REPEAT", 1); --repeat > 0;) run_blocks(spec, taps, input, out_ptr);  // TIMING EXPERIMENT ONLY
+        if (run_blocks(spec, taps, input, out_ptr)) return result;
         if (array::is_int_or_bool(spec.in_dtype) || array::is_int_or_bool(spec.out_dtype)) {
             run_real_generic_int(spec, taps, input, out_ptr);
             return result;
