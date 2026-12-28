@@ -49,6 +49,7 @@ struct Kernel {
 
 struct Job {
     tiles::Window window;
+    std::array<uint32_t, 3> room{}; // for the tiles
     uint32_t rank = 0;
     Value value = Value::Float32;
     Store store = Store::Float32;
@@ -118,7 +119,7 @@ private:
             lock.unlock();
             Kernel::State state = Kernel::Unavailable;
             try {
-                if (const auto program = tiles::build_for_gpu(job.window, job.rank, job.value == Value::Float32)) {
+                if (const auto program = tiles::build_for_gpu(job.window, job.rank, job.value == Value::Float32, job.room)) {
                     const auto pipelines = gpu::compile_pipelines(tiles::kernel_source(*program, job.value, job.store), {"filter"});
                     job.kernel->tile = program->tile;
                     job.kernel->box = program->box;
@@ -193,8 +194,9 @@ bool describe(const NetworkFilter& filter, Job& job, ExtendedLayout& layout, std
     else if (filter.out_dtype == SM_FLOAT64) job.store = Store::Float64;
     else if (filter.out_dtype == SM_INT32 && array::is_integer(filter.in_dtype)) job.store = Store::Int32;
     else if (filter.out_dtype == SM_UINT32 && array::is_unsigned_int(filter.in_dtype)) job.store = Store::UInt32;
+    for (int d = 0; d < 3; ++d) job.room[d] = static_cast<uint32_t>(std::min<int64_t>(layout.dims[d], tiles::longest_tile));
     const uint32_t head[] = {filter.rank, static_cast<uint32_t>(job.value), static_cast<uint32_t>(job.store),
-                             job.window.extent[0], job.window.extent[1], job.window.extent[2]};
+                             job.window.extent[0], job.window.extent[1], job.window.extent[2], job.room[0], job.room[1], job.room[2]};
     key.assign(reinterpret_cast<const char*>(head), sizeof head);
     key.append(present.begin(), present.end());
     return true;
@@ -213,6 +215,8 @@ void encode(sm_context* context, gpu::Batch& batch, const Kernel& kernel, const 
             const sm_buffer* output, const sm_buffer* mixed) {
     const uint32_t capacity = static_cast<uint32_t>(kernel.pipeline->maxTotalThreadsPerThreadgroup());
     uint32_t wide = 16, high = 16;
+    // Threads beyond the last tile would be idle: most of them for the colours of an image.
+    if (params.tiles[2] < wide) wide = std::max(params.tiles[2], 1u), high = std::max(256 / wide / 32 * 32, 16u);
     while (wide * high > capacity && high > 1) high /= 2;
     while (wide * high > capacity && wide > 1) wide /= 2;
     gpu::Grid grid;

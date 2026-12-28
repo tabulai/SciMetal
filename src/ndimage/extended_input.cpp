@@ -23,6 +23,7 @@ namespace {
 constexpr uint32_t infinity_bits = 0x7F800000u, least_normal_bits = 0x00800000u;
 constexpr uint32_t max_bands = 16;
 constexpr int64_t long_run = 2048; // values
+constexpr int64_t short_row = 32;  // values: not worth a call each
 // Output bytes per lane. Waking more lanes for a small array takes longer than
 // they save, and they get in the way of the driver, which starts the GPU then.
 constexpr uint64_t lane_bytes = 512 << 10;
@@ -197,6 +198,15 @@ struct Loader {
     // Entries [begin, end) of the extended copy.
     void run(int64_t begin, int64_t end, Seen& seen) const {
         const int64_t row_length = layout.length(2), rows = layout.length(1), width = layout.dims[2];
+        if (row_length == width && layout.position(2) == 0) return whole_rows(begin, end, seen);
+        if (row_length <= short_row && begin % row_length == 0 && end % row_length == 0) {
+            switch (src_width) {
+            case 1: return short_rows<uint8_t>(begin / row_length, end / row_length, seen);
+            case 2: return short_rows<uint16_t>(begin / row_length, end / row_length, seen);
+            case 4: return short_rows<uint32_t>(begin / row_length, end / row_length, seen);
+            default: return short_rows<uint64_t>(begin / row_length, end / row_length, seen);
+            }
+        }
         while (begin < end) {
             const int64_t row = begin / row_length, column = begin - row * row_length;
             const int64_t stop = std::min(row_length, column + end - begin);
@@ -216,6 +226,53 @@ struct Loader {
                 edge(line, out, to, stop, seen);
             }
             begin += stop - column;
+        }
+    }
+    // Rows that are copied as they are: those inside a plane lie next to each other.
+    void whole_rows(int64_t begin, int64_t end, Seen& seen) const {
+        const int64_t row_length = layout.length(2), rows = layout.length(1);
+        while (begin < end) {
+            const int64_t row = begin / row_length, column = begin - row * row_length;
+            const int64_t z = reach(row / rows + layout.position(0), layout.dims[0], layout.mode);
+            const int64_t at = row % rows + layout.position(1), y = reach(at, layout.dims[1], layout.mode);
+            const int64_t together = at == y ? std::min(layout.dims[1] - y, rows - row % rows) : 1;
+            const int64_t n = std::min(end - begin, together * row_length - column);
+            uint8_t* const out = target + static_cast<uint64_t>(begin) * dst_width;
+            if (z < 0 || y < 0) constant(out, 0, n);
+            else convert(static_cast<const uint8_t*>(input.data) + static_cast<uint64_t>((z * layout.dims[1] + y) * row_length + column) * src_width, out, n, seen);
+            begin += n;
+        }
+    }
+    // Rows of a few entries, [row, last): the samples of many are gathered for one conversion.
+    template<class T> void short_rows(int64_t row, int64_t last, Seen& seen) const {
+        constexpr int64_t room = 4096;
+        alignas(64) T gathered[room];
+        const int64_t row_length = layout.length(2), rows = layout.length(1);
+        const T* const samples = static_cast<const T*>(input.data);
+        std::array<int64_t, short_row> from{}; // -1 for the constant
+        for (int64_t i = 0; i < row_length; ++i) from[static_cast<size_t>(i)] = reach(i + layout.position(2), layout.dims[2], layout.mode);
+        std::array<int64_t, short_row> columns{};
+        std::transform(from.begin(), from.end(), columns.begin(), [](int64_t x) { return std::max<int64_t>(x, 0); });
+        const bool fills = layout.mode == SM_NDIMAGE_CONSTANT;
+        while (row < last) {
+            const int64_t n = std::min({last - row, rows - row % rows, room / row_length});
+            const int64_t z = reach(row / rows + layout.position(0), layout.dims[0], layout.mode);
+            const auto line = [&](int64_t k) { return reach((row + k) % rows + layout.position(1), layout.dims[1], layout.mode); };
+            for (int64_t k = 0; k < n; ++k) { // where the constant goes, any sample will do for now
+                const T* const in = samples + (std::max<int64_t>(z, 0) * layout.dims[1] + std::max<int64_t>(line(k), 0)) * layout.dims[2];
+                T* const out = gathered + k * row_length;
+                for (int64_t i = 0; i < row_length; ++i) out[i] = in[columns[static_cast<size_t>(i)]];
+            }
+            uint8_t* const out = target + static_cast<uint64_t>(row * row_length) * dst_width;
+            convert(reinterpret_cast<const uint8_t*>(gathered), out, n * row_length, seen);
+            for (int64_t k = 0; fills && k < n; ++k) {
+                uint8_t* const at = out + static_cast<uint64_t>(k * row_length) * dst_width;
+                if (z < 0 || line(k) < 0) constant(at, 0, row_length);
+                else
+                    for (int64_t i = 0; i < row_length; ++i)
+                        if (from[static_cast<size_t>(i)] < 0) constant(at, i, i + 1);
+            }
+            row += n;
         }
     }
     void constant(uint8_t* out, int64_t from, int64_t to) const {

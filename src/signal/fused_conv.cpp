@@ -61,11 +61,11 @@ std::optional<Problem> describe(const sm_array& in1, const sm_array& in2, const 
 }
 
 bool in_range(const Problem& p, double peak1, double peak2) {
-    if (peak1 == 0.0 || peak2 == 0.0) return true;
     const double sum1 = 2.0 * peak1 * static_cast<double>(p.s1.elements), sum2 = 2.0 * peak2 * static_cast<double>(p.s2.elements);
+    if (!(sum1 < 0x1p96 && sum2 < 0x1p96)) return false; // also next to zeros, which an infinity would make NaNs
+    if (peak1 == 0.0 || peak2 == 0.0) return true;
     const double points = 2.0 * static_cast<double>(p.rows.full()) * static_cast<double>(p.cols.full()) + 8192.0;
-    return sum1 < 0x1p96 && sum2 < 0x1p96 && 2.0 * sum1 * sum2 * points < 0x1p120 && peak1 > 0x1p-60 && peak2 > 0x1p-60 &&
-           peak1 * peak2 > 0x1p-80;
+    return 2.0 * sum1 * sum2 * points < 0x1p120 && peak1 > 0x1p-60 && peak2 > 0x1p-60 && peak1 * peak2 > 0x1p-80;
 }
 
 } // namespace sm::detail::signal::fused

@@ -70,6 +70,20 @@ router::Times dense_times(sm_context* context, const sm_array& input, const arra
         return setting == router::Sums::single ? router::Times{1, 0} : router::Times{0, 1};
     return {20e3 + thousands * cpu, 360e3 + thousands * gpu};
 }
+// The engine for a dense correlation. Input that single precision cannot hold loses digits on the GPU,
+// and in results of integer type a last digit may decide between two integers: such calls go there
+// only from the work on, in taps times elements, that has always sent them there.
+constexpr uint64_t dense_digits_work = uint64_t{128} << 20;
+router::Decision decide_dense(sm_context* context, const sm_array& input, uint32_t out_dtype, const array::Shape& shape,
+                              uint64_t tap_count, const uint32_t* window, const sm_route_options& route) {
+    router::Times times = dense_times(context, input, shape, tap_count, window);
+    const bool single = (input.dtype == SM_FLOAT32 || array::is_small_int(input.dtype)) && array::is_float(out_dtype);
+    uint64_t work = 0;
+    if (!single && router::sums_setting() == router::Sums::by_time &&
+        sm_checked_mul(shape.elements, std::max<uint64_t>(1, tap_count), &work) == SM_OK && work < dense_digits_work)
+        times.gpu = HUGE_VAL;
+    return router::decide(context, times, route, input.dtype);
+}
 constexpr uint64_t uniform_operations = 16;
 constexpr uint64_t strided_pass_operations = 12;
 
@@ -312,6 +326,24 @@ uint64_t composite_routing_work(const CompositePlan& plan) {
     return work;
 }
 
+// Whether NaN and infinities come out in other places than from the double-
+// precision engine. A uniform filter's running sum carries them to the end of the
+// line; a weight that vanishes in float32 turns an infinity into NaN; and minimum
+// and maximum depend on the order in which NaNs are compared.
+bool nonfinite_differs(const std::vector<Pass>& passes) {
+    return std::any_of(passes.begin(), passes.end(), [](const Pass& pass) {
+        if (pass.kind != SM_NDIMAGE_CORRELATE) return true;
+        return std::any_of(pass.weights, pass.weights + pass.size, [](double w) {
+            return w != 0.0 && std::fabs(w) < static_cast<double>(std::numeric_limits<float>::min());
+        });
+    });
+}
+bool fills_with_nonfinite(const std::vector<Pass>& passes) {
+    return std::any_of(passes.begin(), passes.end(), [](const Pass& pass) {
+        return pass.mode == SM_NDIMAGE_CONSTANT && !std::isfinite(pass.cval);
+    });
+}
+
 // The engine for a plan, by the times expected of both or, for the few plans
 // without such an estimate, by the work. Input that single precision cannot hold
 // loses digits on the GPU: such arrays go there only if the work is large, too.
@@ -354,7 +386,10 @@ router::Decision decide(sm_context* context, const auto& plan, const sm_array& i
             router::Times times{exact_time(wanted), HUGE_VAL};
             // Doubles gain so little from lying in device memory that they take one route wherever they lie.
             // So do results of integer type, where a last digit may decide between two integers.
-            if (times.cpu > 2 * worth_of_digits && ((fits_single && array::is_float(out_dtype)) || work >= family.gpu_min_work)) {
+            const bool own_nans = std::any_of(chains.begin(), chains.end(), [](const std::vector<Pass>& chain) {
+                return fills_with_nonfinite(chain) && nonfinite_differs(chain);
+            });
+            if (times.cpu > 2 * worth_of_digits && ((fits_single && array::is_float(out_dtype) && !own_nans) || work >= family.gpu_min_work)) {
                 const bool resident = input.dtype != SM_FLOAT64 && is_resident(context, input, plan.shape);
                 times.gpu = single_time(wanted, fir::lanes_cover(plan), resident) + worth_of_digits;
             }
@@ -372,19 +407,6 @@ bool is_like_gpu(sm_context* context, const auto& plan, const sm_route_options& 
     const auto& chains = chains_of(plan);
     return array::is_float(dtype) && router::decide(context, family, route, dtype, work).engine == SM_EXECUTION_GPU &&
            std::none_of(chains.begin(), chains.end(), shortens);
-}
-
-// Whether NaN and infinities come out in other places than from the double-
-// precision engine. A uniform filter's running sum carries them to the end of the
-// line; a weight that vanishes in float32 turns an infinity into NaN; and minimum
-// and maximum depend on the order in which NaNs are compared.
-bool nonfinite_differs(const std::vector<Pass>& passes) {
-    return std::any_of(passes.begin(), passes.end(), [](const Pass& pass) {
-        if (pass.kind != SM_NDIMAGE_CORRELATE) return true;
-        return std::any_of(pass.weights, pass.weights + pass.size, [](double w) {
-            return w != 0.0 && std::fabs(w) < static_cast<double>(std::numeric_limits<float>::min());
-        });
-    });
 }
 
 struct SeparableDecomposition {
@@ -706,7 +728,7 @@ sm_status sm_ndimage_dense_filter(sm_context* context, const sm_array* input,
                         if (std::fabs(dense_options->weights[i]) > DBL_EPSILON) ++dense_taps;
                     }
                     const router::Decision decision =
-                        router::decide(context, ndimage::dense_times(context, *input, shape, dense_taps, dense_options->wshape), *options, input->dtype);
+                        ndimage::decide_dense(context, *input, out_dtype, shape, dense_taps, dense_options->wshape, *options);
                     if (decision.engine == SM_EXECUTION_GPU) {
 #if defined(SM_ENABLE_METAL)
                         std::string reason;
@@ -745,7 +767,7 @@ sm_status sm_ndimage_dense_filter(sm_context* context, const sm_array* input,
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
 
         const router::Decision decision =
-            router::decide(context, ndimage::dense_times(context, *input, shape, taps.taps.size(), dense_options->wshape), route, input->dtype);
+            ndimage::decide_dense(context, *input, out_dtype, shape, taps.taps.size(), dense_options->wshape, route);
 
         sm::detail::BufferPtr result;
         uint32_t engine = shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU};

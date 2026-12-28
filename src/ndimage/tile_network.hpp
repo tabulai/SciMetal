@@ -60,8 +60,11 @@ struct Search {
 std::unique_ptr<Program> build(const Window&, uint32_t rank, std::array<uint32_t, 3> tile, const Search&);
 
 // The same for the tile shape that runs fastest on the GPU, where a thread's
-// registers hold about 80 wide (32-bit) or twice as many narrow values.
-std::unique_ptr<Program> build_for_gpu(const Window&, uint32_t rank, bool wide);
+// registers hold about 80 wide (32-bit) or twice as many narrow values. A tile is
+// no longer than `room` along any axis: the outputs there are, of which 8 are enough.
+constexpr uint32_t longest_tile = 8;
+std::unique_ptr<Program> build_for_gpu(const Window&, uint32_t rank, bool wide,
+                                       std::array<uint32_t, 3> room = {longest_tile, longest_tile, longest_tile});
 
 // The windows with a stored search, and the operations each program must have.
 struct StoredCheck {

@@ -702,13 +702,15 @@ std::unique_ptr<Program> build(const Window& window, uint32_t rank, std::array<u
     return builder.program(mirrored);
 }
 
-std::unique_ptr<Program> build_for_gpu(const Window& window, uint32_t rank, bool wide) {
+std::unique_ptr<Program> build_for_gpu(const Window& window, uint32_t rank, bool wide, std::array<uint32_t, 3> room) {
     const uint32_t size = static_cast<uint32_t>(window.taps.size());
     const bool extreme = rank == 0 || rank + 1 == size;
     // Eight outputs per thread, spread over the axes along which windows
     // overlap (contiguous stores on the last one if possible); four when the
-    // points of eight would not fit the registers.
-    const bool deep = window.extent[0] > 1, tall = window.extent[1] > 1, long_ = window.extent[2] > 1;
+    // points of eight would not fit the registers. An axis with fewer than four
+    // outputs, such as the colours of an image, is left to the others if it can be.
+    const auto overlap = [&](int axis) { return window.extent[axis] > 1 && room[axis] >= 4; };
+    const bool deep = overlap(0), tall = overlap(1), long_ = overlap(2);
     std::array<uint32_t, 3> large, small;
     if (deep && long_) {
         large = {2, 1, 4};
@@ -722,6 +724,10 @@ std::unique_ptr<Program> build_for_gpu(const Window& window, uint32_t rank, bool
     } else {
         large = {1, 1, 8};
         small = {1, 1, 4};
+    }
+    for (int d = 0; d < 3; ++d) {
+        while (large[d] > std::max(room[d], 1u)) large[d] /= 2;
+        while (small[d] > std::max(room[d], 1u)) small[d] /= 2;
     }
     const auto loads = [&](std::array<uint32_t, 3> tile) {
         if (box_of(window, tile) > max_points) return UINT32_MAX;

@@ -12,21 +12,23 @@ struct Widths {
           mean(std::clamp((in + out) / 2, 4.0, 8.0)) {}
     double in, out, mean;
 };
-// Picoseconds per element, for 16 lanes.
-double exact_cost(const Pass& pass, uint64_t elements, double width) {
-    const double taps = static_cast<double>(pass.size);
-    double cost = 0;
+// Picoseconds per element, for 16 lanes, in rows of `row` elements.
+double exact_cost(const LinearPlan& plan, const Pass& pass, double width, uint64_t row) {
+    const double taps = static_cast<double>(pass.size), outgrown = pass.inner >= 16384 ? 20 : 0; // long rows outgrow the caches
     if (pass.kind == SM_NDIMAGE_UNIFORM) {
         // A running sum: every step waits for the one before, so that a single line
-        // is the work of one lane, at a nanosecond per element. Many go side by side.
-        const uint64_t lines = elements / pass.length;
-        cost = lines >= 64 ? 50.0 : 1010.0 / static_cast<double>(std::min<uint64_t>(lines, 16));
-    } else if (pass.symmetry == Symmetry::none) {
-        cost = 22 + 2.8 * taps;
-    } else {
-        cost = 22 + 6.3 * std::floor(taps / 2 + 1); // mirrored samples are added first
+        // is the work of one lane, at a nanosecond per element. Many go side by side,
+        // columns by 16 to a lane.
+        const uint64_t lines = plan.shape.elements / pass.length;
+        if (pass.inner == 1)
+            return lines >= 64 ? (45 + 140 / static_cast<double>(pass.length)) * (1 + 0.025 * (width - 4))
+                               : 1010 / static_cast<double>(std::min<uint64_t>(lines, 16));
+        const double lanes = static_cast<double>(std::clamp<uint64_t>(pass.outer * std::max<uint64_t>(pass.inner / 16, 1), 1, 16));
+        return (50 + 330 / lanes) * (array::dtype_size(plan.in_dtype) < 4 ? 1.6 : 1) + (width - 4) * (lanes > 1 ? 15 : -20) + outgrown;
     }
-    if (pass.inner > 1) cost += (width - 4) * 2.5 + (pass.inner >= 16384 ? 20 : 0); // long rows outgrow the caches
+    double cost = pass.symmetry == Symmetry::none ? 22 + 2.8 * taps : 22 + 6.3 * std::floor(taps / 2 + 1); // mirrored samples are added first
+    if (pass.inner > 1) cost += (width - 4) * 2.5 + outgrown;
+    if (row < 48) cost *= (width > 6 ? 1.75 : 1.4) * (row > 16 && row % 16 ? 1.3 : 1); // rows are mostly ends
     return cost;
 }
 
@@ -73,7 +75,7 @@ double exact_time(const LinearPlan& plan, const Volume& volume) {
     return 41e3 + volume.elements * 1e-3 * cost;
 }
 bool blocks_pay(const Volume& v) {
-    if (!v.many) return true;
+    if (!v.many) return v.row >= 48; // blocks of short rows are mostly margins
     const bool colours = v.row < 32;
     if (v.chains > 1 && v.passes > v.chains) return !colours && v.first >= 32;
     if (v.chains > 1) return v.elements > 14e6 && v.first >= 64;
@@ -108,7 +110,7 @@ double exact_time(const LinearPlan& plan) {
     }
     double cost = 15.0 * static_cast<double>(plan.chains.size() - 1);
     for (const auto& chain : plan.chains)
-        for (const Pass& pass : chain) cost += exact_cost(pass, plan.shape.elements, width.mean);
+        for (const Pass& pass : chain) cost += exact_cost(plan, pass, width.mean, plan.shape.dims[plan.shape.ndim - 1]);
     return 25e3 + static_cast<double>(plan.shape.elements) * 1e-3 * std::max(cost, 3.9 * (width.in + width.out));
 }
 
@@ -122,13 +124,15 @@ double single_time(const LinearPlan& plan, bool covered, bool resident) {
             passes += 1;
             taps += window;
             lanes += 16 + 2.1 * window;
+            if (pass.inner == 1) lanes += (&pass == chain.data() ? 12e3 : 4e3) / static_cast<double>(pass.length); // the ends of the rows
             kernel += 1.3 * (12 + 0.95 * std::max(window, 9.0));
         }
     }
     const double n = static_cast<double>(plan.shape.elements) * 1e-3; // picoseconds to nanoseconds
     if (!covered) {
         const double load = in == 8 ? 60 : in == 4 ? (resident ? 12 : 42) : resident ? 5 : 20;
-        return 360e3 + n * (load + 11 * passes + 0.65 * taps);
+        const bool narrow = plan.shape.dims[plan.shape.ndim - 1] < 64;
+        return (narrow ? 400e3 : 360e3) + (narrow ? 1.45 : 1) * n * (load + 11 * passes + 0.65 * taps);
     }
     if (is_volume(plan)) return 500e3 + n * (51 + 5.2 * passes + 0.76 * taps + 6.8 * (wide - 4)); // all on the GPU
     // The best division, as filters_gpu_fir.cpp makes it. The GPU starts 0.7 ms late.

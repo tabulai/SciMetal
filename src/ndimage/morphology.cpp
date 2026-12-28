@@ -241,26 +241,29 @@ static router::Decision decide(sm_context* context, const sm_route_options& rout
 }
 
 #if defined(SM_ENABLE_METAL)
-// Whether zeros of both signs may meet in a window: engines pick either. Doubles count as single precision takes them.
+// Whether zeros of both signs may meet in a window, of which engines pick either, or some number is so small
+// that the GPU's general kernels take it for a zero. Doubles count as single precision takes them.
 template<class T> static bool has_both_zeros(const T* samples, uint64_t elements, uint32_t mode, double cval) {
     using Bits = std::conditional_t<sizeof(T) == 8, uint64_t, uint32_t>;
     constexpr Bits sign = Bits{1} << (8 * sizeof(T) - 1), most = sizeof(T) == 8 ? std::bit_cast<Bits>(T(0x1p-150)) : 0;
+    constexpr Bits subnormals = std::bit_cast<Bits>(T(0x1p-126)) - most - 1;
     std::atomic<uint32_t> seen{mode != SM_NDIMAGE_CONSTANT || static_cast<float>(cval) != 0 ? 0u : std::signbit(cval) ? 2u : 1u};
     parallel::parallel_for(elements, uint64_t{1} << 16, [&](unsigned, uint64_t begin, uint64_t end) {
         constexpr uint64_t block = 1 << 14;
         for (uint64_t i = begin; i < end && seen.load(std::memory_order_relaxed) != 3; i += block) {
-            Bits plus = 0, minus = 0;
+            Bits plus = 0, minus = 0, tiny = 0;
             for (uint64_t k = i; k < std::min(i + block, end); ++k) {
                 const Bits bits = std::bit_cast<Bits>(samples[k]);
                 plus |= bits <= most, minus |= Bits(bits - sign) <= most;
+                tiny |= Bits((bits & ~sign) - most - 1) < subnormals;
             }
-            if (plus | minus) seen.fetch_or(uint32_t(plus) | uint32_t(minus) << 1, std::memory_order_relaxed);
+            if (plus | minus | tiny) seen.fetch_or(tiny ? 3 : uint32_t(plus) | uint32_t(minus) << 1, std::memory_order_relaxed);
         }
     });
     return seen.load() == 3;
 }
 
-// Whether the general kernels, which serve until the network for a call is compiled, may give other signs of zero than it will.
+// Whether the general kernels, which serve until the network for a call is compiled, may give other bits than it will.
 static bool signs_may_change(const router::Decision& decision, const sm_array& input, uint64_t elements, uint32_t mode, double cval) {
     if (!decision.compiling || decision.engine != SM_EXECUTION_GPU) return false;
     return input.dtype == SM_FLOAT32   ? has_both_zeros(static_cast<const float*>(input.data), elements, mode, cval)
