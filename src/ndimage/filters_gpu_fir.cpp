@@ -524,7 +524,8 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
     const double nominal_ns = Balance::gpu_cost(program) * static_cast<double>(limit * rows.elements) * 1e-3;
     std::vector<uint64_t> ends;
     if (separable && limit * rows.elements >= (uint64_t{1} << 20)) {
-        const uint64_t wanted = std::clamp<uint64_t>(static_cast<uint64_t>(nominal_ns / 700e3), limit < rows.count ? 2 : 4, 8);
+        const uint64_t wanted = limit < rows.count ? std::clamp<uint64_t>(static_cast<uint64_t>(nominal_ns / 700e3), 2, 8)
+                                                   : std::min<uint64_t>(1 + elements / 7'000'000, 6);
         const uint64_t bands = std::min(wanted, runner.loads() / (2 * row_step));
         const double early = limit < rows.count ? 0.25 : 0.0;
         for (uint64_t i = 1; i < bands; ++i)
