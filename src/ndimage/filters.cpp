@@ -64,7 +64,8 @@ router::Times dense_times(sm_context* context, const sm_array& input, const arra
     for (uint32_t d = 0; d + 2 < shape.ndim; ++d) images *= window[d]; // no more than 2^20
     const bool scattered = images >= 7 && window[shape.ndim - 1] == 1 && array::is_float(input.dtype);
     const double cpu = scattered ? 30 + 8.5 * taps : (width == 8 ? 45 + 3.3 * taps : 22 + 3.6 * taps) + 30 * volume; // picoseconds per element
-    const double gpu = load + 0.45 * taps + (axes > 2 ? 40 : 0);
+    // The general kernel, which reads the taps one by one, serves arrays of more axes than the tiles have.
+    const double gpu = axes > 3 ? load + 20 * taps : load + 0.45 * taps + (axes > 2 ? 40 : 0);
     const double thousands = static_cast<double>(shape.elements) * 1e-3;
     if (const router::Sums setting = router::sums_setting(); setting != router::Sums::by_time)
         return setting == router::Sums::single ? router::Times{1, 0} : router::Times{0, 1};
@@ -344,6 +345,15 @@ bool fills_with_nonfinite(const std::vector<Pass>& passes) {
     });
 }
 
+// Whether NaNs keep a plan's minima and maxima from the GPU. Its kernels for long windows, which work
+// in blocks, spread them over a whole block, and only the exact engine can tell the sample that a window
+// longer than its line begins with.
+bool nans_go_to_cpu(const std::vector<Pass>& passes) {
+    return shortens(passes) || std::any_of(passes.begin(), passes.end(), [](const Pass& pass) {
+        return (pass.kind == SM_NDIMAGE_MINIMUM || pass.kind == SM_NDIMAGE_MAXIMUM) && gpu_minmax_use_vanherk(pass);
+    });
+}
+
 // The engine for a plan, by the times expected of both or, for the few plans
 // without such an estimate, by the work. Input that single precision cannot hold
 // loses digits on the GPU: such arrays go there only if the work is large, too.
@@ -358,14 +368,17 @@ router::Decision decide(sm_context* context, const auto& plan, const sm_array& i
         const auto native = [&](const std::vector<Pass>& chain) { return native_minmax(chain, input.dtype, plan.out_dtype); };
         const bool all_native = std::all_of(chains.begin(), chains.end(), native), narrow = plan.shape.dims[plan.shape.ndim - 1] < 64;
         const bool tiles = plan_minmax_tiles(plan).has_value();
-        if (tiles || (all_native && narrow)) {
-            const bool loose = work >= family.gpu_min_work, nans = seems_to_hold(Special::nan, input, plan.shape.elements);
+        const bool fills = array::is_float(input.dtype) && std::any_of(chains.begin(), chains.end(), [](const std::vector<Pass>& chain) {
+            return std::any_of(chain.begin(), chain.end(), [](const Pass& pass) { return pass.mode == SM_NDIMAGE_CONSTANT && std::isnan(pass.cval); });
+        });
+        if (tiles || (all_native && (narrow || fills))) {
+            const bool loose = work >= family.gpu_min_work, nans = fills || seems_to_hold(Special::nan, input, plan.shape.elements);
             router::Times times = rectangle_times(plan.shape, input.dtype, chains, is_resident(context, input, plan.shape), tiles, nans);
             for (const auto& chain : chains)
                 if (!native(chain)) times.cpu *= 2; // the engine in double precision
             // The exact engine keeps the digits, and SciPy's order of NaNs and zeros, that calls of this size have always had.
             if ((!fits_single || array::is_float(input.dtype)) && !loose) times.gpu = HUGE_VAL;
-            if (nans && std::any_of(chains.begin(), chains.end(), shortens)) times.gpu = HUGE_VAL;
+            if (nans && std::any_of(chains.begin(), chains.end(), nans_go_to_cpu)) times.gpu = HUGE_VAL;
             return router::decide(context, times, route, input.dtype);
         }
         if (all_native) {
@@ -612,14 +625,14 @@ sm_status sm_ndimage_separable_filter_to(sm_context* context, const sm_array* in
             const bool allow_fallback = options->execution == SM_EXECUTION_AUTO;
             // Calls that single precision took over from the CPU engine keep its NaN.
             const bool finite_only = allow_fallback && ((work < ndimage::family.gpu_min_work && ndimage::nonfinite_differs(plan.passes)) ||
-                                                        ndimage::shortens(plan.passes));
+                                                        ndimage::nans_go_to_cpu(plan.passes));
             result = ndimage::run_gpu(context, plan, *input, allow_fallback, reason, /*dense_safe=*/false,
                                       allow_fallback ? &engine : nullptr, finite_only);
             if (result) {
                 compute_dtype = SM_FLOAT32;
             } else {
                 engine = SM_EXECUTION_CPU;
-                result = ndimage::run_cpu(context, plan, input->data);
+                result = ndimage::run_cpu(context, plan, input->data, ndimage::is_like_gpu(context, plan, route, input->dtype, work));
             }
 #else
             throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
@@ -837,14 +850,14 @@ sm_status sm_ndimage_composite_filter(sm_context* context, const sm_array* input
             const bool allow_fallback = options->execution == SM_EXECUTION_AUTO;
             const auto some = [&](auto&& has) { return std::any_of(plan.chains.begin(), plan.chains.end(), has); };
             const bool finite_only = allow_fallback && ((work < ndimage::family.gpu_min_work && some(ndimage::nonfinite_differs)) ||
-                                                        some(ndimage::shortens));
+                                                        some(ndimage::nans_go_to_cpu));
             result = ndimage::run_gpu_composite(context, plan, *input, allow_fallback, reason,
                                                 allow_fallback ? &engine : nullptr, finite_only);
             if (result) {
                 compute_dtype = SM_FLOAT32;
             } else {
                 engine = SM_EXECUTION_CPU;
-                result = ndimage::run_cpu_composite(context, plan, input->data);
+                result = ndimage::run_cpu_composite(context, plan, input->data, ndimage::is_like_gpu(context, plan, route, input->dtype, work));
             }
 #else
             throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");

@@ -49,7 +49,9 @@ namespace {
 // Strict precision has its rule from before the streamed engine: the time that
 // the GPU saves over the older engine's cost must come to its fixed cost, against
 // the threads that the user asked for. Double precision loses digits on the GPU,
-// so it has to pass that rule as well.
+// so it has to pass that rule as well, and so do lengths that only the older
+// engine covers, which has fewer digits than SciPy. Where the rule has always
+// sent single precision to the GPU, SciPy must be clearly quicker to get it.
 constexpr double device_fixed_ns = 300e3;
 constexpr double device_ns_per_point = 0.35;
 constexpr double device_ns_per_point_double = 1.0;
@@ -62,6 +64,8 @@ constexpr double host_c2r_factor = 0.75;  // irfft, and fft of a real input
 // The GPU must be predicted this much faster before a call leaves SciPy: at
 // break-even nothing is gained for the single-precision arithmetic.
 constexpr double required_advantage = 1.25;
+// And SciPy this much before it takes over a call that has been the GPU's.
+constexpr double takeover_advantage = 1.35;
 const router::Family family{"fft", static_cast<uint64_t>(required_advantage * device_fixed_ns)};
 
 double host_ns_per_point(uint64_t length) {
@@ -836,14 +840,21 @@ void describe_staged(const Call& call, const Limits& limits, bool prepare, sm_ff
 
 // Routes a checked call: the decision, or SM_ENOTSUP when it stays on the CPU.
 router::Decision route(sm_context* context, const Call& call, const sm_route_options& options) {
-    const auto by_time = [&] { return router::decide(context, expected_times(call, call.host_threads), options, call.in_dtype); };
     const auto by_saving = [&] {
         const double device = call.points * (array::is_double(call.in_dtype) ? device_ns_per_point_double : device_ns_per_point);
         const double saved = std::clamp(call.host_ns / call.asked_threads - required_advantage * device, 0.0, 1.8e19);
         return router::decide(context, family, options, call.in_dtype, static_cast<uint64_t>(saved));
     };
-    router::Decision decision = options.precision == SM_PRECISION_STRICT ? by_saving() : by_time();
-    if (decision.engine == SM_EXECUTION_GPU && options.precision != SM_PRECISION_STRICT && array::is_double(call.in_dtype)) decision = by_saving();
+    router::Decision decision = by_saving();
+    if (options.precision != SM_PRECISION_STRICT && options.execution == SM_EXECUTION_AUTO) {
+        router::Times times = expected_times(call, call.host_threads);
+        if (decision.engine == SM_EXECUTION_GPU) {
+            if (!array::is_double(call.in_dtype)) times.gpu /= takeover_advantage * router::gpu_advantage;
+            decision = router::decide(context, times, options, call.in_dtype);
+        } else if (!array::is_double(call.in_dtype) && stream::covers(streamed_request(call))) {
+            decision = router::decide(context, times, options, call.in_dtype);
+        }
+    }
     if (decision.engine != SM_EXECUTION_GPU) {
         if (options.execution == SM_EXECUTION_CPU)
             throw Error(SM_ENOTSUP, "there is no native CPU FFT; SciPy's is used");

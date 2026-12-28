@@ -306,6 +306,14 @@ def threaded(reference, kind, x, arguments, why, workers, plan):
     return f"SciPy with workers={threads}", call
 
 
+def _is_smooth(length):
+    """Whether a length has small factors only, for which SciPy splits a transform into few steps."""
+    for factor in (2, 3, 5, 7, 11):
+        while length and length % factor == 0:
+            length //= factor
+    return length == 1
+
+
 def _useful_threads(x, kind):
     """How many threads SciPy gains from for a transform of this size (measured on 16 cores)."""
     if not _THREADED_FALLBACK or x.size < _THREADED_MIN_POINTS * (1 if x.dtype.kind == "c" else 2):
@@ -314,7 +322,7 @@ def _useful_threads(x, kind):
     if x.ndim > 1:
         return cores if x.size >= 1 << 17 else min(cores, 8)
     if kind == C2R:
-        return cores if x.size > 1 << 21 else min(cores, 4)
+        return cores if x.size > 1 << 21 or not _is_smooth(2 * (x.size - 1)) else min(cores, 4)
     return cores if x.size >= 1 << 19 else min(cores, 8)
 
 
@@ -329,7 +337,8 @@ def _one_dimensional(name, kind):
         try:
             return _transform_1d(function, kind, x, n, axis, norm, overwrite_x, workers, plan)
         except Declined as why:
-            how = threaded(reference, kind, x, (n, axis, norm, overwrite_x), why, workers, plan)
+            # SciPy rejects axis=None here, which the threads would take for all axes.
+            how = None if axis is None else threaded(reference, kind, x, (n, axis, norm, overwrite_x), why, workers, plan)
             if how is not None:
                 raise NotAccelerated(f"{why}; {how[0]}", run=how[1]) from None
             raise NotAccelerated(str(why), context=_delegating_to_scipy) from None

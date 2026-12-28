@@ -337,13 +337,14 @@ private:
         if (!below_ && !(nans_ && plan_.rows.size > 1)) return input_ + t * width_ + input_left_;
         return ring_.get() + held_row(t) * pitch_;
     }
-    // Where the ring holds input row t; makes it if it does not.
-    size_t held_row(int64_t t) {
+    // Where the ring holds input row t; makes it if it does not. The ring drops the row that was
+    // asked for longest ago, not counting a mere look at one.
+    size_t held_row(int64_t t, bool look = false) {
         ++clock_;
         size_t oldest = 0;
         for (size_t k = 0; k < tags_.size(); ++k) {
             if (tags_[k] == t) {
-                stamps_[k] = clock_;
+                if (!look) stamps_[k] = clock_;
                 return k;
             }
             if (stamps_[k] < stamps_[oldest]) oldest = k;
@@ -364,7 +365,8 @@ private:
     void put_nans_of(int64_t t, T* out, size_t n) {
         if (t < 0 || t >= height_) t = extend(t, height_, plan_.rows.mode);
         if (t < 0) return;
-        const size_t k = held_row(t);
+        // Rows leave the ring in the order that windows begin with them, so this one must not move back.
+        const size_t k = held_row(t, true);
         if (nan_rows_[k]) simd::put_nans(raw_.get() + k * pitch_, out, n);
     }
     // Has the rows of a window made in ascending order, which is the cheap one

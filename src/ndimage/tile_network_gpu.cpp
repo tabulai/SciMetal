@@ -208,7 +208,7 @@ bool has_network(const NetworkFilter& filter, Job& job, ExtendedLayout& layout, 
     if (setting == 0 || (setting == 1 && elements < (uint64_t{1} << 14)) || std::isnan(filter.cval)) return false;
     // Kernels index with 32 bits, and the margins of a thin array can be many times its size.
     return describe(filter, job, layout, key) && layout.elements() <= INT32_MAX &&
-           static_cast<uint64_t>(layout.elements()) <= 2 * elements + (1 << 16);
+           static_cast<uint64_t>(layout.elements()) <= 4 * elements + (1 << 16);
 }
 
 void encode(sm_context* context, gpu::Batch& batch, const Kernel& kernel, const Params& params, const sm_buffer* source,

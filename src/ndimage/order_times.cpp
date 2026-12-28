@@ -129,28 +129,35 @@ SelectionTimes with_networks(auto&& estimate, auto&& ready) {
 }
 } // namespace
 
-SelectionTimes footprint_times(sm_context* context, const sm_array& input, const DenseMinMaxPlan& first,
-                               const DenseMinMaxPlan* second) {
+// `compiled`: by networks, or else by the general kernels.
+static router::Times footprint_estimate(sm_context* context, const sm_array& input, const DenseMinMaxPlan& first,
+                                        const DenseMinMaxPlan* second, bool compiled) {
     const uint32_t dtype = first.in_dtype;
     const double bytes = static_cast<double>(array::dtype_size(dtype)), again = bytes == 8 ? 60 : loading(dtype, true);
-    const double load = loading(dtype, is_resident(context, input, first.shape));
+    double cpu = 6, gpu = 0, fixed = 0, ends = 0;
+    for (const DenseMinMaxPlan* plan : {&first, second}) {
+        if (!plan) continue;
+        ends += row_ends(plan->shape, plan->taps, 2.5, bytes == 1 ? 1.5 : 0.75);
+        const double taps = static_cast<double>(plan->taps.taps.size());
+        // Heights are added in double precision.
+        cpu += plan->taps.has_structure ? (bytes == 8 ? 2 : 32) + 0.9 * taps : 2.1 * std::sqrt(taps);
+        gpu += plan == &first ? loading(dtype, is_resident(context, input, first.shape)) : again;
+        gpu += compiled && !plan->taps.has_structure ? network_extreme(plan->shape, taps) : general_tap(plan->shape, plan->taps) * taps;
+        fixed += 400;
+    }
+    return {nanoseconds(60, first.shape.elements, cpu * bytes) + ends, nanoseconds(fixed, first.shape.elements, gpu)};
+}
+
+bool cores_beat_general_kernels(sm_context* context, const sm_array& input, const DenseMinMaxPlan& first, const DenseMinMaxPlan* second) {
+    const router::Times times = footprint_estimate(context, input, first, second, false);
+    return times.cpu < times.gpu * router::gpu_advantage;
+}
+
+SelectionTimes footprint_times(sm_context* context, const sm_array& input, const DenseMinMaxPlan& first,
+                               const DenseMinMaxPlan* second) {
     const bool sums = first.taps.has_structure || (second && second->taps.has_structure);
-    if (sums && !array::is_float(dtype)) return {{0, 1}}; // the GPU could wrap around elsewhere than the CPU
-    return with_networks(
-        [&](bool compiled) {
-            double cpu = 6, gpu = 0, fixed = 0, ends = 0;
-            for (const DenseMinMaxPlan* plan : {&first, second}) {
-                if (!plan) continue;
-                ends += row_ends(plan->shape, plan->taps, 2.5, bytes == 1 ? 1.5 : 0.75);
-                const double taps = static_cast<double>(plan->taps.taps.size());
-                // Heights are added in double precision.
-                cpu += plan->taps.has_structure ? (bytes == 8 ? 2 : 32) + 0.9 * taps : 2.1 * std::sqrt(taps);
-                gpu += plan == &first ? load : again;
-                gpu += compiled && !plan->taps.has_structure ? network_extreme(plan->shape, taps) : general_tap(plan->shape, plan->taps) * taps;
-                fixed += 400;
-            }
-            return router::Times{nanoseconds(60, first.shape.elements, cpu * bytes) + ends, nanoseconds(fixed, first.shape.elements, gpu)};
-        },
+    if (sums && !array::is_float(first.in_dtype)) return {{0, 1}}; // the GPU could wrap around elsewhere than the CPU
+    return with_networks([&](bool compiled) { return footprint_estimate(context, input, first, second, compiled); },
         [&](std::chrono::microseconds patience) {
             return sums || (gpu_network_ready(first, patience) && (!second || gpu_network_ready(*second, patience)));
         });

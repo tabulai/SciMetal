@@ -322,11 +322,18 @@ static BufferPtr run_rank_in_single(sm_context* context, const RankPlan& plan, c
             return run_cpu_rank(context, single, samples, loose);
         });
     };
+    const bool own_kernel = prefers_median_kernel(plan);
     const bool doubtful = specials && ((plan.mode == SM_NDIMAGE_CONSTANT && std::isnan(plan.cval)) ||
-                                       (decision.compiling && seems_to_hold(Special::nonfinite, input, plan.shape.elements)));
-    if (decision.stands_in || doubtful || signs_may_change(decision, input, plan.shape.elements, plan.mode, plan.cval))
-        if (BufferPtr result = by_cpu()) return result;
-    BufferPtr result = run_gpu_rank(context, plan, input, {allow_fallback, loose, specials}, reason);
+                                       ((decision.compiling || own_kernel) && seems_to_hold(Special::nonfinite, input, plan.shape.elements)));
+    BufferPtr result;
+    if (!doubtful) {
+        if (decision.stands_in || signs_may_change(decision, input, plan.shape.elements, plan.mode, plan.cval))
+            if ((result = by_cpu())) return result;
+        result = run_gpu_rank(context, plan, input, {allow_fallback, loose, specials}, reason);
+    }
+    // The kernels for medians of short rows leave NaNs to the networks.
+    if (!result && specials && own_kernel && gpu_network_ready(plan, std::chrono::microseconds(0)))
+        result = run_gpu_rank(context, plan, input, {allow_fallback, loose, specials, /*network_only=*/true}, reason);
     if (result) engine = SM_EXECUTION_GPU;
     else if (specials) result = by_cpu();
     return result;
@@ -337,7 +344,7 @@ static BufferPtr run_rank_in_single(sm_context* context, const RankPlan& plan, c
 static BufferPtr run_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan, const sm_array& input, const router::Decision& decision,
                                   bool allow_fallback, bool loose, uint32_t& engine, uint32_t& compute_dtype, std::string& reason) {
 #if defined(SM_ENABLE_METAL)
-    const bool finite_only = loose && cpu_filters_dense_rows(plan);
+    const bool finite_only = loose && cpu_filters_dense_rows(plan) && cores_beat_general_kernels(context, input, plan);
     BufferPtr result = run_in_single(input, plan.shape.elements, decision, finite_only,
         signs_may_change(decision, input, plan.shape.elements, plan.mode, plan.cval), engine,
         [&] { return run_gpu_dense_minmax(context, plan, input, {allow_fallback, loose, finite_only}, reason); },
@@ -452,7 +459,8 @@ sm_status sm_ndimage_dense_composite_filter(sm_context* context, const sm_array*
         } else if (decision.engine == SM_EXECUTION_GPU || decision.stands_in) {
 #if defined(SM_ENABLE_METAL)
             const ndimage::GpuMorphOptions gpu{options->execution == SM_EXECUTION_AUTO, loose,
-                                               loose && ndimage::cpu_filters_dense_rows(first) && ndimage::cpu_filters_dense_rows(second)};
+                                               loose && ndimage::cpu_filters_dense_rows(first) && ndimage::cpu_filters_dense_rows(second) &&
+                                                   ndimage::cores_beat_general_kernels(context, *input, first, &second)};
             // b = second(x), or second(first(x)), by an engine that makes one filter of the two at a time.
             const auto both = [&](auto&& filtered) {
                 sm_array next = *input;
@@ -607,7 +615,8 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
         const router::Decision decision =
             ndimage::decide(context, route, input->dtype, loose, [&] { return ndimage::rank_times(context, *input, plan); });
         if (!loose && shape.ndim == 1 && out_dtype == input->dtype &&
-            ndimage::holds_special(*input, shape.elements, route.precision == SM_PRECISION_STRICT))
+            ((array::is_float(out_dtype) && plan.mode == SM_NDIMAGE_CONSTANT && std::isnan(plan.cval)) ||
+             ndimage::holds_special(*input, shape.elements, route.precision == SM_PRECISION_STRICT)))
             throw Error(SM_ENOTSUP, "SciPy has an algorithm of its own for 1-D arrays, with its own order of NaNs and zeros of both signs");
 
         sm::detail::BufferPtr result;

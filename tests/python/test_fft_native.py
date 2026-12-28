@@ -452,6 +452,25 @@ def test_device_policies_and_the_crossover():
             check("fft", random((2, 8), np.complex64))         # forced: any size
 
 
+def test_lengths_with_large_factors_keep_scipys_digits():
+    # Only the older GPU engine covers them, which has fewer digits: they go there only when it pays well.
+    for shape in ((100, 1021), (60, 1787), (25, 4093)):
+        x = random(shape, np.complex64)
+        for name, y in (("fft", x), ("rfft", x.real.copy()), ("irfft", x)):
+            with scimetal.device("auto"), scimetal.precision("fast"):
+                result = getattr(mfft, name)(y)
+                assert scimetal.last_route().engine == "scipy"
+                assert error(result, reference(name, y)) < 4e-7
+
+
+@pytest.mark.parametrize("policy", ["fast", "strict"])
+@pytest.mark.parametrize("name", ["fft", "ifft", "rfft", "irfft"])
+def test_one_dimensional_transforms_need_an_axis(name, policy):
+    x = random((64, 512), np.float64)
+    with scimetal.precision(policy), pytest.raises(TypeError):
+        getattr(mfft, name)(x, axis=None)
+
+
 def test_small_inputs_go_to_scipy_by_default():
     small = random((4, 512), np.complex64)
     with scimetal.device("auto"), scimetal.precision("fast"):

@@ -1,4 +1,6 @@
 """Images whose last axis holds colours, and stacks of images: the GPU kernels join such axes to others."""
+import time
+
 import numpy as np
 import pytest
 import scipy.ndimage as scipy_ndimage
@@ -50,3 +52,23 @@ def test_large_colour_image(dtype):
     weights /= weights.sum()
     actual, expected = (module.convolve(x, weights, output="f") for module in (ndimage, scipy_ndimage))
     np.testing.assert_allclose(actual, expected, rtol=0, atol=2e-4, strict=True)
+
+
+@pytest.mark.parametrize("dtype", ["f", "d", "u1"])
+@pytest.mark.parametrize("shape", [(310, 300, 3), (300, 310, 2), (260, 270, 4), (90_000, 3), (120_000, 2)])
+def test_medians_against_scipy_in_first_and_later_calls(shape, dtype):
+    x = (np.random.default_rng(4).random(shape) * 250).astype(dtype)
+    for size in ((3, 3), (5, 5)) if len(shape) == 2 else ((3, 3, 1), (5, 5, 1), (3, 3, 3)):
+        expected = scipy_ndimage.median_filter(x.astype("f") if dtype == "d" else x, size)
+        for _ in range(3):  # before and after the GPU has got a kernel for it
+            actual = ndimage.median_filter(x, size)
+            np.testing.assert_array_equal(actual.astype(expected.dtype), expected, strict=True)
+            time.sleep(.05)
+
+
+@pytest.mark.parametrize("dtype", ["d", "i4", "u4"])
+def test_dense_windows_keep_the_digits_of_wide_types(dtype):
+    x = (np.random.default_rng(5).random((500, 600, 3)) * 2e9).astype(dtype)
+    weights = np.random.default_rng(6).random((3, 3, 1))
+    actual, expected = (module.correlate(x, weights, output="d") for module in (ndimage, scipy_ndimage))
+    np.testing.assert_allclose(actual, expected, rtol=1e-13, strict=True)

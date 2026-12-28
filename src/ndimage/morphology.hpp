@@ -99,14 +99,15 @@ inline int gpu_median_side(const RankPlan& plan) noexcept {
     const bool square = plan.shape.ndim == 2 && plan.all_true_footprint && plan.fshape[1] == side;
     return square && (side == 3 || side == 5 || side == 7) && plan.rank == side * side / 2 ? static_cast<int>(side) : 0;
 }
-// Whether that kernel is quicker than a network, as it is on rows of a few samples.
+// Whether that kernel is as quick as a network, as it is on rows of a few samples. It has no place for NaNs.
 inline bool prefers_median_kernel(const RankPlan& plan) noexcept {
     return plan.shape.dims[plan.shape.ndim - 1] < 16 && gpu_median_side(plan);
 }
 
-// `finite_only`: arrays with NaNs or infinities are for the CPU, too.
+// `finite_only`: arrays with NaNs or infinities are for the CPU, too, unless a network takes them.
+// `network_only`: no other kernel is to run.
 struct GpuMorphOptions {
-    bool allow_cpu_fallback, loose = false, finite_only = false;
+    bool allow_cpu_fallback, loose = false, finite_only = false, network_only = false;
 };
 BufferPtr run_gpu_dense_minmax(sm_context*, const DenseMinMaxPlan&, const sm_array& input,
                                const GpuMorphOptions&, std::string& overflow_reason);

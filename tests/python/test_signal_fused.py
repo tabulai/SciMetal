@@ -201,3 +201,13 @@ def test_method_prediction_is_remembered_per_policy():
     with scimetal.precision("strict"):
         ms.choose_conv_method(in1, in2)
         assert scimetal.last_route().policy == "strict"
+
+
+@pytest.mark.parametrize("policy", ["fast", "strict"])
+def test_nothing_convolved_with_huge_numbers_is_nothing(policy):
+    # In single precision the numbers would be infinite, and their products with zero NaN.
+    with scimetal.precision(policy):
+        for shape, window in (((300, 310), (9, 8)), ((900, 1000), (40, 30)), ((200_000,), (300,))):
+            zeros, huge = np.zeros(shape), np.full(window, 1e300)
+            for name in ("fftconvolve", "oaconvolve", "convolve", "correlate"):
+                np.testing.assert_array_equal(getattr(ms, name)(zeros, huge), getattr(ss, name)(zeros, huge) * 0, strict=True)

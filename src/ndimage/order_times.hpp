@@ -31,5 +31,7 @@ struct SelectionTimes : router::Times {
     bool compiling = false; // the GPU takes such calls as soon as the networks are compiled, but not yet
 };
 SelectionTimes footprint_times(sm_context*, const sm_array& input, const DenseMinMaxPlan&, const DenseMinMaxPlan* second = nullptr);
+// Whether the cores are quicker with it than the GPU's general kernels, which take NaNs as they do.
+bool cores_beat_general_kernels(sm_context*, const sm_array& input, const DenseMinMaxPlan&, const DenseMinMaxPlan* second = nullptr);
 SelectionTimes rank_times(sm_context*, const sm_array& input, const RankPlan&);
 } // namespace sm::detail::ndimage

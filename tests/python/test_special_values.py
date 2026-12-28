@@ -118,3 +118,84 @@ def test_first_and_later_calls_give_the_same_bits():
         for _ in range(4):
             time.sleep(.1)
             assert_same_bits(call(), first)
+
+
+@pytest.mark.parametrize("dtype", ["f", "d"])
+@pytest.mark.parametrize("mode", ["reflect", "nearest", "mirror", "wrap", "constant"])
+def test_sliding_extremes_follow_scipy_past_nans(mode, dtype):
+    # While a NaN is in SciPy's queue, a sample as good as the head drops better ones behind it.
+    random = np.random.default_rng(11)
+    for shape, axis in (((40_000,), 0), ((60, 900), 1), ((900, 60), 0), ((40, 50, 60), 1)):
+        length = shape[axis]
+        for nans in (0, 1, 40, length):
+            x = special(shape, dtype, int(random.integers(1 << 30)), nans=0)
+            x.flat[random.integers(0, x.size, nans)] = np.nan
+            for size in (2, 9, 33, 70, min(length, 700)):
+                origin = int(random.integers(-(size // 2), (size - 1) // 2 + 1))
+                name = str(random.choice(["minimum_filter1d", "maximum_filter1d"]))
+                options = dict(size=size, axis=axis, mode=mode, cval=.5, origin=origin)
+                with scimetal.precision("strict"):
+                    actual = getattr(ndimage, name)(x, **options)
+                assert_same_bits(actual, getattr(scipy_ndimage, name)(x, **options))
+
+
+@pytest.mark.skipif(not _native.has_metal(), reason="the rule for large arrays is that of the GPU's kernels")
+@pytest.mark.parametrize("dtype", ["f", "d"])
+@pytest.mark.parametrize("size", [9, 40, 75])
+def test_large_closing_starts_with_the_first_sample_of_a_window(size, dtype):
+    x = np.random.default_rng(12).standard_normal((1700, 1710)).astype(dtype)
+    x.flat[np.random.default_rng(13).integers(0, x.size, 300)] = np.nan
+
+    def follow(y, extreme, neutral, before):
+        for axis in (0, 1):
+            nan, n = np.isnan(y), y.shape[axis]
+            first = np.arange(n) - before
+            y = extreme(np.where(nan, neutral, y), size, axis, origin=before - size // 2)
+            y[np.take(nan, np.where(first < 0, -1 - first, first), axis)] = np.nan
+        return y
+
+    dilated = follow(x, scipy_ndimage.maximum_filter1d, -np.inf, size // 2 - (size % 2 == 0))
+    expected = follow(dilated, scipy_ndimage.minimum_filter1d, np.inf, size // 2)
+    actual = ndimage.grey_closing(x, size)  # in single precision or in the array's own
+    np.testing.assert_array_equal(actual.astype("f"), expected.astype("f"), strict=True)
+
+
+@pytest.mark.parametrize("dtype", ["f", "d"])
+@pytest.mark.parametrize("shape", [(60_000, 2), (50_000, 3), (30_000, 5), (15_000, 12), (300, 310, 3), (400, 300, 2)])
+def test_nans_rank_above_every_number_on_narrow_arrays(shape, dtype):
+    x = np.random.default_rng(14).standard_normal(shape).astype(dtype)
+    for nans in (1, 500):
+        x.flat[np.random.default_rng(nans).integers(0, x.size, nans)] = np.nan
+        for size in ((3, 3), (5, 5)) if len(shape) == 2 else ((3, 3, 1), (5, 5, 1), (3, 3, 3)):
+            taps = int(np.prod(size))
+            ordered = np.partition(windows(x.astype("f"), size).reshape(*x.shape, -1), taps // 2, axis=-1)[..., taps // 2]
+            for _ in range(3):  # before and after the GPU has got a kernel for it
+                np.testing.assert_array_equal(ndimage.median_filter(x, size).astype("f"), ordered, strict=True)
+                time.sleep(.05)
+
+
+@pytest.mark.parametrize("fill", [np.nan, np.inf, -np.inf])
+def test_fill_values_that_are_no_numbers(fill):
+    random = np.random.default_rng(15)
+    for shape in ((300, 200), (1100, 1000)):
+        for dtype in "fd":
+            x = random.standard_normal(shape).astype(dtype)
+            for size in (3, 8):
+                with np.errstate(invalid="ignore"):
+                    actual, expected = (module.uniform_filter(x, size, mode="constant", cval=fill) for module in (ndimage, scipy_ndimage))
+                np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-6, strict=True)
+    line = random.standard_normal(3000)
+    for size in (3, 8, 25):
+        for name, options in (("median_filter", {}), ("rank_filter", dict(rank=1)), ("percentile_filter", dict(percentile=80))):
+            with scimetal.precision("strict"):
+                actual = getattr(ndimage, name)(line, size=size, mode="constant", cval=fill, **options)
+            assert_same_bits(actual, getattr(scipy_ndimage, name)(line, size=size, mode="constant", cval=fill, **options))
+
+
+def test_subnormal_numbers_are_the_same_in_every_call():
+    x = (np.random.default_rng(16).standard_normal((210, 220)) * 1e-39).astype("f")
+    for name, options in (("median_filter", dict(size=3)), ("rank_filter", dict(rank=3, size=5)), ("minimum_filter", dict(footprint=CORNER))):
+        expected = getattr(scipy_ndimage, name)(x, **options)
+        for _ in range(3):
+            assert_same_bits(getattr(ndimage, name)(x, **options), expected)
+            time.sleep(.05)
