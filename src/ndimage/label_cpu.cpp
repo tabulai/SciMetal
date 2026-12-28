@@ -279,7 +279,8 @@ private:
                 vst1q_u32(offsets, vreinterpretq_u32_u16(vaddw_u8(base, vget_low_u8(bytes))));
                 vst1q_u32(offsets + 4, vreinterpretq_u32_u16(vaddw_high_u8(base, bytes)));
                 const uint64_t cur_starts = run_starts(cur), up_starts = run_starts(up);
-                for (unsigned i = 0; i < 8; ++i) {
+                const uint32_t used = std::min(8u, (width_ - k * 64 + 7) / 8);
+                for (uint32_t i = 0; i < used; ++i) {
                     const auto byte = [i](uint64_t v) { return v >> (8 * i) & 255; };
                     const uint8x16_t ranks = vcombine_u8(vld1_u8(tables.rank[byte(cur_starts)]), vld1_u8(tables.rank[byte(up_starts)]));
                     const uint16x8_t offset = vreinterpretq_u16_u32(vld1q_dup_u32(offsets + i));
@@ -504,27 +505,25 @@ private:
             const uint64_t writable = uint64_t(tile.step ? 1 : tile.bottom - y) * width_;
             for (uint32_t k = tile.left; k < tile.right; ++k) {
                 const uint64_t x = uint64_t(k) * 64;
+                const uint32_t pixels = uint32_t(std::min<uint64_t>(64, width_ - x));
                 uint32_t tail[64], *const to = writable - x < 64 ? tail : row + x;
-                spread_labels(bits[k], parent + first[k], to);
-                if (to == tail) std::memcpy(row + x, tail, std::min<uint64_t>(64, width_ - x) * sizeof(uint32_t));
+                spread_labels(bits[k], parent + first[k], (pixels + 7) / 8, to);
+                if (to == tail) std::memcpy(row + x, tail, pixels * sizeof(uint32_t));
             }
         }
     }
 
-    // Writes 64 pixels, given their bits and the labels of the runs in them.
-    static void spread_labels(uint64_t bits, const uint32_t* labels, uint32_t* out) {
+    // Writes 8 pixels for each of the first `bytes` bytes of `bits`, given the labels of the runs in them.
+    static void spread_labels(uint64_t bits, const uint32_t* labels, uint32_t bytes, uint32_t* out) {
         if (bits + 1 <= 1) { // all background, or a single run
             const uint32x4_t all = vandq_u32(vld1q_dup_u32(labels), vreinterpretq_u32_u64(vdupq_n_u64(bits)));
-            for (uint32_t i = 0; i < 64; i += 8) {
-                vst1q_u32(out + i, all);
-                vst1q_u32(out + i + 4, all);
-            }
+            for (uint32_t i = 0; i < 8 * bytes; i += 4) vst1q_u32(out + i, all);
             return;
         }
         const uint64_t ends = bits & ~(bits >> 1);
         // Byte i of `before`: how many runs end before pixel 8 i.
         const uint64_t before = vget_lane_u64(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(ends))), 0) * 0x0101010101010101ull << 8;
-        for (uint32_t i = 0; i < 8; ++i) {
+        for (uint32_t i = 0; i < bytes; ++i) {
             const uint8x16_t next = vreinterpretq_u8_u32(vld1q_u32(labels + (before >> (8 * i) & 255)));
             const auto& shuffles = tables.spread[bits >> (8 * i) & 255];
             vst1q_u32(out + 8 * i, vreinterpretq_u32_u8(vqtbl1q_u8(next, vld1q_u8(shuffles[0]))));
@@ -560,8 +559,9 @@ struct Plan {
 };
 
 Plan plan_for(uint64_t height, uint64_t width) {
-    // Joining two strips takes as long as scanning several rows, so a lane should have some more.
-    const uint64_t lanes = parallel::choose_lanes(height * width, 16384);
+    // A short row takes as long as a whole word. Joining two strips takes as long as scanning several rows, so a lane should
+    // have some more.
+    const uint64_t lanes = parallel::choose_lanes(height * std::max<uint64_t>(width, 64), 16384);
     const uint64_t with_strips = std::min(lanes, std::max<uint64_t>(1, height / 16)), with_blocks = std::min(lanes, width / 2048);
     return with_blocks > with_strips ? Plan{unsigned(with_blocks), true} : Plan{unsigned(with_strips), false};
 }
@@ -582,7 +582,7 @@ bool cpu_labels_faster(uint64_t height, uint64_t width) {
     lay_down(height, width);
     // Rows are mostly overhead if they are short. Nanoseconds, fitted to random masks on an M1 Ultra.
     const double rows = double(height), pixels = rows * double(width);
-    return width >= 64 || (40 * rows + 0.9 * pixels) / plan_for(height, width).lanes < 350e3 + 0.15 * pixels;
+    return width >= 64 || (33 * rows + 1.1 * pixels) / plan_for(height, width).lanes < 400e3 + 0.5 * rows + 0.1 * pixels;
 }
 
 uint32_t cpu_label(sm_context* context, const uint8_t* mask, uint32_t height, uint32_t width, uint32_t* out) {
