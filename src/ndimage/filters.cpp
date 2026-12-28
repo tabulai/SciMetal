@@ -42,13 +42,24 @@ constexpr router::Family family{"ndimage.separable_filter", uint64_t{80} << 20};
 // single precision only after the last, so that every other pixel may be off by
 // one. That is the price of large arrays alone.
 constexpr router::Family lane_family{"ndimage.separable_filter", uint64_t{8} << 20};
-// Dense N-D correlation crossover (elements x non-zero taps), calibrated on
-// applegpu_g13d with bench/ndimage_filters.py --calibrate:
-//   5x5 2048^2 (100 Mi): CPU 1.04 ms vs GPU 1.42 ms (cpu wins)
-//   3x3 4096^2 (144 Mi): CPU 2.82 ms vs GPU 2.26 ms (gpu wins)
-//   5x5 2896^2 (200 Mi): CPU 2.41 ms vs GPU 2.12 ms (gpu wins)
-//   5x5 4096^2 (400 Mi): CPU 4.66 ms vs GPU 3.53 ms (gpu wins)
-constexpr router::Family dense_family{"ndimage.dense_filter", uint64_t{128} << 20};
+// What a dense N-D correlation takes on either engine, fitted to windows of 9 to 169
+// taps on an M1 Ultra: loading the input is most of it on the GPU, unless the array lies
+// in device memory already. The engines meet at 4096^2 for 3x3 taps and at 1024^2 for 13x13.
+router::Times dense_times(sm_context* context, const sm_array& input, const array::Shape& shape, uint64_t tap_count) {
+    const uint32_t width = array::dtype_size(input.dtype);
+    const double taps = static_cast<double>(std::max<uint64_t>(1, tap_count)), volume = shape.ndim > 2 ? 1 : 0;
+#if defined(SM_ENABLE_METAL)
+    const bool resident = shape.elements && find_owned(context, input.data, shape.elements * width);
+#else
+    constexpr bool resident = false;
+    (void)context;
+#endif
+    const double load = width == 8 ? (resident ? 50 : 66) : width == 4 ? (resident ? 12 : 48) : resident ? 5 : width == 2 ? 30 : 22;
+    const double cpu = (width == 8 ? 45 + 3.3 * taps : 22 + 3.6 * taps) + 30 * volume; // picoseconds per element
+    const double gpu = load + 0.45 * taps + 40 * volume;
+    const double thousands = static_cast<double>(shape.elements) * 1e-3;
+    return {20e3 + thousands * cpu, 360e3 + thousands * gpu};
+}
 constexpr uint64_t uniform_operations = 16;
 constexpr uint64_t strided_pass_operations = 12;
 
@@ -675,11 +686,8 @@ sm_status sm_ndimage_dense_filter(sm_context* context, const sm_array* input,
                     for (uint64_t i = 0; i < total_w; ++i) {
                         if (std::fabs(dense_options->weights[i]) > DBL_EPSILON) ++dense_taps;
                     }
-                    uint64_t dense_work = 0;
-                    if (sm_checked_mul(shape.elements, std::max<uint64_t>(1, dense_taps), &dense_work) != SM_OK)
-                        dense_work = UINT64_MAX;
                     const router::Decision decision =
-                        router::decide(context, ndimage::dense_family, *options, input->dtype, dense_work);
+                        router::decide(context, ndimage::dense_times(context, *input, shape, dense_taps), *options, input->dtype);
                     if (decision.engine == SM_EXECUTION_GPU) {
 #if defined(SM_ENABLE_METAL)
                         std::string reason;
@@ -717,11 +725,8 @@ sm_status sm_ndimage_dense_filter(sm_context* context, const sm_array* input,
             out_dtype != SM_FLOAT32)
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
 
-        uint64_t work = 0;
-        if (sm_checked_mul(shape.elements, std::max<uint64_t>(1, taps.taps.size()), &work) != SM_OK)
-            work = UINT64_MAX;
         const router::Decision decision =
-            router::decide(context, ndimage::dense_family, route, input->dtype, work);
+            router::decide(context, ndimage::dense_times(context, *input, shape, taps.taps.size()), route, input->dtype);
 
         sm::detail::BufferPtr result;
         uint32_t engine = shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU};
