@@ -1,4 +1,5 @@
 #include "order_times.hpp"
+#include "sm/detail/parallel.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -156,7 +157,10 @@ SelectionTimes footprint_times(sm_context* context, const sm_array& input, const
 }
 
 SelectionTimes rank_times(sm_context* context, const sm_array& input, const RankPlan& plan) {
-    const double taps = static_cast<double>(plan.taps.taps.size()), cpu = cpu_rank_time(plan) + row_ends(plan.shape, plan.taps, 0, 2.2);
+    const double taps = static_cast<double>(plan.taps.taps.size());
+    double cpu = cpu_rank_time(plan) + row_ends(plan.shape, plan.taps, 0, 2.2);
+    // Both engines select the same samples, whichever has time for it, unless the GPU has to round them first.
+    if (plan.in_dtype == SM_FLOAT32 || array::is_small_int(plan.in_dtype)) cpu *= parallel::Crowding::factor();
     // The kernels take the input in as it arrives, which hides some of the loading.
     const double bytes = static_cast<double>(array::dtype_size(plan.in_dtype));
     const double load = bytes == 8 ? 40 : is_resident(context, input, plan.shape) ? bytes : 13 + 2.2 * bytes;

@@ -398,7 +398,10 @@ struct Balance {
         // Its clock rises with its share, so a leisurely pace is no reason to give it
         // less. Only a GPU that is slower than that gets less.
         gpu *= std::max(1.0, static_cast<double>(pace().load(std::memory_order_relaxed)) / 1.6);
-        lanes *= 1.1;
+        // Cores that others keep busy leave more to it.
+        const double crowding = parallel::Crowding::factor();
+        lanes *= 1.1 * crowding;
+        load *= crowding;
         const double n = elements * 1e-3; // cost to nanoseconds
         const double part = std::clamp((lanes - lead_ns / n) / (gpu + lanes - load), 0.0, 1.0);
         const double alone = n * lanes, divided = std::max(lead_ns + n * gpu * part, n * (load * part + lanes * (1.0 - part)));
@@ -506,7 +509,7 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
     if (!limit) {
         BufferPtr result = array::allocate(context, elements * array::dtype_size(call.out_dtype));
         filter->start(context, mutable_data(result.get()), lanes);
-        parallel::run_lanes(lanes, [&](unsigned lane) { filter->work(lane, readers[lane]); });
+        parallel::run_sharing_lanes(lanes, [&](unsigned lane) { filter->work(lane, readers[lane]); });
         trace_mark("filtered");
         if (!accept()) return BufferPtr{};
         if (call.engine) *call.engine = SM_EXECUTION_CPU;
@@ -539,7 +542,7 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
     Loader loader(runner, rows, ends);
     if (filter) filter->start(context, result, lanes);
     trace_mark("ready");
-    parallel::run_lanes(lanes, [&](unsigned lane) {
+    parallel::run_sharing_lanes(lanes, [&](unsigned lane) {
         loader.work(readers[lane]);
         if (filter) filter->work(lane, readers[lane]);
     });

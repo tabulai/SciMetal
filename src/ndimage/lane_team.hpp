@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <sched.h>
 #include <vector>
 
 namespace sm::detail::parallel {
@@ -41,10 +40,7 @@ public:
 
     // Returns once every task of the phase has run, with its writes visible. Only after work(), when all are claimed.
     void wait(unsigned phase, uint32_t tasks) const {
-        for (unsigned spins = 0; finished_[phase].value.load(std::memory_order_acquire) < tasks; ++spins) {
-            if (spins < 20000) pause();
-            else sched_yield();
-        }
+        for (Patience patience; finished_[phase].value.load(std::memory_order_acquire) < tasks;) patience.pause();
     }
 
     template<class F> void work_and_wait(unsigned lane, unsigned phase, uint32_t tasks, F&& task) {
@@ -56,11 +52,6 @@ private:
     struct alignas(128) Counter { std::atomic<uint32_t> value{0}; };
 
     uint32_t first(uint32_t tasks, unsigned share) const { return uint32_t(uint64_t(tasks) * share / lanes_); }
-    static void pause() {
-#if defined(__aarch64__)
-        __asm__ volatile("isb");
-#endif
-    }
 
     unsigned lanes_;
     Counter claimed_[max_phases][max_lanes];

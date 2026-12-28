@@ -23,7 +23,6 @@
 #include <atomic>
 #include <limits>
 #include <memory>
-#include <thread>
 #include <vector>
 
 #pragma STDC FP_CONTRACT OFF
@@ -509,7 +508,7 @@ public:
     }
     void work() {
         size_t mine = none;
-        for (unsigned spins = 0;;) {
+        for (parallel::Patience patience;;) {
             const int64_t left = left_.load(std::memory_order_relaxed);
             const int64_t rows = std::clamp<int64_t>(left / (4 * static_cast<int64_t>(lanes_)), least_, most_);
             const bool stuck = mine == none || !tracks_[mine]->ready();
@@ -518,17 +517,16 @@ public:
                 if (other != none) {
                     if (mine != none) release(mine);
                     mine = other;
-                    spins = 0;
+                    patience.restore();
                     continue;
                 }
             }
             if (stuck) {
                 if (open_.load(std::memory_order_acquire) == 0) return;
-                if (++spins < 4096) __builtin_arm_yield();
-                else std::this_thread::yield();
+                patience.pause();
                 continue;
             }
-            spins = 0;
+            patience.restore();
             Track& track = *tracks_[mine];
             const int64_t before = track.gone();
             track.run(rows);

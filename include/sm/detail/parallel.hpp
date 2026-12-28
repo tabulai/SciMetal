@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -13,6 +14,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <time.h>
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
 #include <sys/sysctl.h>
@@ -120,6 +122,84 @@ inline void run_lanes(unsigned lanes, F&& fn) {
     }
 #endif
     unexpected.rethrow();
+}
+
+inline uint64_t nanoseconds_of(bool this_thread) noexcept {
+#ifdef __APPLE__
+    return clock_gettime_nsec_np(this_thread ? CLOCK_THREAD_CPUTIME_ID : CLOCK_UPTIME_RAW);
+#else
+    timespec time{};
+    clock_gettime(this_thread ? CLOCK_THREAD_CPUTIME_ID : CLOCK_MONOTONIC, &time);
+    return static_cast<uint64_t>(time.tv_sec) * 1'000'000'000u + static_cast<uint64_t>(time.tv_nsec);
+#endif
+}
+
+// For a lane that has to wait for another one: call pause() until what it waits
+// for has happened. It watches closely first. When that takes long, the other lane
+// may be waiting for a core itself, so this one gives its own up for a while.
+class Patience {
+public:
+    void pause() noexcept {
+        if (++turns_ % 32) {
+#if defined(__aarch64__)
+            __asm__ volatile("isb");
+#endif
+            return;
+        }
+        const uint64_t now = nanoseconds_of(false);
+        if (!since_) since_ = now;
+        if (now - since_ < 100'000) return;
+        const timespec nap{0, 50'000};
+        nanosleep(&nap, nullptr);
+    }
+    void restore() noexcept { turns_ = 0, since_ = 0; }
+
+private:
+    unsigned turns_ = 0;
+    uint64_t since_ = 0;
+};
+
+// How much longer the lanes take than they would on cores of their own: 1 on a
+// quiet machine, more while other processes, or other threads of this one, want
+// the same cores. Only for choices that cannot change a result.
+class Crowding {
+public:
+    static double factor() noexcept {
+        const float value = value_.load(std::memory_order_relaxed);
+        if (value < noticeable) return 1.0;
+        // Work that went elsewhere meanwhile tells nothing about the cores: forget.
+        const double age = static_cast<double>(nanoseconds_of(false) - at_.load(std::memory_order_relaxed)) * 1e-9;
+        const double left = 1.0 + (static_cast<double>(value) - 1.0) * std::exp(-age / 0.3);
+        return left < noticeable ? 1.0 : left;
+    }
+    // A region that took `wall` nanoseconds, during which its lanes ran for `busy` in all.
+    static void observe(unsigned lanes, uint64_t wall, uint64_t busy) noexcept {
+        const double cores = std::min(lanes, hardware_lanes()), share = static_cast<double>(busy) / (static_cast<double>(wall) * cores + 1.0);
+        const float slower = static_cast<float>(std::clamp(0.85 / std::max(share, 0.01), 1.0, 16.0));
+        if (slower > noticeable && wall < 200'000) return; // as long as it may take to wake the threads
+        const float before = value_.load(std::memory_order_relaxed);
+        value_.store(before + (slower - before) * 0.4f, std::memory_order_relaxed);
+        at_.store(nanoseconds_of(false), std::memory_order_relaxed);
+    }
+private:
+    static constexpr float noticeable = 1.6f;
+    inline static std::atomic<float> value_{1.0f};
+    inline static std::atomic<uint64_t> at_{0};
+};
+
+// run_lanes() for lanes that share their work out among themselves, so that all
+// are busy to the end unless something keeps them from running: see Crowding.
+template<class F>
+inline void run_sharing_lanes(unsigned lanes, F&& fn) {
+    if (lanes <= 1) return run_lanes(lanes, fn);
+    std::atomic<uint64_t> busy{0};
+    const uint64_t begin = nanoseconds_of(false);
+    run_lanes(lanes, [&](unsigned lane) {
+        const uint64_t first = nanoseconds_of(true);
+        fn(lane);
+        busy.fetch_add(nanoseconds_of(true) - first, std::memory_order_relaxed);
+    });
+    Crowding::observe(lanes, nanoseconds_of(false) - begin, busy.load(std::memory_order_relaxed));
 }
 
 // Partitions [0, count) into up to max_lanes contiguous ranges [begin, end)

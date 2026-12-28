@@ -16,7 +16,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
-#include <thread>
 
 namespace sm::detail::signal::fused {
 namespace {
@@ -290,10 +289,7 @@ void run_phases(unsigned lanes, const std::array<int64_t, Phases>& items, const 
             }
             if (phase + 1 == Phases) return;
             if (own) counter.done.fetch_add(own, std::memory_order_release);
-            for (int spins = 0; counter.done.load(std::memory_order_acquire) < total; ++spins) {
-                if (spins < 4096) __builtin_arm_yield();
-                else std::this_thread::yield();
-            }
+            for (parallel::Patience patience; counter.done.load(std::memory_order_acquire) < total;) patience.pause();
         }
     });
 }
@@ -595,7 +591,7 @@ private:
             for (int64_t l = 0; l < L; ++l) first[l] = block + l < cut.blocks ? start + (block + l) * step : axis.n1;
             gather(in1_, row, first, n, x, peaks_[lane].of[0]);
             convolve(x, length, table_, SameSpectrum<T>{spectrum.data}, [&] {
-                while (!ready.load(std::memory_order_acquire)) __builtin_arm_yield();
+                for (parallel::Patience patience; !ready.load(std::memory_order_acquire);) patience.pause();
             });
             for (int64_t l = 0; l < L; ++l) {
                 first[l] = (block + l) * step;
