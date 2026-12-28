@@ -1,13 +1,36 @@
 #pragma once
-// Scalar selection that reproduces SciPy's rank filters bit for bit, one
-// window at a time, including the order in which it meets NaNs and zeros of
-// either sign. `buffer` holds the window in footprint order and is reordered.
+// What the engines for rank filters share: the type they compare samples in,
+// and the selection that reproduces SciPy's bit for bit, one window at a time.
+#include "core/array.hpp"
+#include "order_simd.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace sm::detail::ndimage {
+
+// The type in which samples are compared: unsigned integers after flipping the
+// sign bit, and double for 64-bit integers, as SciPy compares them.
+template<class In> struct Samples {
+    using T = std::conditional_t<sizeof(In) == 8, double,
+              std::conditional_t<std::is_floating_point_v<In>, In, std::make_unsigned_t<std::conditional_t<std::is_integral_v<In>, In, int>>>>;
+    static SM_SIMD_INLINE T load(In x) noexcept {
+        if constexpr (std::is_signed_v<In> && std::is_integral_v<In> && sizeof(In) < 8)
+            return static_cast<T>(static_cast<T>(x) ^ (T{1} << (8 * sizeof(In) - 1)));
+        else return static_cast<T>(x);
+    }
+    static SM_SIMD_INLINE In value(T x) noexcept {
+        if constexpr (std::is_same_v<In, T>) return x;
+        else if constexpr (sizeof(In) == 8) return array::cast_double_ndimage<In>(x);
+        else return static_cast<In>(static_cast<T>(x ^ (T{1} << (8 * sizeof(In) - 1))));
+    }
+};
+
+// The scalar selections below meet NaNs and zeros of either sign in SciPy's
+// order. `buffer` holds the window in footprint order and is reordered.
 
 // Exact replica of SciPy's NI_Select (ni_filters.c lines 675-708) for NaN-safe bit-identity.
 inline double scipy_ni_select(double* buffer, int64_t min_i, int64_t max_i, int64_t rank) noexcept {

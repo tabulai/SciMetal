@@ -69,8 +69,10 @@ inline bool use_sliding_rank(const RankPlan& plan) noexcept {
 BufferPtr run_cpu_dense_minmax(sm_context*, const DenseMinMaxPlan&, const void* input);
 BufferPtr run_cpu_rank(sm_context*, const RankPlan&, const void* input);
 
-// Vectorized rank engine (rank_simd.cpp). Returns false for windows it leaves to the scalar one.
+// Vectorized rank engine (rank_simd.cpp) and the one for long windows along one axis (rank_sliding.cpp).
+// They return false for windows they leave to another.
 bool run_cpu_rank_network(const RankPlan&, const void* input, void* output);
+bool run_cpu_rank_sliding(const RankPlan&, const void* input, void* output);
 
 // Vectorized dense min/max engine (dense_simd.cpp). Returns false for footprints it leaves to the scalar one.
 bool run_cpu_dense_rows(const DenseMinMaxPlan&, const void* input, void* output);
