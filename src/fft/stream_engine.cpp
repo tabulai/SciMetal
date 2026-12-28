@@ -11,11 +11,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <list>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 
 namespace sm::detail::fft::stream {
 namespace {
@@ -39,7 +40,7 @@ struct Pipeline {
 Pipeline resolve(Pass pass) {
     // Which kind a process uses never changes, so programs need not remember it.
     const std::string family = gpu::rendezvous_available() ? "sm_fft_shared_" : "sm_fft_";
-    const std::string kernel = family + (pass.split ? "split" : "pass_" + std::to_string(pass.elements));
+    const std::string kernel = family + (pass.split ? "split" : (pass.exact ? "exact_" : "pass_") + std::to_string(pass.elements));
     for (;;) {
         const gpu::Specialization constants = specialization(pass);
         MTL::ComputePipelineState* state = gpu::resolve_pipeline(kernel.c_str(), &constants);
@@ -58,13 +59,19 @@ struct Program {
     std::vector<std::vector<Pipeline>> bands;
     std::vector<Pipeline> rest;
 };
-const Plan& plan_of(const Program& program) { return *program.plan; }
+const std::shared_ptr<const Plan>& plan_of(const Program& program) { return program.plan; }
 
 namespace {
-std::shared_ptr<const Program> make_program(const Request& request, const Limits& limits, const Tuning* tuning) {
+std::shared_ptr<const Program> make_program(const Request& request, const Limits& limits, const Tuning* tuning,
+                                            const std::function<Exact()>& passes) {
     auto result = std::make_shared<Program>();
     result->request = request;
-    result->plan = build(request, limits, tuning);
+    if (request.exact) {
+        const Exact exact = passes ? passes() : Exact{};
+        if (!exact.empty()) result->plan = build(request, limits, tuning, &exact);
+    } else {
+        result->plan = build(request, limits, tuning);
+    }
     if (!result->plan) return result;
     // Building a pipeline takes tens of milliseconds, so build them side by side.
     std::vector<std::pair<const Pass*, Pipeline*>> jobs;
@@ -80,7 +87,7 @@ std::shared_ptr<const Program> make_program(const Request& request, const Limits
     std::vector<size_t> distinct, owner(jobs.size());
     for (size_t i = 0; i < jobs.size(); ++i) {
         const Pass& pass = *jobs[i].first;
-        std::string key = std::to_string(pass.elements) + (pass.split ? "s " : " ") + specialization(pass).key;
+        std::string key = std::to_string(pass.elements) + (pass.split ? "s " : pass.exact ? "e " : " ") + specialization(pass).key;
         const auto found = std::find(keys.begin(), keys.end(), key);
         owner[i] = static_cast<size_t>(found - keys.begin());
         if (found == keys.end()) {
@@ -99,9 +106,10 @@ std::shared_ptr<const Program> make_program(const Request& request, const Limits
 }
 } // namespace
 
-std::shared_ptr<const Program> program(const Request& request, const Limits& limits, const Tuning* tuning) {
+std::shared_ptr<const Program> program(const Request& request, const Limits& limits, const Tuning* tuning,
+                                       const std::function<Exact()>& passes) {
     if (tuning) {
-        std::shared_ptr<const Program> made = make_program(request, limits, tuning);
+        std::shared_ptr<const Program> made = make_program(request, limits, tuning, passes);
         return made->plan ? made : nullptr;
     }
     // Most recently used first. Requests that are not covered are remembered too.
@@ -117,7 +125,7 @@ std::shared_ptr<const Program> program(const Request& request, const Limits& lim
             }
         }
     }
-    std::shared_ptr<const Program> made = make_program(request, limits, nullptr);
+    std::shared_ptr<const Program> made = make_program(request, limits, nullptr, passes);
     std::lock_guard lock(mutex);
     cache.push_front(made);
     if (cache.size() > capacity) cache.pop_back();
@@ -257,10 +265,11 @@ private:
     bool dense_;
 };
 
-// Loads band after band on the performance cores; ready(i) runs once band i is
-// complete, on whichever core finished it.
-template<class Ready>
-float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, Ready&& ready) {
+// Loads band after band on the performance cores; first() runs before the
+// first lane joins in, ready(i) once band i is complete, on whichever core
+// finished it. Returns the largest magnitude of a narrowed input.
+template<class First, class Ready>
+float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, First&& first, Ready&& ready) {
     const Load& load = plan.load;
     const uint64_t total = load.outer * load.extent * load.inner;
     constexpr uint64_t lane_bytes = 192 << 10, task_bytes = 192 << 10;
@@ -292,6 +301,7 @@ float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, R
         float value = 0.0f;
     } peaks[parallel::max_lanes];
     parallel::run_lanes(lanes, [&](unsigned lane) {
+        if (lane == 0) first();
         size_t band = 0;
         for (uint64_t index; (index = next.fetch_add(1, std::memory_order_relaxed)) < tasks;) {
             while (band + 1 < work.size() && index >= work[band + 1].first_task) ++band;
@@ -301,12 +311,12 @@ float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, R
             while (at < stop) {
                 const uint64_t piece = at / w.piece, within = at % w.piece;
                 const uint64_t count = std::min(w.piece - within, stop - at);
-                const uint64_t first = (piece * load.extent + plan.bands[band].begin) * load.inner + within;
+                const uint64_t start = (piece * load.extent + plan.bands[band].begin) * load.inner;
                 if (w.piece <= short_piece && piece + 1 < load.outer) {
-                    const uint64_t next_piece = first - within + load.extent * load.inner;
-                    loader.prefetch(next_piece, next_piece + w.piece);
+                    const uint64_t following = start + load.extent * load.inner;
+                    loader.prefetch(following, following + w.piece);
                 }
-                peaks[lane].value = loader.copy(first, first + count, peaks[lane].value);
+                peaks[lane].value = loader.copy(start + within, start + within + count, peaks[lane].value);
                 at += count;
             }
             if (open[band].fetch_sub(1, std::memory_order_acq_rel) == 1) ready(static_cast<uint32_t>(band));
@@ -319,6 +329,34 @@ float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, R
     return peak;
 }
 } // namespace
+
+// The factor an exact plan's passes multiply by, and the axis whose last pass
+// does (-1: the call's last pass), as the older engine has them (encode in
+// gpu_engine.cpp): the last axis whose plan can, but not a factor above one
+// ahead of a division, which could overflow.
+struct ExactScale {
+    float factor = 1.0f;
+    int32_t axis = -1;
+};
+ExactScale exact_scale(const Exact& axes, double scale) {
+    double applied = 1.0;
+    for (const ExactAxis& axis : axes) {
+        if (axis.divides) applied /= static_cast<double>(axis.length);
+    }
+    ExactScale result;
+    result.factor = static_cast<float>(scale / applied);
+    if (result.factor == 1.0f) return result;
+    const bool amplifies = std::fabs(result.factor) > 1.0f;
+    bool later_divides = false;
+    for (size_t i = axes.size(); i-- > 0;) {
+        if (axes[i].takes_scale && !(amplifies && later_divides)) {
+            result.axis = static_cast<int32_t>(i);
+            break;
+        }
+        if (axes[i].divides) later_divides = true;
+    }
+    return result;
+}
 
 BufferPtr run(sm_context* context, const Program& program, const Source& source, double scale, double floor,
               double ceiling, Profile* profile) {
@@ -340,9 +378,11 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
         bindings[i] = gpu::bind(buffers[i].get(), context);
         bindings[i].offset = device_view(buffers[i].get(), context).offset;
     }
-    if (profile) profile->alloc_in_ns = elapsed_ns(entered);
+    if (profile) {
+        profile->alloc_in_ns = elapsed_ns(entered);
+        profile->narrowed = source.wide;
+    }
 
-    trace_mark("allocated");
     // A double result takes the scale's power of two in its exponent, which
     // keeps results exact that single precision could not hold.
     int exponent = 0;
@@ -351,163 +391,90 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
         factor = 2.0 * std::frexp(scale, &exponent);
         --exponent;
     }
-    const auto encode = [&](gpu::Batch& batch, const Pass& pass, const Pipeline& pipeline) {
-        MSFFTPassParams params = pass.params;
-        if (pass.last) {
-            params.scale = static_cast<float>(factor);
-            params.exponent = exponent;
+    const ExactScale exact = program.request.exact ? exact_scale(plan.axes, scale) : ExactScale{};
+    const auto encode = [&](gpu::Batch& batch, const std::vector<Pass>& passes, const std::vector<Pipeline>& pipelines) {
+        for (size_t i = 0; i < passes.size(); ++i) {
+            const Pass& pass = passes[i];
+            MSFFTPassParams params = pass.params;
+            if (pass.exact) {
+                if (exact.axis < 0 ? pass.last : pass.ends == exact.axis) params.scale = exact.factor;
+            } else if (pass.last) {
+                params.scale = static_cast<float>(factor);
+                params.exponent = exponent;
+            }
+            const gpu::IndexedBuffer bound[] = {{0, bindings[static_cast<size_t>(pass.source)]},
+                                                {1, bindings[static_cast<size_t>(pass.target)]}};
+            const gpu::IndexedBytes bytes[] = {{2, &params, sizeof(params)}};
+            gpu::Grid grid;
+            std::copy(std::begin(pass.groups), std::end(pass.groups), std::begin(grid.groups));
+            grid.threads[0] = pipelines[i].threads;
+            batch.dispatch_indexed(pipelines[i].state, bound, 2, bytes, 1, grid);
         }
-        const gpu::IndexedBuffer bound[] = {{0, bindings[static_cast<size_t>(pass.source)]},
-                                            {1, bindings[static_cast<size_t>(pass.target)]}};
-        const gpu::IndexedBytes bytes[] = {{2, &params, sizeof(params)}};
-        gpu::Grid grid;
-        std::copy(std::begin(pass.groups), std::end(pass.groups), std::begin(grid.groups));
-        grid.threads[0] = pipeline.threads;
-        batch.dispatch_indexed(pipeline.state, bound, 2, bytes, 1, grid);
     };
-    const auto check = [&](const Loader& loader, float peak) {
+    const Loader loader(plan.load, source, reinterpret_cast<float*>(mutable_data(buffers[0].get())));
+    const auto check = [&](float peak) {
         if (!source.wide) return;
         const bool doubtful = peak == 0.0f || peak == static_cast<float>(floor) || peak == static_cast<float>(ceiling);
         const bool fits = doubtful ? loader.within(floor, ceiling, plan.load.rows)
                                    : peak >= static_cast<float>(floor) && peak <= static_cast<float>(ceiling);
         if (!fits) throw Error(SM_ENOTSUP, "the input's magnitudes do not fit single precision; SciPy's FFT is used");
     };
-    const Loader loader(plan.load, source, reinterpret_cast<float*>(mutable_data(buffers[0].get())));
     const uint64_t point_bytes = (source.wide ? 8 : 4) * (source.complex_points ? 2 : 1);
-    if (profile) profile->narrowed = source.wide;
-
-    if (std::getenv("SCIMETAL_FFT_PASSES")) { // TEMPORARY: one command buffer per pass
-        const float peak = load_bands(loader, plan, point_bytes, [](uint32_t) {});
-        check(loader, peak);
-        std::fprintf(stderr, "plan %s; predicted %.0f us; staging %llu scratch %llu\n", plan.description.c_str(), plan.predicted_ns / 1e3,
-                     (unsigned long long)plan.staging_points, (unsigned long long)plan.scratch_points);
-        const auto one = [&](const Pass& pass, const Pipeline& pipeline, const char* where, size_t index) {
-            gpu::Batch batch(context);
-            encode(batch, pass, pipeline);
-            gpu::Batch::Timing timing;
-            batch.commit_and_wait(&timing);
-            const MSFFTPassParams& p = pass.params;
-            std::fprintf(stderr, "  %s%zu %s %ux%ux%ux%u a%u b%u T%u/%u e%u in%u out%u f%u %d>%d groups %ux%ux%u step %u>%u: %.1f us\n", where, index,
-                         pass.split ? "split" : "pass", pass.radix[0], pass.radix[1], pass.radix[2], pass.radix[3], pass.a, pass.b, pipeline.threads,
-                         (unsigned)pipeline.state->maxTotalThreadsPerThreadgroup(), pass.elements, pass.in_kind, pass.out_kind, pass.flags, (int)pass.source, (int)pass.target,
-                         pass.groups[0], pass.groups[1], pass.groups[2], p.in_step, p.out_step, timing.gpu_ns / 1e3);
-        };
-        for (size_t i = 0; i < plan.bands.size(); ++i)
-            for (size_t j = 0; j < plan.bands[i].passes.size(); ++j) one(plan.bands[i].passes[j], program.bands[i][j], "band", i);
-        for (size_t j = 0; j < plan.rest.size(); ++j) one(plan.rest[j], program.rest[j], "rest", j);
-        return std::move(buffers[static_cast<size_t>(Slot::result)]);
-    }
 
     if (gpu::rendezvous_available()) {
         gpu::Batch batch(context);
-        trace_mark("batch");
-        const uint32_t gates = static_cast<uint32_t>(plan.bands.size());
-        static const bool watch = std::getenv("SCIMETAL_FFT_WATCH"); // TEMPORARY
-        uint32_t total = gates + static_cast<uint32_t>(plan.rest.size()), mark = gates;
-        for (const Band& b : plan.bands) total += static_cast<uint32_t>(b.passes.size());
-        gpu::Rendezvous meeting(context, batch, watch ? total : gates);
-        std::vector<std::string> names;
-        std::vector<double> times(total), opened(gates);
-        const auto since = [&] { return static_cast<double>(elapsed_ns(entered)) / 1e3; };
-        const auto encoded = [&](const std::string& name) {
-            if (!watch) return;
-            meeting.encode_mark(mark++);
-            names.push_back(name);
-        };
-        std::atomic<bool> committed{false};
-        std::thread watcher;
-        if (watch) watcher = std::thread([&] {
-            while (!committed.load()) {}
-            for (uint32_t i = gates; i < total; ++i) {
-                while (!meeting.marked(i)) {}
-                times[i] = since();
-            }
-        });
-        trace_mark("meeting");
+        gpu::Rendezvous meeting(context, batch, static_cast<uint32_t>(plan.bands.size()));
         const auto submit = [&] {
-            trace_mark("lanes");
-            for (uint32_t i = 0; i < gates; ++i) {
-                meeting.encode_gate(i);
-                for (size_t j = 0; j < plan.bands[i].passes.size(); ++j) {
-                    encode(batch, plan.bands[i].passes[j], program.bands[i][j]);
-                    encoded("band" + std::to_string(i) + "." + std::to_string(j));
-                }
+            for (size_t i = 0; i < plan.bands.size(); ++i) {
+                meeting.encode_gate(static_cast<uint32_t>(i));
+                encode(batch, plan.bands[i].passes, program.bands[i]);
             }
-            for (size_t j = 0; j < plan.rest.size(); ++j) {
-                encode(batch, plan.rest[j], program.rest[j]);
-                encoded("rest" + std::to_string(j));
-            }
-            committed = true;
+            encode(batch, plan.rest, program.rest);
             meeting.encode_done();
-            trace_mark("encoded");
             batch.commit();
-            trace_mark("committed");
             if (profile) profile->encode_ns = elapsed_ns(entered);
         };
-        submit();
-        const float peak = load_bands(loader, plan, point_bytes, [&](uint32_t band) { meeting.open(band); opened[band] = since(); trace_mark("band"); });
+        // The GPU takes 0.1 ms to start, so it goes first. A long load does
+        // not wait for the encoding, though.
+        constexpr uint64_t long_load_bytes = uint64_t{32} << 20;
+        const bool together = plan.load.rows * source.used * (source.wide ? 8 : 4) >= long_load_bytes;
+        if (!together) submit();
+        const float peak = load_bands(
+            loader, plan, point_bytes, [&] { if (together) submit(); }, [&](uint32_t band) { meeting.open(band); });
         trace_mark("loaded");
         const Clock::time_point loaded = Clock::now();
         if (profile) profile->copy_in_ns = elapsed_ns(entered);
-        check(loader, peak);
+        check(peak);
         const bool complete = meeting.finish();
-        if (watch) {
-            const double finished = since();
-            watcher.join();
-            std::fprintf(stderr, "W load");
-            for (double t : opened) std::fprintf(stderr, " %.0f", t);
-            for (uint32_t i = gates; i < total; ++i) std::fprintf(stderr, " | %s %.0f", names[i - gates].c_str(), times[i]);
-            std::fprintf(stderr, " | finished %.0f\n", finished);
-        }
-        trace_mark("finished");
         if (profile) profile->wait_overhead_ns = elapsed_ns(loaded);
         if (complete) return std::move(buffers[static_cast<size_t>(Slot::result)]);
     }
 
-    // Bands complete in any order; whenever enough of the leading ones have, a
-    // command buffer takes them. What needs all of the input comes last.
+    // Without gates, or after one expired. Bands are complete in any order; a
+    // command buffer takes the leading ones whenever another fifth of the input
+    // is among them. What needs all of the input comes last.
     gpu::doorbell();
+    const size_t bands = plan.bands.size();
     std::vector<std::unique_ptr<gpu::Batch>> batches; // after the buffers they bind: destroyed first, waiting
     std::mutex order;
-    std::vector<char> loaded(plan.bands.size(), 0);
+    std::vector<char> loaded(bands, 0);
     size_t leading = 0, sent = 0;
-    static const std::vector<double> schedule = [] {
-        std::vector<double> parts;
-        const char* text = std::getenv("SM_FFT_PARTS");
-        for (const char* at = text ? text : "0.2,0.4,0.6,0.8"; *at;) {
-            char* end = nullptr;
-            parts.push_back(std::strtod(at, &end));
-            if (end == at) break;
-            at = *end ? end + 1 : end;
-        }
-        return parts;
-    }();
-    size_t step = 0;
-    const auto commit = [&] {
+    const auto send = [&] {
         auto batch = std::make_unique<gpu::Batch>(context);
-        for (; sent < leading; ++sent)
-            for (size_t j = 0; j < plan.bands[sent].passes.size(); ++j) encode(*batch, plan.bands[sent].passes[j], program.bands[sent][j]);
-        if (leading == loaded.size())
-            for (size_t j = 0; j < plan.rest.size(); ++j) encode(*batch, plan.rest[j], program.rest[j]);
+        for (; sent < leading; ++sent) encode(*batch, plan.bands[sent].passes, program.bands[sent]);
+        if (leading == bands) encode(*batch, plan.rest, program.rest);
         batches.push_back(std::move(batch));
         batches.back()->commit();
-        trace_mark("part");
     };
-    const float peak = load_bands(loader, plan, point_bytes, [&](uint32_t band) {
+    const float peak = load_bands(loader, plan, point_bytes, [] {}, [&](uint32_t band) {
         std::lock_guard lock(order);
         loaded[band] = 1;
-        while (leading < loaded.size() && loaded[leading]) ++leading;
-        const bool last = leading == loaded.size();
-        const double share = static_cast<double>(leading) / static_cast<double>(loaded.size());
-        if (last ? sent < leading : step < schedule.size() && share >= schedule[step]) {
-            while (step < schedule.size() && share >= schedule[step]) ++step;
-            commit();
-        }
+        while (leading < bands && loaded[leading]) ++leading;
+        if (leading > sent && (leading == bands || leading * 5 / bands > sent * 5 / bands)) send();
     });
     trace_mark("loaded");
-    check(loader, peak);
+    check(peak);
     for (const auto& batch : batches) batch->wait();
-    trace_mark("finished");
     return std::move(buffers[static_cast<size_t>(Slot::result)]);
 }
 } // namespace sm::detail::fft::stream

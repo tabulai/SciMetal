@@ -473,7 +473,7 @@ def test_declined_batches_use_scipys_worker_threads():
     long = np.tile(x[0], 40)
     tally = counters["fft.fft"]
     native, fell = tally
-    # Under strict, declined calls stay on single-worker SciPy so they remain bit-identical.
+    # Under strict, declined calls use as many of SciPy's threads as leave every bit of the result alone.
     with scimetal.device("auto"), scimetal.precision("strict"):
         for fn, arg, ref in ((mfft.fft, x, expected),
                              (mfft.fft, long, scipy.fft.fft(long)),
@@ -481,7 +481,6 @@ def test_declined_batches_use_scipys_worker_threads():
             result = fn(arg)
             route = scimetal.last_route()
             assert route.engine == "scipy" and "strict" in route.reason
-            assert "workers=" not in route.reason
             assert result.tobytes() == ref.tobytes()
     # Under fast/refined, large declined calls (e.g. device="cpu") use SciPy's worker threads.
     with scimetal.device("cpu"), scimetal.precision("fast"):
@@ -508,7 +507,7 @@ def test_declined_batches_use_scipys_worker_threads():
             assert "workers=" not in scimetal.last_route().reason
         # Too little data to thread, or an axis holding a single transform of a
         # multi-dimensional array (where SciPy's threads cost time): as made.
-        for unthreaded in (x[0], x[:2, :64], x[:16], x[:1].copy(), np.tile(x[0], 40)[None, :]):
+        for unthreaded in (x[0], x[:2, :64], x[:8], x[:1].copy(), np.tile(x[0], 40)[None, :]):
             mfft.fft(unthreaded)
             assert "workers=" not in scimetal.last_route().reason, unthreaded.shape
         mfft.fft2(np.tile(x[0], 40)[None, :])
@@ -563,7 +562,7 @@ def test_plan_description(gpu):
     options = _native_fft.options(_native_fft.R2C, 0, [0, 1])
     plan = _native_fft.plan(np.float32, (64, 96), options, prepare=True)
     assert plan.status == 0 and plan.passes == 2
-    assert plan.description == b"axis 1: stockham 96; axis 0: strided 64 tail 49"
+    assert plan.description.startswith(b"axis 1: 48; axis 0: 64")
     plan = _native_fft.plan(np.complex64, (2, 3001), _native_fft.options(_native_fft.FORWARD, 0, [1]))
     assert plan.status != 0 and b"3001" in plan.description
 

@@ -986,7 +986,7 @@ void test_overflow_guard() {
         for (double val : {flt_max, 3.402823e38}) {
             const std::vector<double> data_large(n, val);
             const std::vector<double> data_wide(nw, val);
-            for (uint64_t sz : {uint64_t{10}, uint64_t{20}, uint64_t{24}}) {
+            for (uint64_t sz : {uint64_t{10}, uint64_t{12}, uint64_t{14}}) { // wider ones stay on the CPU's running sum
                 Spec p0, p1;
                 p0.kind = SM_NDIMAGE_UNIFORM;
                 p0.axis = 0;

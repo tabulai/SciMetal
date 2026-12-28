@@ -566,6 +566,7 @@ void Batch::wait(Timing* timing) {
         timing->complete_ns = uptime_ns() - waited;
     }
 }
+
 void Batch::wait_flag(const volatile uint32_t* flag, uint32_t value, Timing* timing) {
     if (!committed_) throw Error(SM_ESTATE, "GPU batch waited for before commit");
     if (waited_) return;
@@ -596,6 +597,7 @@ void Batch::wait_flag(const volatile uint32_t* flag, uint32_t value, Timing* tim
         timing->complete_ns = uptime_ns() - waited;
     }
 }
+
 void Batch::commit_async(std::initializer_list<const sm_buffer*> outputs) {
     commit_async_impl(outputs.begin(), outputs.size());
 }

@@ -54,7 +54,7 @@ double crowd_factor(const Crowd& crowd) {
     return pages > 0 ? sum / pages : 1.0;
 }
 // `stride` float2 elements, or a little more where that serves `streams` streams better.
-uint64_t spread(uint64_t stride, uint32_t streams) {
+uint64_t spread_streams(uint64_t stride, uint32_t streams) {
     if (streams <= calm_streams) return stride;
     const auto factor = [&](uint64_t elements) {
         Crowd crowd{};
@@ -156,6 +156,59 @@ std::vector<std::vector<uint32_t>> axis_options(uint64_t length, bool rows, uint
     return options;
 }
 
+// The register groups for `count` older passes of an axis from `first` on, with
+// the fewest groups and points per group; empty if they are more than a pass has.
+std::vector<uint32_t> exact_groups(const ExactAxis& axis, size_t first, size_t count) {
+    struct Stage {
+        uint32_t radix, cut;
+    };
+    std::vector<Stage> stages;
+    for (size_t i = first; i < first + count; ++i) {
+        for (const uint32_t radix : axis.passes[i].radices) stages.push_back({radix, 0});
+        if (i + 1 < axis.passes.size()) stages.back().cut = axis.passes[i].cut;
+    }
+    const auto pairs = [](uint32_t a, uint32_t b) { return a * b <= max_radix && a * b > 4; }; // SM_GROUPS in fft_exact.metal
+    // best[i]: groups for the stages from i on.
+    std::vector<std::vector<uint32_t>> best(stages.size() + 1);
+    std::vector<uint32_t> points(stages.size() + 1, 0);
+    for (size_t i = stages.size(); i-- > 0;) {
+        const Stage a = stages[i];
+        best[i] = best[i + 1];
+        best[i].insert(best[i].begin(), SM_FFT_GROUP(a.radix, 1u, 0u, a.cut));
+        points[i] = points[i + 1] + a.radix;
+        if (i + 1 < stages.size() && pairs(a.radix, stages[i + 1].radix)) {
+            const Stage b = stages[i + 1];
+            const uint32_t sum = points[i + 2] + a.radix * b.radix;
+            if (best[i + 2].size() + 1 < best[i].size() || (best[i + 2].size() + 1 == best[i].size() && sum < points[i])) {
+                best[i] = best[i + 2];
+                best[i].insert(best[i].begin(), SM_FFT_GROUP(a.radix, b.radix, a.cut, b.cut));
+                points[i] = sum;
+            }
+        }
+    }
+    if (best[0].size() > 4) best[0].clear();
+    return best[0];
+}
+
+// The ways to fuse neighbouring passes of an exact axis into digits. A pass
+// that is long by itself stays; none is made longer than a strided digit.
+void add_fusions(const ExactAxis& axis, size_t first, uint32_t capacity, std::vector<uint32_t>& path,
+                 std::vector<std::vector<uint32_t>>& out) {
+    if (first == axis.passes.size()) {
+        out.push_back(path);
+        return;
+    }
+    uint64_t points = 1;
+    for (size_t count = 1; first + count <= axis.passes.size(); ++count) {
+        points *= axis.passes[first + count - 1].points;
+        if (points > (count == 1 ? capacity : std::min(max_digit, capacity))) break;
+        if (exact_groups(axis, first, count).empty()) continue;
+        path.push_back(static_cast<uint32_t>(points));
+        add_fusions(axis, first + count, capacity, path, out);
+        path.pop_back();
+    }
+}
+
 bool smooth(uint64_t n) {
     for (const uint64_t p : {2u, 3u, 5u, 7u, 11u, 13u}) {
         while (n % p == 0) n /= p;
@@ -167,6 +220,7 @@ bool smooth(uint64_t n) {
 struct Digit {
     uint64_t extent = 1;
     int32_t axis = -1;        // its transformed axis, -1 for none
+    int32_t position = 0;     // among the digits of that axis
     uint64_t weight = 1;      // of one step, in points of the axis
     uint64_t loaded = 1;      // its stride in the caller's rows
     uint64_t stride[3] = {1, 1, 1}; // by Slot; the result's is the frequency's
@@ -187,8 +241,46 @@ struct Loop {
 
 class Planner {
 public:
-    Planner(const Request& request, const Limits& limits, const Tuning* tuning)
-        : request_(request), tuning_(tuning), capacity_(static_cast<uint32_t>(limits.group_elements)) {}
+    Planner(const Request& request, const Limits& limits, const Tuning* tuning, const Exact* exact = nullptr)
+        : request_(request), tuning_(tuning), exact_(exact), capacity_(static_cast<uint32_t>(limits.group_elements)) {}
+
+    // The call in terms of axes. False when it is not covered.
+    bool describe() {
+        const Request& r = request_;
+        real_ = r.transform != Transform::c2c;
+        if (r.exact != (exact_ != nullptr)) return false;
+        if (r.n < 1 || (r.last && r.n == 1) || r.outer.size() > 7) return false;
+        if (real_ && (!r.last || r.n % 2 || r.n < 4)) return false;
+        // The buffers hold real rows as n / 2 points. So does the transform,
+        // unless it is to be exact: the older engine transforms n, two rows
+        // at a time or a long one alone.
+        points_ = real_ ? r.n / 2 : r.n;
+        spectrum_row_ = points_ + 1;
+        in_row_ = r.transform == Transform::c2r ? points_ + 1 : points_;
+        out_row_ = r.transform == Transform::r2c ? points_ + 1 : points_;
+        row_work_ = points_;
+        if (real_ && exact_) points_ = r.n;
+        rows_ = 1;
+        bool any = r.last && points_ > 1;
+        for (size_t i = 0; i < r.outer.size(); ++i) {
+            if (r.outer[i] == 0 || rows_ > max_points / r.outer[i]) return false;
+            rows_ *= r.outer[i];
+            if (r.axes >> i & 1u) {
+                if (!smooth(r.outer[i])) return false;
+                any = any || r.outer[i] > 1;
+            }
+        }
+        if (!any || (r.last && !smooth(points_))) return false;
+        if (points_ + 1 > max_points / rows_) return false;
+        if (exact_) {
+            for (const ExactAxis& each : *exact_) {
+                if (real_ && static_cast<int32_t>(each.axis) == last_axis()) long_real_ = each.passes.size() > 1;
+            }
+            if (long_real_ && exact_->size() > 1) return false;
+            if (long_real_) row_work_ = points_;
+        }
+        return true;
+    }
 
     std::shared_ptr<const Plan> build() {
         if (!describe()) return nullptr;
@@ -203,36 +295,17 @@ private:
     static constexpr int32_t no_band = -1;
     int32_t columns_band() const { return static_cast<int32_t>(digits_.size()); } // bands over the H + 1 points of c2r rows
 
-    // The call in terms of axes: lengths_[i] complex points along axis i.
-    bool describe() {
-        const Request& r = request_;
-        real_ = r.transform != Transform::c2c;
-        if (r.n < 1 || r.outer.size() > 7) return false;
-        if (real_ && (!r.last || r.n % 2 || r.n < 4)) return false;
-        points_ = real_ ? r.n / 2 : r.n;
-        in_row_ = r.transform == Transform::c2r ? points_ + 1 : points_;
-        out_row_ = r.transform == Transform::r2c ? points_ + 1 : points_;
-        rows_ = 1;
-        bool any = r.last && points_ > 1;
-        for (size_t i = 0; i < r.outer.size(); ++i) {
-            if (r.outer[i] == 0 || rows_ > max_points / r.outer[i]) return false;
-            rows_ *= r.outer[i];
-            if (r.axes >> i & 1u) {
-                if (!smooth(r.outer[i])) return false;
-                any = any || r.outer[i] > 1;
-            }
-        }
-        if (!any || (r.last && !smooth(points_))) return false;
-        if (points_ + 1 > max_points / rows_) return false;
-        return true;
-    }
-
     uint32_t axis_count() const { return static_cast<uint32_t>(request_.outer.size()) + 1; }
     bool transformed(uint32_t axis) const {
         return axis + 1 < axis_count() ? (request_.axes >> axis & 1u) && request_.outer[axis] > 1 : request_.last && points_ > 1;
     }
     uint64_t length(uint32_t axis) const { return axis + 1 < axis_count() ? request_.outer[axis] : points_; }
     int32_t last_axis() const { return static_cast<int32_t>(axis_count()) - 1; }
+
+    uint64_t spread(uint64_t stride, uint64_t streams) const {
+        if (tuning_ && tuning_->pad != UINT32_MAX) return stride + tuning_->pad;
+        return spread_streams(stride, static_cast<uint32_t>(streams));
+    }
 
     // Digits and strides for one split of every transformed axis.
     void lay_out(const std::vector<std::vector<uint32_t>>& splits) {
@@ -241,11 +314,13 @@ private:
         for (uint32_t axis = 0; axis < axes; ++axis) {
             if (transformed(axis)) {
                 uint64_t weight = length(axis);
+                int32_t position = 0;
                 for (const uint32_t extent : splits[axis]) {
                     weight /= extent;
                     Digit digit;
                     digit.extent = extent;
                     digit.axis = static_cast<int32_t>(axis);
+                    digit.position = position++;
                     digit.weight = weight;
                     digits_.push_back(digit);
                 }
@@ -278,9 +353,15 @@ private:
             place *= d.extent;
         }
         uint64_t staged_row = in_row_, scratch_row = std::max(in_row_, out_row_);
-        if (row_digits > 1) {
+        if (exact_ && real_) {
+            if (row_digits > 1) { // whole complex rows between the passes
+                Digit& first = digits_[first_row_digit_];
+                first.stride[1] = spread(first.weight, first.extent);
+                scratch_row = first.extent * first.stride[1];
+            }
+        } else if (row_digits > 1) {
             Digit& first = digits_[first_row_digit_];
-            const uint64_t slab = spread(first.weight, static_cast<uint32_t>(first.extent));
+            const uint64_t slab = spread(first.weight, first.extent);
             const bool bad = slab != first.weight;
             if (bad && !(request_.transform == Transform::c2r && outer_transform)) {
                 slab_pad_ = slab - first.weight;
@@ -291,7 +372,7 @@ private:
                 // The last digit's pass leaves the scratch buffer in the frequencies' natural order.
                 for (size_t i = first_row_digit_; i < digits_.size(); ++i) digits_[i].stride[1] = digits_[i].stride[2];
                 Digit& final = digits_.back();
-                const uint64_t spaced = spread(final.stride[1], static_cast<uint32_t>(final.extent));
+                const uint64_t spaced = spread(final.stride[1], final.extent);
                 if (spaced != final.stride[1] && !outer_transform) {
                     scratch_slab_pad_ = spaced - final.stride[1];
                     final.stride[1] = spaced;
@@ -310,8 +391,8 @@ private:
             if (d.axis >= 0) {
                 // Outer passes of a forward real transform run in the scratch
                 // buffer: the staging buffer is then a plain copy.
-                if (request_.transform != Transform::r2c) staged = spread(staged, static_cast<uint32_t>(d.extent));
-                scratch = spread(scratch, static_cast<uint32_t>(d.extent));
+                if (request_.transform != Transform::r2c) staged = spread(staged, d.extent);
+                scratch = spread(scratch, d.extent);
             }
             d.loaded = loaded;
             d.stride[0] = staged;
@@ -361,7 +442,9 @@ private:
             }
         };
         const size_t row_digits = rows ? digits_.size() - first_row_digit_ : 0;
-        if (request_.transform == Transform::c2c) {
+        if (exact_) {
+            for (const ExactAxis& axis : *exact_) add_axis(static_cast<int32_t>(axis.axis));
+        } else if (request_.transform == Transform::c2c) {
             add_outer();
             if (rows && band_axis != last) add_axis(last);
             if (band_axis >= 0) add_axis(band_axis);
@@ -382,7 +465,7 @@ private:
             step.from = now;
             step.to = now;
             const bool row_digit = step.digit >= static_cast<int32_t>(first_row_digit_);
-            if (request_.transform == Transform::r2c && step.digit + 1 == static_cast<int32_t>(digits_.size())) {
+            if (request_.transform == Transform::r2c && (exact_ ? i == 0 : step.digit + 1 == static_cast<int32_t>(digits_.size()))) {
                 step.to = Slot::scratch; // H + 1 frequencies a row
             }
             if (request_.transform == Transform::c2r && row_digits > 1 && row_digit && now == Slot::staging) step.to = Slot::scratch;
@@ -403,7 +486,8 @@ private:
     uint32_t columns_for(const Step& step) const {
         const uint32_t size = static_cast<uint32_t>(digits_[static_cast<size_t>(step.digit)].extent);
         const uint64_t out_stride = digits_[static_cast<size_t>(step.digit)].stride[static_cast<size_t>(step.to)];
-        uint32_t elements = std::min(2048u, capacity_);
+        // Long strided passes, which only exact plans have, need all there is.
+        uint32_t elements = size > 2 * max_digit && out_stride != 1 ? capacity_ : std::min(2048u, capacity_);
         // A last pass cannot choose its strides: long runs make up for it.
         const bool natural = step.to == Slot::result && size > 16 && size <= calm_streams && out_stride * result_bytes() >= page_bytes;
         if (size > elements || natural) elements = capacity_;
@@ -456,7 +540,7 @@ private:
         return lines * std::max(1.05, crowd_factor(crowd));
     }
     double step_cost(const Step& step) const {
-        const double points = static_cast<double>(rows_ * points_);
+        const double points = static_cast<double>(rows_ * row_work_);
         const bool wide = step.to == Slot::result && request_.wide;
         return points * (wide ? wide_pass_ns : pass_ns) * memory_factor(step);
     }
@@ -486,6 +570,9 @@ private:
             if (!transformed(axis)) continue;
             if (tuning_ && axis < tuning_->digits.size() && !tuning_->digits[axis].empty()) {
                 options[axis] = {tuning_->digits[axis]};
+            } else if (exact_) {
+                std::vector<uint32_t> path;
+                if (const ExactAxis* passes = exact_axis(static_cast<int32_t>(axis))) add_fusions(*passes, 0, capacity_, path, options[axis]);
             } else {
                 options[axis] = axis_options(length(axis), axis + 1 == axes, capacity_);
             }
@@ -496,9 +583,12 @@ private:
         }
         const auto consider = [&](const std::vector<std::vector<uint32_t>>& candidate) {
             lay_out(candidate);
+            const int32_t paired = pair_digit();
+            if (exact_ && real_ && !long_real_ && (paired < 0 || digits_[static_cast<size_t>(paired)].extent % 2)) return;
             const int32_t count = static_cast<int32_t>(digits_.size());
             for (int32_t band = no_band; band <= count; ++band) {
                 if (tuning_ && tuning_->band_digit >= no_band && band != tuning_->band_digit) continue;
+                if (long_real_ && band != no_band) continue; // columns of a real row are not neighbours of whole points
                 const bool row_digit = band >= static_cast<int32_t>(first_row_digit_) && band < count;
                 if (band == count && request_.transform != Transform::c2r) continue;
                 if (band == count && slab_pad_) continue;
@@ -507,7 +597,7 @@ private:
                 if (band >= 0 && !steps_.front().hidden) continue; // nothing gained
                 for (uint32_t bands = band == no_band ? 1 : 2; bands <= (band == no_band ? 1u : 16u); bands *= 2) {
                     if (tuning_ && tuning_->bands && band != no_band && bands != tuning_->bands) continue;
-                    if (bands > band_extent()) break;
+                    if (bands > band_extent() / (band == paired ? 2 : 1)) break;
                     const double ns = cost(bands);
                     if (ns < best_cost_) {
                         best_cost_ = ns;
@@ -574,6 +664,14 @@ private:
             if (n % d == 0) return d;
         }
         return 1;
+    }
+
+    // The first and the last stage have their own places, those between follow the first.
+    static void place_stages(Pass& pass, const uint32_t* list, size_t count, uint32_t unused) {
+        pass.radix[0] = list[0];
+        pass.radix[1] = count > 2 ? list[1] : unused;
+        pass.radix[2] = count > 3 ? list[2] : unused;
+        pass.radix[3] = count > 1 ? list[count - 1] : unused;
     }
 
     // Completes `pass`, whose size, steps and bases are set, for the columns
@@ -675,20 +773,27 @@ private:
         pass.params.split_z = wrap(z);
         if (!pass.split) {
             const uint32_t points = size * chunk_a * chunk_b;
-            const uint32_t packed = packed_radices(size), stages = packed >> 20 & 7u;
-            uint32_t list[4] = {1, 1, 1, 1}, smallest = max_radix;
-            for (uint32_t i = 0; i < stages; ++i) {
-                list[i] = (packed >> (5 * i) & 31u) + 1;
-                smallest = std::min(smallest, list[i]);
+            uint32_t stages = 0, smallest = max_radix;
+            if (pass.exact) {
+                for (const uint32_t group : pass.radix) {
+                    if (SM_FFT_GROUP_POINTS(group) == 1) continue;
+                    smallest = std::min(smallest, SM_FFT_GROUP_POINTS(group));
+                    ++stages;
+                }
+            } else {
+                const uint32_t packed = packed_radices(size);
+                uint32_t list[4] = {1, 1, 1, 1};
+                stages = packed >> 20 & 7u;
+                for (uint32_t i = 0; i < stages; ++i) {
+                    list[i] = (packed >> (5 * i) & 31u) + 1;
+                    smallest = std::min(smallest, list[i]);
+                }
+                place_stages(pass, list, stages, 1);
             }
-            pass.radix[0] = list[0];
-            pass.radix[1] = stages > 2 ? list[1] : 1;
-            pass.radix[2] = stages > 3 ? list[2] : 1;
-            pass.radix[3] = stages > 1 ? list[stages - 1] : 1;
             const uint32_t butterflies = points / smallest;
             const uint32_t rounds = (butterflies + max_threads - 1) / max_threads;
             pass.threads = (butterflies + rounds - 1) / rounds;
-            const bool shares = stages > 1 || (pass.flags & SM_FFT_PASS_HALF);
+            const bool shares = stages > 1 || (pass.flags & SM_FFT_PASS_HALF) || pass.out_kind == SM_FFT_OUT_SPECTRUM_PAIR;
             for (const uint32_t elements : {256u, 1024u, 2048u, 4096u}) {
                 pass.elements = elements;
                 if (!shares || points <= elements) break;
@@ -699,8 +804,120 @@ private:
         return true;
     }
 
+    // The digit whose neighbouring values are rows the older engine transforms
+    // together: those of an exact real transform go in pairs, in natural
+    // order. An inverse finds them transformed along the axis outside the
+    // rows, with the low digit of the frequency where the point's first was.
+    int32_t pair_digit() const {
+        if (!exact_ || !real_ || long_real_) return -1;
+        int32_t i = static_cast<int32_t>(first_row_digit_) - 1;
+        if (i >= 0 && request_.transform == Transform::c2r) i -= digits_[static_cast<size_t>(i)].position;
+        return i;
+    }
+
+    const ExactAxis* exact_axis(int32_t axis) const {
+        for (const ExactAxis& each : *exact_) {
+            if (static_cast<int32_t>(each.axis) == axis) return &each;
+        }
+        return nullptr;
+    }
+
+    // The same step of an exact plan.
+    bool emit_exact_step(std::vector<Pass>& out, size_t index, uint64_t begin, uint64_t end, uint64_t granule) {
+        const Step& step = steps_[index];
+        const size_t from = static_cast<size_t>(step.from), to = static_cast<size_t>(step.to);
+        const Digit& own = digits_[static_cast<size_t>(step.digit)];
+        const ExactAxis& axis = *exact_axis(own.axis);
+        const bool first = own.position == 0, final = own.weight == 1;
+        const bool real_rows = real_ && own.axis == last_axis(), pairs = real_rows && !long_real_;
+        const bool forward = request_.transform == Transform::r2c;
+        Pass pass;
+        pass.exact = true;
+        pass.source = step.from;
+        pass.target = step.to;
+        pass.last = step.to == Slot::result;
+        if (final) pass.ends = static_cast<int32_t>(&axis - exact_->data());
+
+        // The older passes that make up this digit.
+        size_t before = 0;
+        for (uint64_t points = 1; points * own.extent * own.weight < axis.length; ++before) points *= axis.passes[before].points;
+        size_t count = 0;
+        for (uint64_t points = 1; points < own.extent && before + count < axis.passes.size(); ++count) points *= axis.passes[before + count].points;
+        const std::vector<uint32_t> groups = exact_groups(axis, before, count);
+        if (groups.empty()) return false;
+        place_stages(pass, groups.data(), groups.size(), SM_FFT_GROUP(1u, 1u, 0u, 0u));
+
+        MSFFTPassParams& p = pass.params;
+        p.split_z = 1;
+        p.scale = 1.0f;
+        p.half_points = wrap(spectrum_row_ - 1);
+        p.after = wrap(own.weight);
+        p.period = wrap(own.weight * own.extent);
+        p.length = static_cast<sm_i32>(axis.length);
+        p.in_step = wrap(own.stride[from]);
+        p.out_step = wrap(own.stride[to]);
+        p.key_step = wrap(own.weight);
+        if (final && axis.divides) pass.flags |= SM_FFT_PASS_DIVIDE;
+        if (pairs) {
+            pass.in_kind = forward ? SM_FFT_IN_REAL_PAIR : SM_FFT_IN_SPECTRUM_PAIR;
+            pass.out_kind = forward ? SM_FFT_OUT_SPECTRUM_PAIR : SM_FFT_OUT_REAL_PAIR;
+            const Digit& rows = digits_[static_cast<size_t>(pair_digit())];
+            p.pair_in = wrap(rows.stride[from]);
+            p.pair_out = wrap(rows.stride[to]);
+        } else if (real_rows) {
+            if (first) pass.in_kind = forward ? SM_FFT_IN_REAL : SM_FFT_IN_SPECTRUM;
+            if (final) pass.out_kind = forward ? SM_FFT_OUT_HALF : SM_FFT_OUT_REAL;
+        } else if (request_.inverse) {
+            if (first) pass.flags |= SM_FFT_PASS_CONJ_IN;
+            if (final) pass.flags |= SM_FFT_PASS_CONJ_OUT;
+        }
+        const bool keyed_in = pass.in_kind == SM_FFT_IN_REAL || pass.in_kind == SM_FFT_IN_SPECTRUM;
+        const bool keyed_out = pass.out_kind == SM_FFT_OUT_REAL;
+        if (p.in_step == 1 && !keyed_in) pass.flags |= SM_FFT_PASS_ROWS;
+
+        std::vector<Loop> loops;
+        const auto add = [&](const Digit& d, bool banded, bool paired) {
+            const bool row_digit = real_rows && d.axis == own.axis;
+            Loop loop;
+            loop.extent = d.extent;
+            loop.count = banded ? end - begin : d.extent;
+            loop.granule = banded ? granule : d.extent;
+            loop.in = row_digit && keyed_in ? 0u : wrap(d.stride[from]);
+            loop.out = row_digit && keyed_out ? 0u : wrap(d.stride[to]);
+            if (d.axis >= 0 && d.axis == own.axis && d.weight < own.weight) loop.point = wrap(d.weight);
+            if (row_digit && final) loop.mirror = wrap(d.stride[static_cast<size_t>(Slot::result)]);
+            if (banded) {
+                p.in.base += wrap(begin) * loop.in;
+                p.out.base += wrap(begin) * loop.out;
+                p.point.base += wrap(begin) * loop.point;
+                p.mirror.base += wrap(begin) * loop.mirror;
+            }
+            if (paired) {
+                loop.extent /= 2;
+                loop.count /= 2;
+                loop.granule = std::max<uint64_t>(loop.granule / 2, 1);
+                loop.in *= 2;
+                loop.out *= 2;
+            }
+            loops.push_back(loop);
+        };
+        const bool half_rows = real_ && !real_rows;
+        const size_t digit_loops = half_rows ? first_row_digit_ : digits_.size();
+        for (size_t i = 0; i < digit_loops; ++i) {
+            if (static_cast<int32_t>(i) != step.digit)
+                add(digits_[i], step.hidden && static_cast<int32_t>(i) == band_, pairs && static_cast<int32_t>(i) == pair_digit());
+        }
+        if (half_rows) {
+            Digit columns;
+            columns.extent = spectrum_row_;
+            add(columns, step.hidden && band_ == columns_band(), false);
+        }
+        return dispatch(out, pass, std::move(loops), static_cast<uint32_t>(own.extent), columns_for(step));
+    }
+
     // One step over the band [begin, end), or everything.
     bool emit_step(std::vector<Pass>& out, size_t index, uint64_t begin, uint64_t end, uint64_t granule) {
+        if (exact_) return emit_exact_step(out, index, begin, end, granule);
         const Step& step = steps_[index];
         const size_t from = static_cast<size_t>(step.from), to = static_cast<size_t>(step.to);
         const Transform transform = request_.transform;
@@ -797,6 +1014,10 @@ private:
         plan->result_points = result_points_;
         plan->passes = static_cast<uint32_t>(steps_.size());
         plan->predicted_ns = best_cost_;
+        if (exact_) {
+            plan->axes = *exact_;
+            plan->description = "exact ";
+        }
         if (staging_points_ >= max_points || scratch_points_ >= max_points || result_points_ >= max_points) return nullptr;
 
         // Where the points go.
@@ -827,7 +1048,7 @@ private:
         const uint64_t extent = band_extent();
         std::vector<uint64_t> edges = {0};
         if (band_ != no_band) {
-            const uint64_t unit = band_inner() == 1 ? 64 : 1;
+            const uint64_t unit = band_inner() == 1 ? 64 : band_ == pair_digit() ? 2 : 1;
             for (uint32_t i = 1; i < best_bands_; ++i) {
                 const uint64_t edge = extent * i / best_bands_ / unit * unit;
                 if (edge > edges.back()) edges.push_back(edge);
@@ -881,9 +1102,13 @@ private:
 
     const Request& request_;
     const Tuning* tuning_;
+    const Exact* exact_;
     uint32_t capacity_;
     bool real_ = false;
-    uint64_t points_ = 0;    // complex points along the last axis: n, or n / 2 for real transforms
+    bool long_real_ = false; // exact: real rows of several passes
+    uint64_t points_ = 0;    // complex points along the last axis: n, or n / 2 for real transforms unless exact
+    uint64_t spectrum_row_ = 0; // n / 2 + 1
+    uint64_t row_work_ = 0;  // points per row that a pass moves
     uint64_t in_row_ = 0, out_row_ = 0, rows_ = 0;
 
     std::vector<Digit> digits_;       // outermost first
@@ -908,7 +1133,9 @@ std::vector<uint32_t> radices(uint32_t digit, uint32_t stages) {
     return result;
 }
 
-std::shared_ptr<const Plan> build(const Request& request, const Limits& limits, const Tuning* tuning) {
-    return Planner(request, limits, tuning).build();
+bool covers(const Request& request) { return Planner(request, Limits{}, nullptr).describe(); }
+
+std::shared_ptr<const Plan> build(const Request& request, const Limits& limits, const Tuning* tuning, const Exact* exact) {
+    return Planner(request, limits, tuning, exact).build();
 }
 } // namespace sm::detail::fft::stream

@@ -28,6 +28,8 @@ namespace sm::detail::gpu {
 // no shader validation (whose instrumentation slows the spinning kernels down
 // by orders of magnitude).
 bool rendezvous_available() noexcept;
+// Looks a gate takes before it gives up. Sets it and returns the former value; for tests.
+uint32_t rendezvous_patience(uint32_t spins) noexcept;
 
 class Rendezvous {
 public:
@@ -43,8 +45,6 @@ public:
     // encode_gate(i) run once open(i) was called; encode_done() comes last.
     void encode_gate(uint32_t gate);
     void encode_done();
-    void encode_mark(uint32_t index);                       // TEMPORARY
-    bool marked(uint32_t index) const noexcept { return *flag(2 + index) == ticket_; } // TEMPORARY
 
     // Everything this thread wrote before is visible to the GPU behind the
     // gate. Callable from any thread.

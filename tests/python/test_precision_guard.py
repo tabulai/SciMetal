@@ -267,8 +267,8 @@ def test_ndimage_flt_max_rounding_guard(gpu):
     w_6 = np.array([0.1] * 5 + [0.5], dtype=np.float64)
     cases = [
         ("uniform_filter", (2048, 2048), (10,), {}),
-        ("uniform_filter", (2048, 2048), (20,), {}),
-        ("uniform_filter", (2048, 2048), (24,), {}),
+        ("uniform_filter", (2048, 2048), (12,), {}),
+        ("uniform_filter", (2048, 2048), (14,), {}),
         ("uniform_filter1d", (2048, 2048), (10,), {"axis": 0}),
         ("correlate1d", (3072, 3072), (w_8,), {"axis": 0}),
         ("correlate1d", (3072, 3072), (w_6,), {"axis": 0}),

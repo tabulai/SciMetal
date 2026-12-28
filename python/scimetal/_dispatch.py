@@ -62,12 +62,16 @@ def warn_precision_once(input_dtype, compute_dtype: str) -> None:
 
 
 class NotAccelerated(Exception):
-    """Raised by a native route to hand the call to stock SciPy."""
+    """Raised by a native route to hand the call to stock SciPy.
 
-    def __init__(self, reason: str, *, context=None, **overrides):
+    ``run``, if given, makes SciPy's result in place of the plain call.
+    """
+
+    def __init__(self, reason: str, *, context=None, run=None, **overrides):
         super().__init__(reason)
         self.reason = reason
         self.context = context
+        self.run = run
         self.overrides = overrides
 
 
@@ -126,6 +130,8 @@ def accelerated(qualified_name: str):
             except NotAccelerated as why:
                 tally[1] += 1
                 record(Route(qualified_name, "scipy", "as given", get_precision(), str(why)))
+                if why.run is not None:
+                    return why.run()
                 ctx = (
                     why.context
                     if hasattr(why.context, "__enter__")

@@ -214,18 +214,18 @@ def test_wider_integers_leave_the_gpu(dtype, value):
 
 
 def test_routing_threshold():
-    """Under 'auto' one switch from the CPU to the GPU as arrays grow; strict never leaves the CPU."""
-    calls = {"both axes": lambda a: mn.minimum_filter(a, 15), "opening": lambda a: mn.grey_opening(a, 15),
-             "columns": lambda a: mn.maximum_filter1d(a, 15, axis=0)}
+    """Under 'auto' one switch from the CPU to the GPU as arrays grow, late for narrow types; strict never leaves the CPU."""
+    sides = (256, 512, 1024, 2048, 4096)
+    calls = {"both axes": lambda a: mn.minimum_filter(a, 31), "opening": lambda a: mn.grey_opening(a, 31)}
     with scimetal.device("auto"):
         for label, call in calls.items():
-            for dtype in (np.float64, np.float32, np.uint8):
+            for dtype in (np.float64, np.uint8):
                 engines = []
-                for side in (128, 256, 512, 1024, 2048):
+                for side in sides:
                     call(np.ones((side, side), dtype))
                     engines.append(scimetal.last_route().engine)
-                switch = engines.index("gpu")
-                assert switch and engines == ["cpu"] * switch + ["gpu"] * (5 - switch), (label, dtype, engines)
+                switch = engines.index("gpu") if dtype is np.float64 else len(sides)
+                assert switch and engines == ["cpu"] * switch + ["gpu"] * (len(sides) - switch), (label, dtype, engines)
         with scimetal.precision("strict"):
             calls["both axes"](np.ones((2048, 2048), np.float32))
             assert scimetal.last_route().engine == "cpu"

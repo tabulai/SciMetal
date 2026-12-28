@@ -1,12 +1,15 @@
 // scipy.fft-compatible transforms behind the C ABI (sm_fft.h): request
-// checking, routing, the per-axis plans of one call, and the host side of the
-// GPU route (loading rows into a pooled single-precision buffer, storing the
-// result in the precision SciPy returns).
+// checking, routing, and the two GPU engines: the streamed one (stream_plan.hpp),
+// which plans a call as a whole, and for what that does not cover the older one
+// with its plans per axis (plan.hpp), whose host side is here (loading rows into
+// a pooled single-precision buffer, storing the result in the precision SciPy
+// returns).
 #include "sm_fft.h"
 #include "core/array.hpp"
 #include "core/router.hpp"
 #include "sm/detail/parallel.hpp"
 #include "plan.hpp"
+#include "stream_plan.hpp"
 #if defined(SM_ENABLE_METAL)
 #include "engine.hpp"
 #include "stream_engine.hpp"
@@ -36,9 +39,14 @@ namespace {
 //           transforms less. Its threads split a batch between them; within
 //           one transform they help only for a 1-D array, by about
 //           log2(n) - 15.
-//   device  a fixed 0.3 ms per call (command buffer round trip, hand-off)
+//   device  a fixed 0.3 ms per call (command buffer round trip, hand-off: 0.2 ms
+//           between calls that follow each other, 0.5 ms once the GPU sleeps)
 //           plus 0.35 ns per point, or 1 ns when the input is narrowed and
-//           the result widened.
+//           the result widened. The streamed engine needs a third of that, but
+//           a SciPy that spreads a batch over all cores, as our own fallback
+//           does, needs as little: against that it wins from about 2^21 points,
+//           which is where these numbers put batches of short rows. Its real
+//           transforms move half as much, which takes a little off.
 //
 // The router compares one number with one threshold, so the per-point device
 // cost is taken off the host estimate: the work is the time the GPU route
@@ -49,6 +57,7 @@ namespace {
 constexpr double device_fixed_ns = 300e3;
 constexpr double device_ns_per_point = 0.35;
 constexpr double device_ns_per_point_double = 1.0;
+constexpr double streamed_real_factor = 0.85;
 constexpr double host_double_factor = 1.8;
 constexpr double host_r2c_factor = 0.55;  // rfft against fft of the same length
 constexpr double host_c2r_factor = 0.75;  // irfft, and fft of a real input
@@ -76,7 +85,7 @@ struct Call {
     uint64_t need = 0;               // points per row the transform reads (zero padded beyond `have`)
     uint64_t n = 0;                  // transform length along the last axis; `have` when it is not transformed
     double scale = 1.0;              // SciPy's normalisation for the whole call
-    uint64_t work = 0;               // router work (see above)
+    double points = 0.0, host_ns = 0.0; // for the router: rows times n, and what they take SciPy
 };
 
 Call parse(uint32_t dtype, const array::Shape& shape, const sm_fft_options* options) {
@@ -148,7 +157,7 @@ Call parse(uint32_t dtype, const array::Shape& shape, const sm_fft_options* opti
     if (sm_checked_mul(call.out_shape.elements, array::dtype_size(call.out_dtype), &out_bytes) != SM_OK)
         throw Error(SM_EOVERFLOW, "FFT output byte size overflows");
 
-    // Normalisation and router work over the transformed axes.
+    // Normalisation and SciPy's time over the transformed axes.
     const double points = static_cast<double>(call.rows) * static_cast<double>(call.n);
     const double threads = static_cast<double>(std::max<uint32_t>(options->host_threads, 1));
     double total = 1.0, host_ns = 0.0;
@@ -170,9 +179,35 @@ Call parse(uint32_t dtype, const array::Shape& shape, const sm_fft_options* opti
     case SM_FFT_NORM_FORWARD: call.scale = call.inverse ? 1.0 : 1.0 / total; break;
     default: call.scale = call.inverse ? 1.0 / total : 1.0; break;
     }
-    const double saved = host_ns - required_advantage * points * (is_double ? device_ns_per_point_double : device_ns_per_point);
-    call.work = saved <= 0.0 ? 0 : saved >= 1.8e19 ? UINT64_MAX : static_cast<uint64_t>(saved);
+    call.points = points;
+    call.host_ns = host_ns;
     return call;
+}
+
+// The call for the streamed engine (stream_plan.hpp), which takes everything
+// but odd real lengths and lengths with large prime factors. Under strict
+// precision it repeats the older engine's arithmetic.
+stream::Request streamed_request(const Call& call, bool strict = false) {
+    stream::Request request;
+    request.transform = call.transform;
+    request.inverse = call.inverse;
+    request.wide = array::is_double(call.in_dtype);
+    request.packed = call.transform == Transform::r2c || array::is_complex(call.in_dtype);
+    request.outer.assign(call.in_shape.dims, call.in_shape.dims + call.in_shape.ndim - 1);
+    for (const uint32_t axis : call.inner) request.axes |= 1u << axis;
+    request.last = call.last_axis;
+    request.n = call.n;
+    request.exact = strict;
+    return request;
+}
+
+// The router's measure of a call: the time the GPU saves before its fixed cost.
+uint64_t router_work(const Call& call, uint32_t precision) {
+    double device_ns = call.points * (array::is_double(call.in_dtype) ? device_ns_per_point_double : device_ns_per_point);
+    if (call.transform != Transform::c2c && precision != SM_PRECISION_STRICT && stream::covers(streamed_request(call)))
+        device_ns *= streamed_real_factor;
+    const double saved = call.host_ns - required_advantage * device_ns;
+    return saved <= 0.0 ? 0 : saved >= 1.8e19 ? UINT64_MAX : static_cast<uint64_t>(saved);
 }
 
 array::Shape checked_shape(uint32_t dtype, uint32_t ndim, const uint64_t* shape) {
@@ -586,20 +621,45 @@ Staged fit(const Call& call, const Limits& limits, Profile* profile = nullptr, b
     throw Error(SM_ENOTSUP, "could not fit FFT plan to device threadgroup limits");
 }
 
-// The call for the streamed engine (stream_plan.hpp), which takes everything
-// but strict precision, odd real lengths and lengths with large prime factors.
-std::shared_ptr<const stream::Program> streamed(const Call& call, const Limits& limits) {
-    stream::Request request;
-    request.transform = call.transform;
-    request.inverse = call.inverse;
-    request.wide = array::is_double(call.in_dtype);
-    request.packed = call.transform == Transform::r2c || array::is_complex(call.in_dtype);
-    request.outer.assign(call.in_shape.dims, call.in_shape.dims + call.in_shape.ndim - 1);
-    for (const uint32_t axis : call.inner) request.axes |= 1u << axis;
-    request.last = call.last_axis;
-    request.n = call.n;
-    return stream::program(request, limits);
+// What the older engine computes for the call, for the streamed one to repeat:
+// its plans on this device. None unless every length is a power of two.
+stream::Exact older_passes(const Call& call, const Limits& limits) {
+    static constexpr uint32_t radix_of[9] = {13, 11, 8, 7, 6, 5, 4, 3, 2}; // Constants::stockham
+    const auto power_of_two = [](uint64_t n) { return (n & (n - 1)) == 0; };
+    if (call.last_axis && !power_of_two(call.n)) return {};
+    for (const uint32_t axis : call.inner) {
+        if (!power_of_two(call.in_shape.dims[axis])) return {};
+    }
+    const Staged staged = fit(call, limits, nullptr, false);
+    stream::Exact result;
+    for (size_t i = 0; i < staged.stages.size(); ++i) {
+        const Plan& plan = *staged.stages[i].plan;
+        stream::ExactAxis axis;
+        axis.axis = staged.stage_axes[i];
+        axis.length = plan.request.n;
+        axis.divides = plan.divides_by_n;
+        axis.takes_scale = plan.takes_scale;
+        for (const Step& step : plan.steps) {
+            stream::ExactPass pass;
+            for (size_t radix = 9; radix-- > 0;) {
+                for (int32_t n = 0; n < step.constants.stockham[radix]; ++n) {
+                    pass.radices.push_back(radix_of[radix]);
+                    pass.points *= radix_of[radix];
+                }
+            }
+            pass.cut = step.kind == Kernel::four_step ? SM_FFT_CUT_FOUR_STEP : SM_FFT_CUT_STRIDED;
+            axis.passes.push_back(std::move(pass));
+        }
+        result.push_back(std::move(axis));
+    }
+    return result;
 }
+
+// Null for what only the older engine does.
+std::shared_ptr<const stream::Program> streamed_program(const Call& call, const Limits& limits, bool strict) {
+    return stream::program(streamed_request(call, strict), limits, nullptr, [&] { return older_passes(call, limits); });
+}
+
 BufferPtr transform_streamed(sm_context* context, const sm_array& input, const Call& call, const stream::Program& program,
                              Profile* profile) {
     stream::Source source;
@@ -616,9 +676,7 @@ BufferPtr transform_streamed(sm_context* context, const sm_array& input, const C
 
 BufferPtr transform(sm_context* context, const sm_array& input, const Call& call, const Limits& limits, bool strict,
                     Profile* profile = nullptr) {
-    if (!strict) {
-        if (const auto program = streamed(call, limits)) return transform_streamed(context, input, call, *program, profile);
-    }
+    if (const auto program = streamed_program(call, limits, strict)) return transform_streamed(context, input, call, *program, profile);
     using Clock = std::chrono::steady_clock;
     const auto elapsed_ns = [](Clock::time_point start, Clock::time_point end) -> uint64_t {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
@@ -707,11 +765,44 @@ uint64_t footprint(const Call& call, const Staged& staged) {
     }
     return total;
 }
+
+// sm_fft_plan for the plans of the older engine.
+void describe_staged(const Call& call, const Limits& limits, bool prepare, sm_fft_plan_info& result, std::string& description) {
+    // Preparing builds the pipelines and so finds the plans that fit them;
+    // otherwise the plans are the planner's for this device's limits.
+    const Staged staged = prepare ? fit(call, limits) : stage(call, limits);
+    std::vector<Dispatch> dispatches;
+    for (size_t idx = 0; idx < staged.stages.size(); ++idx) {
+        const Stage& each = staged.stages[idx];
+        std::string reason;
+        if (!instantiate(*each.plan, each.count, dispatches, reason)) throw Error(SM_ENOTSUP, reason);
+        if (idx > 0 && each.plan->clear_hermitian_imag) ++result.passes;
+        result.passes += static_cast<uint32_t>(each.plan->steps.size());
+    }
+    const bool publish_device = !array::is_double(call.out_dtype) && staged.store == Store::direct;
+    const float device_scale = publish_device ? static_cast<float>(call.scale / staged.applied) : 1.0f;
+    if (device_scale != 1.0f) {
+        const bool amplifies = std::fabs(device_scale) > 1.0f;
+        bool later_divides = false;
+        bool fused = false;
+        for (size_t i = staged.stages.size(); i-- > 0;) {
+            if (staged.stages[i].plan->takes_scale && !(amplifies && later_divides)) {
+                fused = true;
+                break;
+            }
+            if (staged.stages[i].plan->divides_by_n) later_divides = true;
+        }
+        if (!fused) ++result.passes;
+    }
+    if (prepare) detail::fft::prepare(staged.stages);
+    result.device_bytes = footprint(call, staged);
+    description = staged.description;
+}
 #endif
 
 // Routes a checked call: the decision, or SM_ENOTSUP when it stays on the CPU.
 router::Decision route(sm_context* context, const Call& call, const sm_route_options& options) {
-    const router::Decision decision = router::decide(context, family, options, call.in_dtype, call.work);
+    const router::Decision decision = router::decide(context, family, options, call.in_dtype, router_work(call, options.precision));
     if (decision.engine != SM_EXECUTION_GPU) {
         if (options.execution == SM_EXECUTION_CPU)
             throw Error(SM_ENOTSUP, "there is no native CPU FFT; SciPy's is used");
@@ -902,37 +993,24 @@ sm_status sm_fft_plan(sm_context* context, uint32_t dtype, uint32_t ndim, const 
             const fft::Call call = fft::parse(dtype, checked, options);
             const sm::detail::router::Decision decision = fft::route(context, call, *route_options);
 #if defined(SM_ENABLE_METAL)
-            // Preparing builds the pipelines and so finds the plans that fit them;
-            // otherwise the plans are the planner's for this device's limits.
-            const fft::Staged staged = prepare ? fft::fit(call, fft::device_limits()) : fft::stage(call, fft::device_limits());
-            std::vector<fft::Dispatch> dispatches;
-            for (size_t idx = 0; idx < staged.stages.size(); ++idx) {
-                const fft::Stage& each = staged.stages[idx];
-                std::string reason;
-                if (!fft::instantiate(*each.plan, each.count, dispatches, reason)) throw Error(SM_ENOTSUP, reason);
-                if (idx > 0 && each.plan->clear_hermitian_imag) ++result.passes;
-                result.passes += static_cast<uint32_t>(each.plan->steps.size());
+            const fft::Limits limits = fft::device_limits();
+            std::shared_ptr<const fft::stream::Plan> streamed;
+            const bool strict = route_options->precision == SM_PRECISION_STRICT;
+            if (prepare || strict) {
+                if (const auto program = fft::streamed_program(call, limits, strict)) streamed = fft::stream::plan_of(*program);
+            } else {
+                streamed = fft::stream::build(fft::streamed_request(call), limits);
             }
-            const bool publish_device = !array::is_double(call.out_dtype) && staged.store == fft::Store::direct;
-            const float device_scale = publish_device ? static_cast<float>(call.scale / staged.applied) : 1.0f;
-            if (device_scale != 1.0f) {
-                const bool amplifies = std::fabs(device_scale) > 1.0f;
-                bool later_divides = false;
-                bool fused = false;
-                for (size_t i = staged.stages.size(); i-- > 0;) {
-                    if (staged.stages[i].plan->takes_scale && !(amplifies && later_divides)) {
-                        fused = true;
-                        break;
-                    }
-                    if (staged.stages[i].plan->divides_by_n) later_divides = true;
-                }
-                if (!fused) ++result.passes;
+            if (streamed) {
+                result.passes = streamed->passes;
+                result.device_bytes = (streamed->staging_points + streamed->scratch_points) * 8 +
+                                      streamed->result_points * (array::is_double(call.out_dtype) ? 16 : 8);
+                description = streamed->description;
+            } else {
+                fft::describe_staged(call, limits, prepare != 0, result, description);
             }
-            if (prepare) fft::prepare(staged.stages);
             result.status = SM_OK;
             result.engine = decision.engine;
-            result.device_bytes = fft::footprint(call, staged);
-            description = staged.description;
 #else
             (void)decision;
             (void)prepare;
@@ -956,8 +1034,9 @@ uint64_t sm_fft_auto_min_points(void) {
     static const uint64_t points = [] {
         for (uint64_t p = 2;; ++p) {
             const double axes = std::min<double>(SM_MAX_NDIM, std::floor(std::log2(static_cast<double>(p))));
-            const double saved = static_cast<double>(p) * (axes * fft::host_ns_per_point(p) * fft::host_double_factor -
-                                                           fft::required_advantage * fft::device_ns_per_point_double);
+            const double saved = static_cast<double>(p) *
+                                 (axes * fft::host_ns_per_point(p) * fft::host_double_factor -
+                                  fft::required_advantage * fft::device_ns_per_point_double * fft::streamed_real_factor);
             if (saved >= static_cast<double>(fft::family.gpu_min_work)) return p;
         }
     }();

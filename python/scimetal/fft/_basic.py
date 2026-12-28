@@ -19,16 +19,17 @@ What runs natively (GPU, single precision, see include/sm_fft.h):
   infinities, NaNs) is declined.
 
 Under the ``strict`` precision policy double-precision inputs stay in double
-precision: they are declined and left with the caller's ``workers`` untouched
-so the result is bit for bit SciPy's own (pocketfft takes rows through its
-SIMD or its scalar path depending on how a batch is split between threads, and
-the two round differently in the last place, about 1e-16 relative). Under the
-``fast`` and ``refined`` policies, a declined call that SciPy can thread (a
-batch of transforms, or one long 1-D transform of at least 2^17 points, e.g.
-under ``device='cpu'`` or for lengths without a GPU plan) is handed to SciPy
-with ``workers`` set to the performance-core count when the caller left it
-unset. Set ``SCIMETAL_FFT_THREADED_FALLBACK=0`` to leave declined calls
-exactly as the caller made them.
+precision, on SciPy, and the result is bit for bit that of the call as the
+caller made it.
+
+A declined call that SciPy can thread (a batch of transforms, or one long 1-D
+transform, of at least 2^16 points, e.g. under ``strict`` or ``device='cpu'``
+or for lengths without a GPU plan) is handed to SciPy with ``workers`` set when
+the caller left it unset: to as many as the size is worth, up to one per
+performance core, and under ``strict`` in a way that cannot change a bit of
+the result (see ``_exact``). Set
+``SCIMETAL_FFT_THREADED_FALLBACK=0`` to leave declined calls exactly as the
+caller made them.
 """
 from __future__ import annotations
 
@@ -42,7 +43,7 @@ import scipy.fft
 
 from .. import _config, _native
 from .._dispatch import NotAccelerated, accelerated
-from . import _native_fft
+from . import _exact, _native_fft
 from ._native_fft import C2R, FORWARD, INVERSE, R2C
 
 __all__ = ["fft", "ifft", "rfft", "irfft", "fft2", "ifft2", "fftn", "ifftn",
@@ -50,7 +51,7 @@ __all__ = ["fft", "ifft", "rfft", "irfft", "fft2", "ifft2", "fftn", "ifftn",
 
 # SciPy's own threading starts paying at about this many points, over a batch
 # or within one transform of a 1-D array.
-_THREADED_MIN_POINTS = 1 << 17
+_THREADED_MIN_POINTS = 1 << 16
 _THREADED_FALLBACK = os.environ.get("SCIMETAL_FFT_THREADED_FALLBACK", "1").strip().lower() not in ("0", "false", "no", "off")
 _CPU_COUNT = os.cpu_count() or 1
 
@@ -249,33 +250,61 @@ def _delegating_to_scipy():
         _delegating.reset(token)
 
 
-def run_threaded(reference, x, arguments, threads):
-    """SciPy's own transform, threaded over the batch."""
-    with _delegating_to_scipy():
-        return reference(x, *arguments, threads)
-
-
-def threaded_fallback(x, axes, why, workers, plan):
-    """Worker count for a declined call, or None to leave the call as the caller made it.
+def threaded(reference, kind, x, arguments, why, workers, plan):
+    """How to run a declined call on SciPy's threads, as (description, function), or None to leave it as the caller made it.
 
     SciPy's threads split the transforms of a batch between them, and work
     inside one long transform of a 1-D array. They do not help (and cost time)
     when an axis of a multi-dimensional array holds a single transform.
+    ``arguments`` are the caller's from the second to the fifth: ``n`` or ``s``,
+    ``axis`` or ``axes``, ``norm`` and ``overwrite_x``.
     """
     if not (_THREADED_FALLBACK and getattr(why, "threaded", False)) or workers is not None or plan is not None \
-            or scipy.fft.get_workers() != 1 or _config.get_precision() == "strict":
+            or scipy.fft.get_workers() != 1:
         return None
     if not isinstance(x, np.ndarray) or x.size < _THREADED_MIN_POINTS:
         return None
+    s, axes, norm, overwrite_x = arguments
     if x.ndim > 1:
         try:
-            axes = range(x.ndim) if axes is None else np.atleast_1d(axes).tolist()
-            if min(x.size // x.shape[axis] for axis in axes) < 2:
+            along = range(x.ndim) if axes is None else np.atleast_1d(axes).tolist()
+            if min(x.size // x.shape[axis] for axis in along) < 2:
                 return None
         except (TypeError, ValueError, IndexError, ZeroDivisionError):
             return None  # arguments SciPy will reject
-    threads = _native.performance_cores()
-    return threads if threads > 1 else None
+    threads = limit = _useful_threads(x, kind)
+    if _config.get_precision() == "strict":
+        try:
+            lengths, axes = _shape_and_axes(x, s, axes)
+            inverse = kind in (INVERSE, C2R)
+            code = {None: 2 * inverse, "backward": 2 * inverse, "ortho": 1, "forward": 2 * (not inverse)}[norm]
+        except (Declined, TypeError, ValueError, IndexError, KeyError):
+            return None
+        shape = list(x.shape)
+        if kind == C2R and s is None:
+            lengths[-1] = 2 * (lengths[-1] - 1)
+        for axis, length in zip(axes, lengths):
+            shape[axis] = length
+        threads = _exact.workers(x, kind, shape, axes, limit)
+        if 4 * threads < 3 * limit and not overwrite_x and _exact.by_passes_applies(x, kind, shape, axes):
+            return "SciPy pass by pass", lambda: _exact.by_passes(x, kind, shape, axes, code, limit)
+    if threads < 2:
+        return None
+
+    def call():
+        with _delegating_to_scipy():
+            return reference(x, *arguments, threads)
+    return f"SciPy with workers={threads}", call
+
+
+def _useful_threads(x, kind):
+    """How many threads SciPy gains from for a transform of this size (measured on 16 cores)."""
+    cores = _native.performance_cores()
+    if x.ndim > 1:
+        return cores if x.size >= 1 << 17 else min(cores, 8)
+    if kind == C2R:
+        return cores if x.size > 1 << 21 else min(cores, 4)
+    return cores if x.size >= 1 << 19 else min(cores, 8)
 
 
 def _one_dimensional(name, kind):
@@ -289,18 +318,15 @@ def _one_dimensional(name, kind):
         try:
             return _transform_1d(function, kind, x, n, axis, norm, overwrite_x, workers, plan)
         except Declined as why:
-            threads = threaded_fallback(x, axis, why, workers, plan)
-            if threads is not None:
-                raise NotAccelerated(
-                    f"{why}; SciPy with workers={threads}",
-                    context=_delegating_to_scipy,
-                    workers=threads,
-                ) from None
+            how = threaded(reference, kind, x, (n, axis, norm, overwrite_x), why, workers, plan)
+            if how is not None:
+                raise NotAccelerated(f"{why}; {how[0]}", run=how[1]) from None
             raise NotAccelerated(str(why), context=_delegating_to_scipy) from None
 
     implementation.__name__ = implementation.__qualname__ = name
     # The native attempt alone, for the uarray backend: (result) or Declined.
     implementation.core = core
+    implementation.kind = kind
     implementation.reference = reference
     return accelerated(function)(implementation)
 
@@ -316,17 +342,14 @@ def _n_dimensional(name, kind, default_axes):
         try:
             return _transform_nd(function, kind, x, s, axes, norm, overwrite_x, workers, plan)
         except Declined as why:
-            threads = threaded_fallback(x, axes, why, workers, plan)
-            if threads is not None:
-                raise NotAccelerated(
-                    f"{why}; SciPy with workers={threads}",
-                    context=_delegating_to_scipy,
-                    workers=threads,
-                ) from None
+            how = threaded(reference, kind, x, (s, axes, norm, overwrite_x), why, workers, plan)
+            if how is not None:
+                raise NotAccelerated(f"{why}; {how[0]}", run=how[1]) from None
             raise NotAccelerated(str(why), context=_delegating_to_scipy) from None
 
     implementation.__name__ = implementation.__qualname__ = name
     implementation.core = core
+    implementation.kind = kind
     implementation.reference = reference
     return accelerated(function)(implementation)
 

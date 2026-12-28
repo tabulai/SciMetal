@@ -7,23 +7,19 @@
 #include "core/array.hpp"
 #include "fft/engine.hpp"
 #include "fft/plan.hpp"
+#include "fft_reference.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
-#include <complex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <numbers>
 #include <string>
+#include <string_view>
 #include <vector>
 
-#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "fft gpu test failed line %d: %s\n", __LINE__, #x); std::abort(); } } while (0)
-
 using namespace sm::detail;
-using Complex = std::complex<double>;
 
 namespace {
 // Single-precision arithmetic through at most a few dozen butterfly stages and
@@ -33,175 +29,6 @@ constexpr double tolerance = 5e-6;
 
 bool validated = false;  // running under shader validation: reduced limits, small sizes only
 sm_context* context = nullptr;
-
-// --- Reference transforms, double precision ----------------------------------
-Complex unit(int64_t k, int64_t n, bool inverse) {
-    k %= n;
-    if (k < 0) k += n;
-    const double angle = (inverse ? 2.0 : -2.0) * std::numbers::pi * static_cast<double>(k) / static_cast<double>(n);
-    return {std::cos(angle), std::sin(angle)};
-}
-
-void radix2(std::vector<Complex>& x, bool inverse) {
-    const size_t n = x.size();
-    for (size_t i = 1, j = 0; i < n; ++i) {
-        size_t bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) std::swap(x[i], x[j]);
-    }
-    for (size_t length = 2; length <= n; length <<= 1) {
-        std::vector<Complex> roots(length / 2);
-        for (size_t k = 0; k < length / 2; ++k) roots[k] = unit(static_cast<int64_t>(k), static_cast<int64_t>(length), inverse);
-        for (size_t start = 0; start < n; start += length) {
-            for (size_t k = 0; k < length / 2; ++k) {
-                const Complex a = x[start + k], b = x[start + k + length / 2] * roots[k];
-                x[start + k] = a + b;
-                x[start + k + length / 2] = a - b;
-            }
-        }
-    }
-}
-
-// Unnormalised DFT with exp(-/+ 2 pi i jk/n): direct for short inputs, radix 2
-// for powers of two, Bluestein's algorithm over radix 2 otherwise.
-std::vector<Complex> dft(const std::vector<Complex>& x, bool inverse) {
-    const int64_t n = static_cast<int64_t>(x.size());
-    if (std::has_single_bit(x.size())) {
-        std::vector<Complex> y = x;
-        radix2(y, inverse);
-        return y;
-    }
-    if (n <= 256) {
-        std::vector<Complex> y(x.size());
-        for (int64_t k = 0; k < n; ++k) {
-            Complex sum = 0;
-            for (int64_t j = 0; j < n; ++j) sum += x[static_cast<size_t>(j)] * unit(j * k, n, inverse);
-            y[static_cast<size_t>(k)] = sum;
-        }
-        return y;
-    }
-    // x[j] w^(jk) = c[k] (x[j] c[j]) conj(c[k - j]) with c[m] = exp(-/+ i pi m^2 / n).
-    const size_t m = std::bit_ceil(static_cast<size_t>(2 * n - 1));
-    std::vector<Complex> chirp(x.size()), a(m, Complex(0)), b(m, Complex(0));
-    for (int64_t j = 0; j < n; ++j) chirp[static_cast<size_t>(j)] = unit(j * j, 2 * n, inverse);
-    for (int64_t j = 0; j < n; ++j) {
-        a[static_cast<size_t>(j)] = x[static_cast<size_t>(j)] * chirp[static_cast<size_t>(j)];
-        b[static_cast<size_t>(j)] = std::conj(chirp[static_cast<size_t>(j)]);
-        if (j) b[m - static_cast<size_t>(j)] = b[static_cast<size_t>(j)];
-    }
-    radix2(a, false);
-    radix2(b, false);
-    for (size_t i = 0; i < m; ++i) a[i] *= b[i];
-    radix2(a, true);
-    std::vector<Complex> y(x.size());
-    for (int64_t k = 0; k < n; ++k)
-        y[static_cast<size_t>(k)] = chirp[static_cast<size_t>(k)] * a[static_cast<size_t>(k)] / static_cast<double>(m);
-    return y;
-}
-
-// --- Arrays -------------------------------------------------------------------
-struct Tensor {
-    std::vector<uint64_t> shape;
-    std::vector<Complex> data;  // real arrays keep zero imaginary parts
-    uint64_t size() const {
-        uint64_t total = 1;
-        for (const uint64_t extent : shape) total *= extent;
-        return total;
-    }
-};
-
-uint64_t random_state = 0x9E3779B97F4A7C15ull;
-double uniform() {  // xorshift64*, in [-1, 1)
-    random_state ^= random_state >> 12;
-    random_state ^= random_state << 25;
-    random_state ^= random_state >> 27;
-    return static_cast<double>((random_state * 0x2545F4914F6CDD1Dull) >> 11) / 4503599627370496.0 - 1.0;
-}
-
-// Values are rounded to single precision so that both precisions transform
-// exactly the same numbers.
-Tensor random_tensor(std::vector<uint64_t> shape, bool complex) {
-    Tensor tensor;
-    tensor.shape = std::move(shape);
-    tensor.data.resize(tensor.size());
-    for (Complex& value : tensor.data)
-        value = {static_cast<float>(uniform()), complex ? static_cast<float>(uniform()) : 0.0f};
-    return tensor;
-}
-
-// Applies f to every 1-D line of `tensor` along `axis`, which may change length.
-template<class Function> Tensor along(const Tensor& tensor, size_t axis, uint64_t new_length, Function&& f) {
-    Tensor result;
-    result.shape = tensor.shape;
-    result.shape[axis] = new_length;
-    result.data.resize(result.size());
-    uint64_t inner = 1;
-    for (size_t i = axis + 1; i < tensor.shape.size(); ++i) inner *= tensor.shape[i];
-    const uint64_t length = tensor.shape[axis], outer = tensor.size() / (length * inner);
-    std::vector<Complex> line(length);
-    for (uint64_t o = 0; o < outer; ++o) {
-        for (uint64_t i = 0; i < inner; ++i) {
-            for (uint64_t k = 0; k < length; ++k) line[k] = tensor.data[(o * length + k) * inner + i];
-            const std::vector<Complex> out = f(line);
-            CHECK(out.size() == new_length);
-            for (uint64_t k = 0; k < new_length; ++k) result.data[(o * new_length + k) * inner + i] = out[k];
-        }
-    }
-    return result;
-}
-
-std::vector<Complex> resized(std::vector<Complex> line, uint64_t length) {
-    line.resize(length, Complex(0));
-    return line;
-}
-
-// scipy.fft's semantics for one call, in double precision.
-Tensor reference(const Tensor& input, uint32_t kind, uint32_t norm, const std::vector<uint32_t>& axes, uint64_t n) {
-    const size_t last = input.shape.size() - 1;
-    const bool inverse = kind == SM_FFT_INVERSE || kind == SM_FFT_C2R;
-    const bool has_last = std::find(axes.begin(), axes.end(), static_cast<uint32_t>(last)) != axes.end();
-    if (!n) n = kind == SM_FFT_C2R ? 2 * (input.shape[last] - 1) : input.shape[last];
-    Tensor work = input;
-    double total = 1.0;
-    const auto inner_axes = [&] {
-        for (const uint32_t axis : axes) {
-            if (axis == last) continue;
-            total *= static_cast<double>(work.shape[axis]);
-            work = along(work, axis, work.shape[axis], [&](const std::vector<Complex>& line) { return dft(line, inverse); });
-        }
-    };
-    if (inverse) inner_axes();
-    if (has_last) {
-        total *= static_cast<double>(n);
-        if (kind == SM_FFT_C2R) {
-            work = along(work, last, n, [&](const std::vector<Complex>& line) {
-                // The Hermitian spectrum of the first n/2 + 1 points; imaginary
-                // parts SciPy ignores (x[0], and x[n/2] for even n) are dropped.
-                const std::vector<Complex> half = resized(line, n / 2 + 1);
-                std::vector<Complex> full(n);
-                for (uint64_t k = 0; k <= n / 2; ++k) full[k] = half[k];
-                full[0] = full[0].real();
-                if (n % 2 == 0) full[n / 2] = full[n / 2].real();
-                for (uint64_t k = 1; k < n - n / 2; ++k) full[n - k] = std::conj(half[k]);
-                std::vector<Complex> out = dft(full, true);
-                for (Complex& value : out) value = value.real();
-                return out;
-            });
-        } else if (kind == SM_FFT_R2C) {
-            work = along(work, last, n / 2 + 1, [&](const std::vector<Complex>& line) {
-                return resized(dft(resized(line, n), false), n / 2 + 1);
-            });
-        } else {
-            work = along(work, last, n, [&](const std::vector<Complex>& line) { return dft(resized(line, n), inverse); });
-        }
-    }
-    if (!inverse) inner_axes();
-    const double scale = norm == SM_FFT_NORM_ORTHO ? 1.0 / std::sqrt(total)
-                         : (norm == SM_FFT_NORM_FORWARD) != inverse ? 1.0 / total : 1.0;
-    for (Complex& value : work.data) value *= scale;
-    return work;
-}
 
 // --- Calling the library -------------------------------------------------------
 sm_route_options route_options(uint32_t execution = SM_EXECUTION_GPU, uint32_t precision = SM_PRECISION_FAST) {
@@ -223,26 +50,6 @@ sm_fft_options fft_options(uint32_t kind, uint32_t norm, const std::vector<uint3
     for (size_t i = 0; i < axes.size(); ++i) options.axes[i] = axes[i];
     options.n = n;
     return options;
-}
-
-bool is_complex(uint32_t dtype) { return dtype == SM_COMPLEX64 || dtype == SM_COMPLEX128; }
-bool is_double(uint32_t dtype) { return dtype == SM_FLOAT64 || dtype == SM_COMPLEX128; }
-
-std::vector<uint8_t> pack(const Tensor& tensor, uint32_t dtype) {
-    const size_t scalars = tensor.data.size() * (is_complex(dtype) ? 2 : 1);
-    std::vector<uint8_t> bytes(scalars * (is_double(dtype) ? 8 : 4));
-    for (size_t i = 0; i < tensor.data.size(); ++i) {
-        const double parts[2] = {tensor.data[i].real(), tensor.data[i].imag()};
-        for (size_t part = 0; part < (is_complex(dtype) ? 2u : 1u); ++part) {
-            const size_t index = i * (is_complex(dtype) ? 2 : 1) + part;
-            if (is_double(dtype)) std::memcpy(bytes.data() + index * 8, &parts[part], 8);
-            else {
-                const float value = static_cast<float>(parts[part]);
-                std::memcpy(bytes.data() + index * 4, &value, 4);
-            }
-        }
-    }
-    return bytes;
 }
 
 struct Output {
@@ -300,16 +107,6 @@ Output call(const Tensor& input, uint32_t dtype, uint32_t kind, uint32_t norm, c
     return output;
 }
 
-double relative_error(const Tensor& got, const Tensor& expected) {
-    CHECK(got.shape == expected.shape);
-    long double difference = 0, norm = 0;
-    for (size_t i = 0; i < got.data.size(); ++i) {
-        difference += std::norm(got.data[i] - expected.data[i]);
-        norm += std::norm(expected.data[i]);
-    }
-    return static_cast<double>(std::sqrt(difference / std::max<long double>(norm, 1e-300L)));
-}
-
 std::string last_error() {
     char text[512] = {};
     sm_context_error_copy(context, text, sizeof(text));
@@ -328,35 +125,43 @@ double worst_error = 0;
 int transforms_checked = 0;
 
 // One native transform against the reference, with everything a successful
-// call promises: dtype, shape, the route report, one command buffer.
+// call promises: dtype, shape, the route report, one command buffer. Single
+// precision takes both engines: fast calls run on the streamed one where it
+// has a plan, strict ones always on the older one. Returns the fast error.
 double check(const Tensor& input, uint32_t dtype, uint32_t kind, uint32_t norm, const std::vector<uint32_t>& axes,
              uint64_t n = 0) {
-    const sm_execution_info before = execution_info();
-    const Output output = call(input, dtype, kind, norm, axes, n);
-    if (output.status != SM_OK) {
-        std::fprintf(stderr, "transform failed (status %d): %s\n", static_cast<int>(output.status), last_error().c_str());
-        std::abort();
-    }
-    const sm_execution_info after = execution_info();
-    CHECK(after.gpu_command_buffers == before.gpu_command_buffers + 1);
-    CHECK(after.gpu_operations == before.gpu_operations + 1);
-    const uint32_t expected_dtype = kind == SM_FFT_C2R ? (is_double(dtype) ? SM_FLOAT64 : SM_FLOAT32)
-                                                       : (is_double(dtype) ? SM_COMPLEX128 : SM_COMPLEX64);
-    CHECK(output.dtype == expected_dtype);
-    CHECK(output.info.engine == SM_EXECUTION_GPU);
-    CHECK(output.info.compute_dtype == (is_complex(dtype) ? SM_COMPLEX64 : SM_FLOAT32));
     const Tensor expected = reference(input, kind, norm, axes, n);
-    const double error = relative_error(output.tensor, expected);
-    if (!(error < tolerance)) {
-        std::string shape;
-        for (const uint64_t extent : input.shape) shape += std::to_string(extent) + " ";
-        std::fprintf(stderr, "kind %u norm %u dtype %u shape [%s] n %llu: relative error %.3e\n", kind, norm, dtype,
-                     shape.c_str(), static_cast<unsigned long long>(n), error);
-        std::abort();
+    double fast = 0;
+    for (const uint32_t precision : {SM_PRECISION_FAST, SM_PRECISION_STRICT}) {
+        if (precision == SM_PRECISION_STRICT && is_double(dtype)) break;
+        const sm_execution_info before = execution_info();
+        const Output output = call(input, dtype, kind, norm, axes, n, route_options(SM_EXECUTION_GPU, precision));
+        if (output.status != SM_OK) {
+            std::fprintf(stderr, "transform failed (status %d): %s\n", static_cast<int>(output.status), last_error().c_str());
+            std::abort();
+        }
+        const sm_execution_info after = execution_info();
+        const uint64_t buffers = after.gpu_command_buffers - before.gpu_command_buffers;
+        CHECK(buffers >= 1 && buffers <= 5); // long inputs stream through several
+        CHECK(after.gpu_operations == before.gpu_operations + 1);
+        const uint32_t expected_dtype = kind == SM_FFT_C2R ? (is_double(dtype) ? SM_FLOAT64 : SM_FLOAT32)
+                                                           : (is_double(dtype) ? SM_COMPLEX128 : SM_COMPLEX64);
+        CHECK(output.dtype == expected_dtype);
+        CHECK(output.info.engine == SM_EXECUTION_GPU);
+        CHECK(output.info.compute_dtype == (is_complex(dtype) ? SM_COMPLEX64 : SM_FLOAT32));
+        const double error = relative_error(output.tensor, expected);
+        if (!(error < tolerance)) {
+            std::string shape;
+            for (const uint64_t extent : input.shape) shape += std::to_string(extent) + " ";
+            std::fprintf(stderr, "kind %u norm %u dtype %u shape [%s] n %llu precision %u: relative error %.3e\n", kind, norm,
+                         dtype, shape.c_str(), static_cast<unsigned long long>(n), precision, error);
+            std::abort();
+        }
+        if (precision == SM_PRECISION_FAST) fast = error;
+        worst_error = std::max(worst_error, error);
+        ++transforms_checked;
     }
-    worst_error = std::max(worst_error, error);
-    ++transforms_checked;
-    return error;
+    return fast;
 }
 
 // All four transforms of `rows` rows of length n along the last axis.
@@ -681,16 +486,31 @@ void test_plan_info() {
         CHECK(sm_fft_plan(context, dtype, static_cast<uint32_t>(shape.size()), shape.data(), &options, &route, prepare, &info) == SM_OK);
         return info;
     };
+    // The streamed engine: a real row is packed into half as many points.
     sm_fft_plan_info info = describe(SM_COMPLEX64, {8, 1000}, SM_FFT_FORWARD, {1}, route_options());
     CHECK(info.status == SM_OK && info.engine == SM_EXECUTION_GPU && info.passes == 1);
-    CHECK(std::string(info.description) == "axis 1: stockham 1000");
+    CHECK(std::string_view(info.description).starts_with("axis 1: 1000"));
     CHECK(info.device_bytes == 2 * 8 * 1000 * 8);  // input copy and result
     info = describe(SM_COMPLEX128, {8, 1000}, SM_FFT_FORWARD, {1}, route_options());
-    CHECK(info.device_bytes == 2 * 8 * 1000 * 8 + 8 * 1000 * 16);
-    info = describe(SM_FLOAT32, {64, 96}, SM_FFT_R2C, {0, 1}, route_options(), 1);
-    CHECK(info.status == SM_OK && info.passes == 2 && std::string(info.description) == "axis 1: stockham 96; axis 0: strided 64 tail 49");
+    CHECK(info.device_bytes == 8 * 1000 * 8 + 8 * 1000 * 16);
+    for (const uint32_t prepare : {0u, 1u}) {
+        info = describe(SM_FLOAT32, {64, 96}, SM_FFT_R2C, {0, 1}, route_options(), prepare);
+        CHECK(info.status == SM_OK && info.passes == 2 && std::string_view(info.description).starts_with("axis 1: 48; axis 0: 64"));
+    }
     info = describe(SM_COMPLEX64, {64, 49}, SM_FFT_C2R, {0, 1}, route_options());
-    CHECK(info.status == SM_OK && std::string(info.description) == "axis 0: strided 64 tail 49; axis 1: stockham 96");
+    CHECK(info.status == SM_OK && std::string_view(info.description).starts_with("axis 0: 64; axis 1: 48"));
+    // The older engine: strict precision, and lengths with larger prime factors.
+    const sm_route_options strict = route_options(SM_EXECUTION_GPU, SM_PRECISION_STRICT);
+    info = describe(SM_COMPLEX64, {8, 1000}, SM_FFT_FORWARD, {1}, strict);
+    CHECK(info.status == SM_OK && info.engine == SM_EXECUTION_GPU && info.passes == 1);
+    CHECK(std::string_view(info.description).starts_with("axis 1: stockham 1000"));
+    CHECK(info.device_bytes == 2 * 8 * 1000 * 8);
+    info = describe(SM_COMPLEX128, {8, 1009}, SM_FFT_FORWARD, {1}, route_options());
+    CHECK(info.status == SM_OK && info.device_bytes >= 2 * 8 * 1009 * 8 + 8 * 1009 * 16);
+    info = describe(SM_FLOAT32, {64, 96}, SM_FFT_R2C, {0, 1}, strict, 1);
+    CHECK(info.status == SM_OK && info.passes == 2 && std::string_view(info.description).starts_with("axis 1: stockham 96; axis 0: strided 64 tail 49"));
+    info = describe(SM_COMPLEX64, {64, 49}, SM_FFT_C2R, {0, 1}, strict);
+    CHECK(info.status == SM_OK && std::string_view(info.description).starts_with("axis 0: strided 64 tail 49; axis 1: stockham 96"));
     info = describe(SM_COMPLEX64, {2, 3001}, SM_FFT_FORWARD, {1}, route_options());
     CHECK(info.status == SM_ENOTSUP && info.passes == 0 && std::string(info.description).find("3001") != std::string::npos);
     info = describe(SM_COMPLEX64, {2, 64}, SM_FFT_FORWARD, {1}, route_options(SM_EXECUTION_AUTO));
@@ -856,9 +676,9 @@ void test_review_regressions() {
         for (const Complex& v : out.tensor.data) CHECK(std::isfinite(v.real()));
     }
 
-    // 5. sm_fft_plan passes counts sm_fft_scale and sm_fft_c2r_hermitian_fix.
+    // 5. sm_fft_plan passes counts sm_fft_scale and sm_fft_c2r_hermitian_fix (of the older engine).
     {
-        const sm_route_options route = route_options();
+        const sm_route_options route = route_options(SM_EXECUTION_GPU, SM_PRECISION_STRICT);
         {
             const uint64_t shape[2] = {8, 1000};
             const sm_fft_options opts = fft_options(SM_FFT_FORWARD, SM_FFT_NORM_ORTHO, {1}, 0);

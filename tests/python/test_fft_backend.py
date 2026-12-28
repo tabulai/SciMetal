@@ -108,7 +108,7 @@ def test_declined_calls_continue_to_scipy(registered):
         mfft.register()
         result = scipy.fft.fft(batch)
         route = scimetal.last_route()
-        assert route.engine == "scipy" and "strict" in route.reason and "workers=" not in route.reason
+        assert route.engine == "scipy" and "strict" in route.reason
         assert result.tobytes() == exact_batch.tobytes()
     with scimetal.device("cpu"):
         result = scipy.fft.fft(batch)
