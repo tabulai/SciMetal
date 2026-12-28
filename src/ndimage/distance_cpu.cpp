@@ -514,7 +514,7 @@ private:
 bool cpu_can_measure(uint64_t height, uint64_t width) { return height <= 32767 && width <= 32767; }
 
 void cpu_distance_transform(sm_context* context, const uint8_t* mask, uint32_t height, uint32_t width, double* out) {
-    const unsigned lanes = std::min(height, parallel::choose_lanes(uint64_t(height) * width, 16384));
+    const unsigned lanes = std::min(height, parallel::choose_lanes(uint64_t(height) * std::max(width, 64u), 16384)); // rows of blocks
     DistanceTransform transform(mask, height, width, out, lanes);
     const BufferPtr scratch = array::allocate(context, transform.scratch_bytes());
     transform.run(mutable_data(scratch.get()));
