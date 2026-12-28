@@ -78,10 +78,10 @@ router::Times rectangle_times(const array::Shape& shape, uint32_t dtype, const s
 }
 
 namespace {
-// What the CPU spends on the ends of the rows, for each row that a window takes samples from:
-// next to nothing in most arrays, and nearly all of its time where rows are a few samples long.
-// Trailing axes that the window leaves alone are not rows but channels (row_layout.hpp).
-double row_ends(const array::Shape& shape, const MorphTapTable& table) {
+// What the CPU spends on the ends of the rows, `each` nanoseconds for every row that a window takes
+// samples from: next to nothing in most arrays, and nearly all of its time where rows are a few
+// samples long. Trailing axes that the window leaves alone are not rows but channels (row_layout.hpp).
+double row_ends(const array::Shape& shape, const MorphTapTable& table, double fixed, double each) {
     if (!shape.elements) return 0;
     uint32_t last = shape.ndim - 1;
     const auto still = [&](uint32_t axis) {
@@ -92,7 +92,29 @@ double row_ends(const array::Shape& shape, const MorphTapTable& table) {
     double rows = 1;
     for (size_t k = 1; k < table.taps.size(); ++k)
         rows += !std::equal(table.taps[k].coord, table.taps[k].coord + last, table.taps[k - 1].coord);
-    return 2.2 * rows * static_cast<double>(shape.elements / shape.dims[last]);
+    return (fixed + each * rows) * static_cast<double>(shape.elements / shape.dims[last]);
+}
+int long_axes(const array::Shape& shape) {
+    return static_cast<int>(std::count_if(shape.dims, shape.dims + shape.ndim, [](uint64_t length) { return length >= 8; }));
+}
+// Picoseconds per element for the minimum of so many taps by a network of the GPU's.
+double network_extreme(const array::Shape& shape, double taps) {
+    const double cost = taps * (0.03 + 0.0013 * taps);
+    return (long_axes(shape) > 2 ? 20 + 1.3 * cost : cost) + (shape.dims[shape.ndim - 1] < 16 ? 250 : 0);
+}
+// Picoseconds per element and tap for the GPU's general kernel, which reads the samples of every
+// window one by one. Groups of 32 along a row go the long way round if any of them is near an end.
+double general_tap(const array::Shape& shape, const MorphTapTable& table) {
+    double inside = 1;
+    for (uint32_t axis = 0; axis < shape.ndim && !table.taps.empty(); ++axis) {
+        const auto [low, high] = std::minmax_element(table.taps.begin(), table.taps.end(), [&](const MorphTap& a, const MorphTap& b) {
+            return a.coord[axis] < b.coord[axis];
+        });
+        const double span = static_cast<double>(high->coord[axis]) - static_cast<double>(low->coord[axis]);
+        if (span == 0) continue;
+        inside *= 1 - std::min(1.0, (span + (axis + 1 == shape.ndim ? 31 : 0)) / static_cast<double>(shape.dims[axis]));
+    }
+    return (long_axes(shape) > 2 ? 9 : 3.2) + 45 * (1 - inside) * (1 - inside);
 }
 constexpr double compilation = 400e6; // the longest that a network usually takes
 
@@ -118,10 +140,12 @@ SelectionTimes footprint_times(sm_context* context, const sm_array& input, const
             double cpu = 6, gpu = 0, fixed = 0, ends = 0;
             for (const DenseMinMaxPlan* plan : {&first, second}) {
                 if (!plan) continue;
-                ends += row_ends(plan->shape, plan->taps);
+                ends += row_ends(plan->shape, plan->taps, 2.5, bytes == 1 ? 1.5 : 0.75);
                 const double taps = static_cast<double>(plan->taps.taps.size());
-                cpu += plan->taps.has_structure ? 2 + 0.9 * taps : 2.1 * std::sqrt(taps);
-                gpu += (plan == &first ? load : again) + (plan->taps.has_structure ? 3 * taps : (compiled ? 0.45 : 1.5) * taps);
+                // Heights are added in double precision.
+                cpu += plan->taps.has_structure ? (bytes == 8 ? 2 : 32) + 0.9 * taps : 2.1 * std::sqrt(taps);
+                gpu += plan == &first ? load : again;
+                gpu += compiled && !plan->taps.has_structure ? network_extreme(plan->shape, taps) : general_tap(plan->shape, plan->taps) * taps;
                 fixed += 400;
             }
             return router::Times{nanoseconds(60, first.shape.elements, cpu * bytes) + ends, nanoseconds(fixed, first.shape.elements, gpu)};
@@ -132,7 +156,7 @@ SelectionTimes footprint_times(sm_context* context, const sm_array& input, const
 }
 
 SelectionTimes rank_times(sm_context* context, const sm_array& input, const RankPlan& plan) {
-    const double taps = static_cast<double>(plan.taps.taps.size()), cpu = cpu_rank_time(plan) + row_ends(plan.shape, plan.taps);
+    const double taps = static_cast<double>(plan.taps.taps.size()), cpu = cpu_rank_time(plan) + row_ends(plan.shape, plan.taps, 0, 2.2);
     // The kernels take the input in as it arrives, which hides some of the loading.
     const double bytes = static_cast<double>(array::dtype_size(plan.in_dtype));
     const double load = bytes == 8 ? 40 : is_resident(context, input, plan.shape) ? bytes : 13 + 2.2 * bytes;
