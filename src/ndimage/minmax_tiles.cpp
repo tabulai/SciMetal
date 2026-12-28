@@ -379,7 +379,8 @@ bool minmax_tiles_keep_integers(const CompositePlan& plan) noexcept {
 
 namespace {
 constexpr uint32_t element_dtypes[] = {SM_FLOAT32, SM_UINT8, SM_INT8, SM_UINT16, SM_INT16, SM_UINT32, SM_INT32};
-constexpr const char* element_tags[] = {"f32", "u8", "i8", "u16", "i16", "u32", "i32"};
+constexpr const char* element_tags[] = {"f32", "u8", "u8", "u16", "u16", "u32", "u32"};
+bool is_signed(uint32_t element) { return element == SM_INT8 || element == SM_INT16 || element == SM_INT32; }
 
 // `careful`: a chain at the first or last rows, any other kernel with NaNs in
 // its input.
@@ -392,15 +393,16 @@ MTL::ComputePipelineState* pipeline(uint32_t element, ShapeIndex shape, const Ti
     auto& slot = known[type][shape][chain ? stage.op - SM_NDIMAGE_TILES_OPEN : stage.op][stage.combine][wide][cval][strided][careful][flat];
     if (MTL::ComputePipelineState* state = slot.load(std::memory_order_acquire)) return state;
     const TileShape& tile = tile_shapes[shape];
-    char kernel[64], key[64];
+    char kernel[64], key[80];
     std::snprintf(kernel, sizeof kernel, "sm_ndimage_minmax_%s%s_%ux%u%s", tile.family, element_tags[type], tile.rows,
                   tile.registers, tile.suffix);
-    std::snprintf(key, sizeof key, "op%u,combine%u,wide%d,cval%d,strided%d,careful%d,flat%d", stage.op, stage.combine, wide,
-                  cval, strided, careful, flat);
+    std::snprintf(key, sizeof key, "op%u,combine%u,wide%d,cval%d,strided%d,careful%d,flat%d,signed%d", stage.op,
+                  stage.combine, wide, cval, strided, careful, flat, is_signed(element));
     const gpu::Specialization constants{
         key, {gpu::Constant::of(0, stage.op), gpu::Constant::of(1, stage.combine), gpu::Constant::of(2, wide),
               gpu::Constant::of(3, cval), gpu::Constant::of(4, strided), gpu::Constant::of(5, chain && careful),
-              gpu::Constant::of(6, !chain && careful), gpu::Constant::of(7, flat)}};
+              gpu::Constant::of(6, !chain && careful), gpu::Constant::of(7, flat),
+              gpu::Constant::of(8, is_signed(element))}};
     MTL::ComputePipelineState* state = gpu::resolve_pipeline(kernel, &constants);
     if (state->threadExecutionWidth() != simd_lanes)
         throw Error(SM_EBACKEND, "the tiled min/max kernels need SIMD groups of 32 threads");

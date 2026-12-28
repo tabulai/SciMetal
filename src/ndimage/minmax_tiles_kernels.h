@@ -6,7 +6,7 @@
 
 #include "../kernels/sm_kernels.h"
 
-// sm_ndimage_minmax_{f32,u8,i8,u16,i16,u32,i32}_{N}x{C}: sliding minimum and/or
+// sm_ndimage_minmax_{f32,u8,u16,u32}_{N}x{C}: sliding minimum and/or
 // maximum over size_y rows by size_x columns of a slices x height x width
 // view, both axes in one dispatch. The columns of a window can be `stride_x`
 // elements apart: the pixels of an image with interleaved channels.
@@ -46,7 +46,7 @@
 //
 // Function constants 5: (chain) the tiles touch the first or last rows, else all
 // their rows exist; 6: (first kernels) there may be NaNs in the source, 7: size_y
-// is 1. Otherwise these need size_y >= N.
+// is 1. Otherwise these need size_y >= N. 8: the integers are signed.
 #define SM_NDIMAGE_TILES_BLOCKS(C) ((C) == 1 ? 48 : 16) // per threadgroup
 #define SM_NDIMAGE_TILES_MIN 0u
 #define SM_NDIMAGE_TILES_MAX 1u

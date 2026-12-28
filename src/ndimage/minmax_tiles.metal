@@ -11,6 +11,7 @@ constant bool tiles_strided [[function_constant(4)]];
 constant bool tiles_edges [[function_constant(5)]];
 constant bool tiles_nans [[function_constant(6)]];
 constant bool tiles_flat [[function_constant(7)]];
+constant bool tiles_signed [[function_constant(8)]];
 constant bool tiles_min = tiles_op != SM_NDIMAGE_TILES_MAX;
 constant bool tiles_max = tiles_op != SM_NDIMAGE_TILES_MIN;
 constant bool tiles_reads_a = tiles_combine != SM_NDIMAGE_TILES_STORE && tiles_combine != SM_NDIMAGE_TILES_RANGE;
@@ -43,22 +44,21 @@ template <bool Max, typename A> inline A pick_first(A a, A b) { return select(b,
 
 inline bool is_nan(float v) { return isnan(v); }
 inline bool is_nan(ushort) { return false; }
-inline bool is_nan(short) { return false; }
 inline bool is_nan(uint) { return false; }
-inline bool is_nan(int) { return false; }
 // Loses against every element, or ties.
 template <bool Max> inline float never(float) { return Max ? -INFINITY : INFINITY; }
 template <bool Max> inline ushort never(ushort) { return Max ? 0 : 0xFFFF; }
-template <bool Max> inline short never(short) { return Max ? short(-0x8000) : short(0x7FFF); }
 template <bool Max> inline uint never(uint) { return Max ? 0u : ~0u; }
-template <bool Max> inline int never(int) { return Max ? INT_MIN : INT_MAX; }
 template <bool Max, typename A> inline A ignore_nan(A v) { return tiles_nans && is_nan(v) ? never<Max>(v) : v; }
 
-inline float cval_as(constant SMNdimageTilesParams& p, float) { return p.cval; }
-inline ushort cval_as(constant SMNdimageTilesParams& p, ushort) { return ushort(p.integer_cval); }
-inline short cval_as(constant SMNdimageTilesParams& p, short) { return short(p.integer_cval); }
-inline uint cval_as(constant SMNdimageTilesParams& p, uint) { return uint(p.integer_cval); }
-inline int cval_as(constant SMNdimageTilesParams& p, int) { return p.integer_cval; }
+// An element as the filters compare it: signed integers, which share the
+// kernels of the unsigned ones, have their sign bit flipped.
+inline float ordered(float v) { return v; }
+inline ushort ordered(uchar v) { return tiles_signed ? v ^ 0x80 : v; }
+inline ushort ordered(ushort v) { return tiles_signed ? v ^ 0x8000 : v; }
+inline uint ordered(uint v) { return tiles_signed ? v ^ 0x80000000u : v; }
+template <typename S> inline auto cval_as(constant SMNdimageTilesParams& p) { return ordered(S(p.integer_cval)); }
+template <> inline auto cval_as<float>(constant SMNdimageTilesParams& p) { return p.cval; }
 
 // The bits of double(as_type<float>(b)).
 inline ulong widen(uint b) {
@@ -94,23 +94,23 @@ inline void store(device float* dst, uint at, float v, float hi, float a, float 
     if (tiles_wide) reinterpret_cast<device ulong*>(dst)[at] = widen(as_type<uint>(r));
     else dst[at] = r;
 }
-template <typename S> inline void store(device S* dst, uint at, ushort v, ushort hi, ushort a, ushort b) {
-    dst[at] = S(combined(v, hi, a, b));
+// Differences of 8 and 16 bits have the same low bits signed and unsigned.
+inline void store(device uchar* dst, uint at, ushort v, ushort hi, uchar a, uchar b) {
+    dst[at] = uchar(combined<ushort>(ordered(uchar(v)), ordered(uchar(hi)), a, b));
 }
-template <typename S> inline void store(device S* dst, uint at, short v, short hi, short a, short b) {
-    dst[at] = S(combined(v, hi, a, b));
+inline void store(device ushort* dst, uint at, ushort v, ushort hi, ushort a, ushort b) {
+    dst[at] = combined(ordered(v), ordered(hi), a, b);
 }
+inline ulong extended(uint v) { return tiles_signed ? ulong(long(int(v))) : ulong(v); }
 inline void store(device uint* dst, uint at, uint v, uint hi, uint a, uint b) {
-    if (tiles_wide) reinterpret_cast<device ulong*>(dst)[at] = combined(ulong(v), ulong(hi), ulong(a), ulong(b));
+    v = ordered(v);
+    hi = ordered(hi);
+    if (tiles_wide) reinterpret_cast<device ulong*>(dst)[at] = combined(extended(v), extended(hi), extended(a), extended(b));
     else dst[at] = combined(v, hi, a, b);
-}
-inline void store(device int* dst, uint at, int v, int hi, int a, int b) {
-    if (tiles_wide) reinterpret_cast<device ulong*>(dst)[at] = combined(ulong(long(v)), ulong(long(hi)), ulong(long(a)), ulong(long(b)));
-    else dst[at] = int(combined(uint(v), uint(hi), uint(a), uint(b)));
 }
 template <typename S, typename A>
 inline void finish(device S* dst, device const S* operand_a, device const S* operand_b, uint at, A v, A hi) {
-    store(dst, at, v, hi, tiles_reads_a ? A(operand_a[at]) : A(0), tiles_reads_b ? A(operand_b[at]) : A(0));
+    store(dst, at, v, hi, tiles_reads_a ? operand_a[at] : S(0), tiles_reads_b ? operand_b[at] : S(0));
 }
 
 // v[r][c] covers window columns [0, have), `stride` elements apart: widens that
@@ -185,7 +185,7 @@ inline void place_columns(constant SMNdimageTilesParams& p, uint x0, uint lane, 
             for (uint c = 0; c < C; ++c) at[c] = start + column[c];            \
         }                                                                      \
         for (uint c = 0; c < C; ++c) {                                         \
-            A v = A(src[at[c]]);                                               \
+            A v = ordered(src[at[c]]);                                         \
             if (tiles_cval) v = select(v, cval, off[c] || row_off);            \
             use;                                                               \
             if (Inside) at[c] += p.width;                                      \
@@ -265,7 +265,7 @@ kernel void sm_ndimage_minmax_tiles(constant SMNdimageTilesParams& p [[buffer(0)
     if (x0 >= p.end_column || y0 >= p.end_row) return;
     const uint slice = (p.first_slice + group.z) * p.height * p.width;
     device const S* src = source + slice;
-    const A cval = cval_as(p, A(0));
+    const A cval = cval_as<S>(p);
 
     uint column[C];
     bool off[C];
@@ -332,11 +332,8 @@ kernel void sm_ndimage_minmax_tiles(constant SMNdimageTilesParams& p [[buffer(0)
     SM_TILES_KERNEL(tag, S, A, 20, 1)
 SM_TILES_SHAPES(f32, float, float)
 SM_TILES_SHAPES(u8, uchar, ushort)
-SM_TILES_SHAPES(i8, char, short)
 SM_TILES_SHAPES(u16, ushort, ushort)
-SM_TILES_SHAPES(i16, short, short)
 SM_TILES_SHAPES(u32, uint, uint)
-SM_TILES_SHAPES(i32, int, int)
 
 // --- Tall windows ----------------------------------------------------------
 namespace {
@@ -406,7 +403,7 @@ kernel void sm_ndimage_minmax_blocks(constant SMNdimageTilesParams& p [[buffer(0
     const uint x0 = p.first_column + group.x * p.out_columns, first_row = p.first_row + group.y * p.groups_high * N;
     if (x0 >= p.end_column) return; // the whole threadgroup; groups without rows still have blocks to fold
     const uint slice = (p.first_slice + group.z) * p.height * p.width;
-    const A cval = cval_as(p, A(0));
+    const A cval = cval_as<S>(p);
     uint column[C];
     bool off[C];
     place_columns(p, x0, lane, p.before_x, column, off);
@@ -442,11 +439,8 @@ kernel void sm_ndimage_minmax_blocks(constant SMNdimageTilesParams& p [[buffer(0
     SM_BLOCKS_KERNEL(tag, S, A, 8, 3)
 SM_BLOCKS_SHAPES(f32, float, float)
 SM_BLOCKS_SHAPES(u8, uchar, ushort)
-SM_BLOCKS_SHAPES(i8, char, short)
 SM_BLOCKS_SHAPES(u16, ushort, ushort)
-SM_BLOCKS_SHAPES(i16, short, short)
 SM_BLOCKS_SHAPES(u32, uint, uint)
-SM_BLOCKS_SHAPES(i32, int, int)
 
 // --- Openings and closings in one dispatch ---------------------------------
 
@@ -492,7 +486,7 @@ kernel void sm_ndimage_minmax_chain(constant SMNdimageTilesParams& p [[buffer(0)
     y0 -= back_y;
     const uint slice = (p.first_slice + group.z) * p.height * p.width, stride = tiles_strided ? p.stride_x : 1u;
     device const S* src = source + slice;
-    const A cval = cval_as(p, A(0));
+    const A cval = cval_as<S>(p);
 
     uint column[C], at[C];
     bool off[C];
@@ -568,8 +562,5 @@ kernel void sm_ndimage_minmax_chain(constant SMNdimageTilesParams& p [[buffer(0)
     SM_CHAIN_KERNEL(tag, S, A, 4, 2, 7)
 SM_CHAIN_SHAPES(f32, float, float)
 SM_CHAIN_SHAPES(u8, uchar, ushort)
-SM_CHAIN_SHAPES(i8, char, short)
 SM_CHAIN_SHAPES(u16, ushort, ushort)
-SM_CHAIN_SHAPES(i16, short, short)
 SM_CHAIN_SHAPES(u32, uint, uint)
-SM_CHAIN_SHAPES(i32, int, int)
