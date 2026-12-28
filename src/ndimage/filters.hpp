@@ -116,11 +116,15 @@ bool run_cpu_minmax_exact(const Pass&, uint32_t dtype, const void* input, void* 
 // If the input range or filter gain rules out float32 execution: when
 // `allow_cpu_fallback` is true (SM_EXECUTION_AUTO), returns null and writes the
 // reason to `overflow_reason` before any GPU operation begins; when false
-// (SM_EXECUTION_GPU), throws SM_ENOTSUP.
+// (SM_EXECUTION_GPU), throws SM_ENOTSUP. A caller that passes `engine` allows
+// the performance cores to take part of the work, or all of it, still in single
+// precision (filters_cpu_fir.hpp): it is set to SM_EXECUTION_CPU if the GPU had
+// no part in the result. `finite_only` refuses NaN and infinities as well.
 bool gpu_supports(const Plan&) noexcept;
 bool gpu_supports_composite(const CompositePlan&) noexcept;
 BufferPtr run_gpu(sm_context*, const Plan&, const sm_array& input, bool allow_cpu_fallback,
-                  std::string& overflow_reason, bool dense_safe = false);
+                  std::string& overflow_reason, bool dense_safe = false, uint32_t* engine = nullptr,
+                  bool finite_only = false);
 BufferPtr run_gpu_composite(sm_context*, const CompositePlan&, const sm_array& input, bool allow_cpu_fallback,
-                            std::string& overflow_reason);
+                            std::string& overflow_reason, uint32_t* engine = nullptr, bool finite_only = false);
 } // namespace sm::detail::ndimage

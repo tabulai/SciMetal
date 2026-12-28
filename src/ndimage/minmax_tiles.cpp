@@ -592,19 +592,8 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
     const uint64_t head_rows = elements / step_elements(head);
     const uint64_t input_bytes = elements * array::dtype_size(input.dtype);
     const bool banded = head_rows >= 8 && input_bytes >= least_banded_bytes;
-    static const std::vector<double> chosen = [] {
-        std::vector<double> parts;
-        const char* text = std::getenv("SM_TILE_BANDS");
-        for (const char* at = text ? text : ""; *at;) {
-            char* end = nullptr;
-            parts.push_back(std::strtod(at, &end));
-            if (end == at) break;
-            at = *end ? end + 1 : end;
-        }
-        return parts;
-    }();
-    const std::span<const double> schedule = !chosen.empty() ? std::span<const double>(chosen)
-        : input_bytes >= least_streamed_bytes ? std::span<const double>(streamed_shares) : std::span<const double>(early_share);
+    const std::span<const double> schedule =
+        input_bytes >= least_streamed_bytes ? std::span<const double>(streamed_shares) : std::span<const double>(early_share);
     const uint64_t rows = banded ? head_rows : 1;
     const uint32_t bands = banded ? loader_bands : 1;
     array::ConvertReport report;
@@ -615,12 +604,12 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
         if (cast) typed = gpu::encode_store(context, batch, bound[result_slot], program.out_dtype, elements, /*dense_safe=*/false);
     };
     size_t next = 0;
-    std::atomic<bool> nonfinite{false};
+    std::atomic<bool> nonfinite_loaded{false};
     const auto loaded_rows = [&](const sm_buffer* source, uint64_t loaded) {
         const double share = static_cast<double>(loaded) / static_cast<double>(rows);
         if (loaded < rows && (next == schedule.size() || share < schedule[next])) return;
         bound[input_slot] = source;
-        if (nonfinite.load(std::memory_order_relaxed)) beware();
+        if (nonfinite_loaded.load(std::memory_order_relaxed)) beware();
         auto batch = std::make_unique<gpu::Batch>(context);
         if (!advance(*batch, loaded * (elements / rows))) return; // too few rows for a window yet
         while (next < schedule.size() && share >= schedule[next]) ++next;
@@ -656,13 +645,23 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
         store(batch);
         if (owned) batch.commit();
         else reason = direct->run(batch, check);
+        if (reason.empty() && nonfinite && !program.long_windows && (chained || !nans)) {
+            // Only now is it known what the array holds: once more, minding NaNs.
+            std::fill(done.begin(), done.end(), 0);
+            std::fill(ready.begin(), ready.end(), 0);
+            beware();
+            batches.push_back(std::make_unique<gpu::Batch>(context));
+            advance(*batches.back(), elements);
+            store(*batches.back());
+            batches.back()->commit();
+        }
     } else if (native) {
         const bool narrowed = array::dtype_size(input.dtype) > width;
         buffers[input_slot] = array::load_integer_banded(context, input, program.shape, program.element,
                                                          narrowed ? &report : nullptr, rows, bands, loaded_rows);
     } else if (banded) {
         buffers[input_slot] = array::load_single_banded(context, input, program.shape, &report, /*raw_bool=*/true, rows, bands,
-                                                        loaded_rows, &nonfinite);
+                                                        loaded_rows, &nonfinite_loaded);
     } else {
         buffers[input_slot] = array::load_single(context, input, program.shape, &report, /*raw_bool=*/true);
     }

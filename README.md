@@ -188,6 +188,14 @@ run `cmake --preset metal -U SM_FAMILIES` before rebuilding to pick up
   cost crossover, widening outputs to the target dtype (~6–7 significant digits on floats).
   Emits a one-time `scimetal.PrecisionWarning` when narrowing a double-precision input;
   silence with `warnings.filterwarnings("ignore", category=scimetal.PrecisionWarning)`.
+  The linear `ndimage` filters (`gaussian_filter`, `uniform_filter`, `correlate1d`, `sobel`,
+  `laplace` and their relatives) divide the rows of an array between the GPU and the
+  performance cores, or leave a medium-sized array to the cores alone. `last_route()` then
+  reports `engine="cpu"` with `compute_dtype="float32"`. The result is the same bit for bit,
+  however the rows were divided. Below the crossover (for a Gaussian of sigma 3 about 512 ×
+  512, or 1500 × 1500 if the output is an integer type) they compute in double precision,
+  and at any size if all values are too small for the digits of single precision (below about
+  1e-28; about 1e-12 for `gaussian_gradient_magnitude`, which squares them).
 - **`refined`**: single-precision compute plus a double-precision correction where one
   exists; otherwise behaves as `fast`.
 - **`strict`** keeps double-precision work on the CPU. `signal.convolve2d` and

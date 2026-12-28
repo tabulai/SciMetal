@@ -10,9 +10,9 @@ CPU engine (strict precision; any policy on a forced-CPU device; small arrays):
     SciPy's order, including which multiply-adds its binary fuses. Against a
     SciPy build that fuses differently the results differ by an ulp or two.
 
-GPU engine (fast and refined precision above the routing threshold, or a
-forced-GPU device): float32 arithmetic, so the agreement is bounded relative
-to the data scale. With u = 2^-24 and, for pass i, K_i taps and S_i = sum|weights|,
+Single precision (fast and refined precision above the routing threshold, on the
+GPU, the performance cores or both; or a forced-GPU device): float32 arithmetic,
+so the agreement is bounded relative to the data scale. With u = 2^-24 and, for pass i, K_i taps and S_i = sum|weights|,
 a bound m on the magnitude of the data and a bound e on its error are carried
 through the passes:
 
@@ -213,13 +213,18 @@ def assert_identical(ours, reference, context=""):
 
 
 def check(call, a, expect_engine):
-    """Run `call` both ways and compare according to the engine that ran. Returns error / bound."""
+    """Run `call` both ways and compare according to the engine that ran. Returns error / bound.
+    "cpu" stands for SciPy's own arithmetic, bit for bit; "single" for single precision wherever it
+    ran: under 'fast' and 'auto' the GPU and the performance cores share that work."""
     reference = call.scipy(a)
     ours = call.ours(a)
     route = scimetal.last_route()
     assert route.function == f"ndimage.{call.function}"
-    assert route.engine == expect_engine, f"{call}: ran on {route}"
-    if route.engine == "gpu":
+    if expect_engine == "single":
+        assert route.compute_dtype == "float32", f"{call}: ran on {route}"
+    else:
+        assert route.engine == expect_engine, f"{call}: ran on {route}"
+    if route.engine == "gpu" or expect_engine == "single":
         assert route.compute_dtype == "float32"
         assert ours.dtype == reference.dtype and ours.shape == reference.shape
         if not call.windows:  # a copy is exact on any engine
@@ -448,9 +453,10 @@ def test_policy_and_device_matrix(gpu, dtype, policy, device):
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_sizes_straddling_the_routing_threshold(gpu, dtype):
-    """Under 'auto' small arrays run on the CPU and large ones on the GPU, with one switch in
-    between; both sides agree with SciPy to their engine's standard."""
-    sides = (128, 256, 512, 724, 1024, 1448, 2048, 2896)
+    """Under 'auto' small arrays keep double precision on the CPU and large ones are computed in
+    single precision, on the GPU, the performance cores or both, with one switch in between; both
+    sides agree with SciPy to their precision's standard."""
+    sides = (64, 128, 256, 512, 724, 1024, 1448, 2048, 2896)
     call = Call("gaussian_filter", (3.0,), {}, [gaussian_weights(3.0)] * 2)
     engines = []
     for policy in ("fast", "refined"):
@@ -459,22 +465,174 @@ def test_sizes_straddling_the_routing_threshold(gpu, dtype):
             for side in sides:
                 a = array((side, side), dtype, seed=side)
                 call.ours(a)
-                engines.append(scimetal.last_route().engine)
+                engines.append("single" if scimetal.last_route().compute_dtype == "float32" else "cpu")
                 check(call, a, engines[-1])
-        assert engines[0] == "cpu" and engines[-1] == "gpu", engines
-        switch = engines.index("gpu")
-        assert engines == ["cpu"] * switch + ["gpu"] * (len(sides) - switch), engines
+        assert engines[0] == "cpu" and engines[-1] == "single", engines
+        switch = engines.index("single")
+        assert engines == ["cpu"] * switch + ["single"] * (len(sides) - switch), engines
     # Strict stays on the CPU, bit-identical, at every size and for both dtypes.
     with scimetal.precision("strict"):
         for side in (sides[0], sides[-1]):
             check(call, array((side, side), dtype, seed=side), "cpu")
 
 
+def single_precision_calls(ndim):
+    """(function, args, kwargs) for large arrays, one per shape of work the single-precision engines know."""
+    w = np.random.default_rng(5).standard_normal(9)
+    calls = [("gaussian_filter", (2.0,), {}), ("gaussian_filter", (2.0,), {"order": 1}), ("uniform_filter", (7,), {}),
+             ("uniform_filter", (6,), {"origin": 1}), ("sobel", (), {"axis": 0}), ("sobel", (), {"axis": -1}),
+             ("prewitt", (), {"axis": -1}), ("laplace", (), {}), ("gaussian_laplace", (2.0,), {}),
+             ("gaussian_gradient_magnitude", (2.0,), {})]
+    calls += [("correlate1d", (v,), {"axis": axis}) for v in (w, w + w[::-1], w - w[::-1]) for axis in (0, ndim - 1)]
+    return calls
+
+
+@pytest.mark.parametrize("dtype, output, shape", [
+    (np.float64, None, (700, 1500)), (np.float32, None, (700, 1500)), (np.float32, np.float64, (700, 1500)),
+    (np.uint8, np.float32, (700, 1500)), (np.int16, np.float64, (700, 1500)),
+    (np.uint8, None, (1700, 2100)), (np.int16, None, (1700, 2100)),
+    (np.float64, None, (90, 110, 130)), (np.float32, None, (90, 110, 130)), (np.uint8, np.float32, (90, 110, 130))])
+def test_cores_and_gpu_agree_bit_for_bit(gpu, dtype, output, shape):
+    """Under 'auto' any split of the rows between the performance cores and the GPU must give what the
+    GPU gives alone: the split depends on the machine's state, the result may not."""
+    rng = np.random.default_rng(21)
+    if np.issubdtype(dtype, np.floating):
+        a = rng.standard_normal(shape).astype(dtype)
+        a.flat[rng.integers(0, a.size, 6)] = [np.nan, np.inf, -np.inf, 1e-30, -1e-30, -0.0]
+    else:
+        a = rng.integers(0, 200, shape).astype(dtype)
+    on_cores = 0
+    for name, args, kwargs in single_precision_calls(len(shape)):
+        for mode, cval in (("reflect", 0.0), ("constant", 0.0), ("constant", 1.5), ("wrap", 0.0)):
+            with scimetal.precision("fast"), np.errstate(all="ignore"):
+                ours = getattr(mn, name)(a, *args, mode=mode, cval=cval, output=output, **kwargs)
+                route = scimetal.last_route()
+                if route.compute_dtype != "float32":
+                    continue  # too little work: still double precision
+                on_cores += route.engine == "cpu"
+                with scimetal.device("gpu"):
+                    alone = getattr(mn, name)(a, *args, mode=mode, cval=cval, output=output, **kwargs)
+                    assert scimetal.last_route().engine == "gpu"
+            context = f"{name} {args} {kwargs} {mode} {cval}"
+            np.testing.assert_array_equal(ours, alone, err_msg=context)  # NaN equals NaN here
+            if ours.dtype.kind == "f":
+                finite = ~np.isnan(ours)
+                assert np.array_equal(np.signbit(ours[finite]), np.signbit(alone[finite])), context
+    assert on_cores  # else this compared the GPU with itself
+
+
+def test_mid_sized_integer_images_keep_scipys_integers(gpu):
+    """SciPy truncates integer results after every pass, single precision only after the last: below
+    the GPU's own crossover the performance cores must not take such a call over."""
+    a = np.random.default_rng(25).integers(0, 256, (1024, 1024)).astype(np.uint8)
+    for name, args in (("gaussian_filter", (2.0,)), ("uniform_filter", (5,)), ("gaussian_gradient_magnitude", (1.0,))):
+        with scimetal.precision("fast"):
+            assert_identical(getattr(mn, name)(a, *args), getattr(sn, name)(a, *args), name)
+            assert scimetal.last_route().compute_dtype == "float64"
+            getattr(mn, name)(a, *args, output=np.float32)
+            assert scimetal.last_route().compute_dtype == "float32"
+
+
+def test_one_sided_windows_on_large_arrays(gpu):
+    """Regression: a window that reaches far up and not down needs, above a mirrored edge, rows from
+    well beyond the first band; those bands ran before the rows were there."""
+    rng = np.random.default_rng(22)
+    a = rng.standard_normal((256, 16384), dtype=np.float32)
+    w = rng.random(255) / 255
+    for origin in (127, -127):
+        for mode in ("reflect", "mirror", "nearest", "wrap"):
+            with scimetal.precision("strict"):
+                exact = mn.correlate1d(a.astype(np.float64), w, axis=0, origin=origin, mode=mode)
+            for device in ("auto", "gpu"):
+                with scimetal.precision("fast"), scimetal.device(device):
+                    ours = mn.correlate1d(a, w, axis=0, origin=origin, mode=mode)
+                    assert scimetal.last_route().compute_dtype == "float32"
+                assert np.abs(ours - exact).max() <= 2e-6, (origin, mode, device)
+
+
+def test_derivative_filters_keep_the_sign_of_zero(gpu):
+    """Regression: SciPy filters along `axis` first and smooth afterwards; the other order gives the
+    same values but -0.0 for 0.0 where a difference cancels."""
+    rng = np.random.default_rng(23)
+    for shape in ((40, 70), (900, 1300), (20, 70, 90)):
+        a = np.round(rng.standard_normal(shape) * 2).astype(np.float32)
+        for name in ("sobel", "prewitt"):
+            for axis in range(len(shape)):
+                for mode in ("reflect", "mirror"):
+                    exact = getattr(sn, name)(a.astype(np.float64), axis=axis, mode=mode)
+                    for device in ("auto", "gpu"):
+                        with scimetal.precision("fast"), scimetal.device(device):
+                            ours = getattr(mn, name)(a, axis=axis, mode=mode)
+                        zero = exact == 0
+                        assert zero.any() and np.array_equal(ours == 0, zero)
+                        assert np.array_equal(np.signbit(ours[zero]), np.signbit(exact[zero])), (name, shape, axis, mode, device)
+
+
+def test_3d_gaussian_laplace_with_a_constant_border(gpu):
+    """Regression: two of the three chains share a pass, whose border is then twice the constant."""
+    a = np.random.default_rng(24).standard_normal((12, 40, 70), dtype=np.float32)
+    for cval in (0.0, 1.5, -40.0):
+        exact = sn.gaussian_laplace(a.astype(np.float64), 1.2, mode="constant", cval=cval)
+        with scimetal.precision("fast"), scimetal.device("gpu"):
+            ours = mn.gaussian_laplace(a, 1.2, mode="constant", cval=cval)
+            assert scimetal.last_route().engine == "gpu"
+        assert np.abs(ours - exact).max() <= 1e-6 * max(1.0, abs(cval)) * 4
+
+
+def test_uniform_filters_return_no_negative_zeros(gpu):
+    """SciPy's uniform filters add to a 0.0, so that a window of negative zeros gives 0.0."""
+    rng = np.random.default_rng(26)
+    for shape in ((40, 70), (900, 1300)):
+        for a in (np.full(shape, -0.0, np.float32), np.where(rng.random(shape) < 0.9, -0.0, 0.0)):
+            for size in (4, 5):
+                for device in ("auto", "gpu"):
+                    with scimetal.precision("fast"), scimetal.device(device):
+                        ours = mn.uniform_filter(a, size)
+                    assert not ours.any() and not np.signbit(ours).any(), (shape, a.dtype, size, device)
+
+
+def test_mid_sized_arrays_keep_scipys_nan(gpu):
+    """A uniform filter's running sum carries NaN and infinities to the end of the line, and a weight
+    that vanishes in single precision turns an infinity into NaN. Arrays too small for the GPU alone
+    keep SciPy's answer, which they had before the performance cores took them over."""
+    a = np.random.default_rng(27).standard_normal((1024, 1024))
+    for name, args, kwargs in (("uniform_filter", (5,), {}), ("gaussian_filter", (1.0,), {"truncate": 14.0})):
+        for bad in (np.nan, np.inf):
+            b = a.copy()
+            b[300, 400] = bad
+            with scimetal.precision("fast"), np.errstate(all="ignore"):
+                getattr(mn, name)(a, *args, **kwargs)
+                assert scimetal.last_route().compute_dtype == "float32"
+                assert_identical(getattr(mn, name)(b, *args, **kwargs), getattr(sn, name)(b, *args, **kwargs), name)
+                assert scimetal.last_route().compute_dtype == "float64" and "NaN" in scimetal.last_route().reason
+
+
+def test_small_values_keep_their_digits(gpu):
+    """Products below 2^-126 vanish in float32, and so do squares of anything below 2^-63: under 'auto'
+    an array of nothing else is computed in double precision."""
+    rng = np.random.default_rng(28)
+    for shape in ((1100, 1100), (130, 150, 170)):
+        a = rng.standard_normal(shape)
+        for name, args in (("gaussian_filter", (2.0,)), ("uniform_filter", (5,)), ("sobel", ()), ("laplace", ()),
+                           ("gaussian_laplace", (2.0,)), ("gaussian_gradient_magnitude", (2.0,))):
+            routes = []
+            for exponent in (0, -10, -13, -16, -20, -28, -31, -34, -37):
+                b = a * 10.0 ** exponent
+                with scimetal.precision("strict"):
+                    exact = getattr(mn, name)(b, *args)
+                with scimetal.precision("fast"):
+                    ours = getattr(mn, name)(b, *args)
+                routes.append(scimetal.last_route().compute_dtype)
+                peak = max(np.abs(b).max(), np.abs(exact).max())
+                assert np.abs(ours - exact).max() <= 5e-7 * peak, (name, shape, exponent, routes[-1])
+            assert routes[:2] == ["float32"] * 2 and routes[-1] == "float64", (name, routes)
+
+
 def test_long_uniform_windows_stay_on_the_cpu(gpu):
-    """The CPU's running sum costs the same for any window; the GPU's direct sum does not."""
+    """The CPU's running sum costs the same for any window; a direct sum in single precision does not."""
     a = array((2048, 2048), np.float64, seed=11)
     with scimetal.precision("fast"):
-        check(Call("uniform_filter", (9,), {}, [uniform_weights(9)] * 2), a, "gpu")
+        check(Call("uniform_filter", (9,), {}, [uniform_weights(9)] * 2), a, "single")
         check(Call("uniform_filter", (301,), {}, [uniform_weights(301)] * 2), a, "cpu")
 
 
@@ -1149,7 +1307,6 @@ def test_a4_cross_float_output_all_routes_and_guard_rails(gpu):
         with scimetal.precision("fast"), scimetal.device("auto"):
             res = mn.gaussian_filter(normal64, 3.0, output=np.float32)
             assert res.dtype == np.float32
-            assert scimetal.last_route().engine == "gpu"
             assert scimetal.last_route().compute_dtype == "float32"
         pw = [w for w in w_list if issubclass(w.category, scimetal.PrecisionWarning)]
         assert len(pw) == 1 and "set_precision('strict')" in str(pw[0].message)
@@ -1160,7 +1317,6 @@ def test_a4_cross_float_output_all_routes_and_guard_rails(gpu):
         with scimetal.precision("fast"), scimetal.device("auto"):
             res = mn.gaussian_filter(normal32, 3.0, output=np.float64)
             assert res.dtype == np.float64
-            assert scimetal.last_route().engine == "gpu"
             assert scimetal.last_route().compute_dtype == "float32"
         assert not [w for w in w_list if issubclass(w.category, scimetal.PrecisionWarning)]
 
@@ -1489,7 +1645,7 @@ def test_a6_gpu_fast_uint8_int16_and_large_int_guard(gpu):
                 with scimetal.device("auto"):
                     mn.gaussian_filter(arr, 1.0)
                     rt_ok = scimetal.last_route()
-                    assert rt_ok.engine == "gpu" and rt_ok.compute_dtype == "float32"
+                    assert rt_ok.compute_dtype == "float32"
 
             bad_values = (1 << 24, -(1 << 24)) if np.issubdtype(dt, np.signedinteger) else (1 << 24,)
             for bad in bad_values:

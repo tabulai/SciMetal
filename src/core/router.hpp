@@ -4,7 +4,10 @@
 // Engines: the CPU engine computes in the input's own precision (so float64
 // stays exact there whatever the policy); the GPU engine computes in single
 // precision. The policy therefore decides only whether a double-precision
-// input may go to the GPU.
+// input may go to the GPU. Under SM_EXECUTION_AUTO a family may let the
+// performance cores take over some or all of a GPU decision, in the GPU's
+// arithmetic (the linear filters of ndimage do): the call then reports the
+// CPU with a single-precision compute dtype.
 #include "sm_array.h"
 
 #include <cstdint>

@@ -17,3 +17,6 @@ list(APPEND SM_FAMILY_SOURCES src/ndimage/filters_cpu_fused.cpp src/ndimage/filt
 # The rounded operations of the filter kernels are SciPy's, in SciPy's order.
 set_property(SOURCE src/ndimage/filters_cpu_fused.cpp src/ndimage/filters_cpu_uniform.cpp APPEND PROPERTY COMPILE_OPTIONS
     -fno-fast-math -ffp-contract=off)
+list(APPEND SM_FAMILY_GPU_SOURCES src/ndimage/filters_gpu_fir.cpp)
+list(APPEND SM_METAL_SOURCES src/ndimage/fir.metal)
+list(APPEND SM_FAMILY_SOURCES src/ndimage/fir_program.cpp src/ndimage/filters_cpu_fir.cpp)
