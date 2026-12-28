@@ -53,24 +53,14 @@ class _Backend:
             result = route.core(*args, **kwargs)
         except _basic.Declined as why:
             tally[1] += 1
-            threads = self._threads(bound, why)
-            if threads is None:
-                record(Route(qualified, "scipy", "as given", _config.get_precision(), str(why)))
-                return NotImplemented
-            arguments, x = threads[1], threads[2]
+            bound.apply_defaults()
+            x, *arguments, workers, plan = bound.arguments.values()  # n|s, axis|axes, norm and overwrite_x between them
+            how = _basic.threaded(route.reference, route.kind, x, arguments, why, workers, plan)
             record(Route(qualified, "scipy", "as given", _config.get_precision(),
-                         f"{why}; SciPy with workers={threads[0]}"))
-            return _basic.run_threaded(route.reference, x, arguments, threads[0])
+                         str(why) if how is None else f"{why}; {how[0]}"))
+            return NotImplemented if how is None else how[1]()
         tally[0] += 1
         return result
-
-    def _threads(self, bound, why):
-        """(workers, positional arguments after x, x) for a threaded SciPy call, or None."""
-        bound.apply_defaults()
-        values = list(bound.arguments.values())  # x, n|s, axis|axes, norm, overwrite_x, workers, plan
-        x, arguments, workers, plan = values[0], tuple(values[1:5]), values[5], values[6]
-        threads = _basic.threaded_fallback(x, arguments[1], why, workers, plan)
-        return None if threads is None else (threads, arguments, x)
 
 
 # For scipy.fft.set_backend(...): always answers.
