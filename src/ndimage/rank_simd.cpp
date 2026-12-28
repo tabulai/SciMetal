@@ -8,6 +8,7 @@
 #include "rank_machine.hpp"
 #include "rank_select.hpp"
 #include "row_layout.hpp"
+#include "core/worker_team.hpp"
 #include "shares.hpp"
 
 #include <algorithm>
@@ -338,7 +339,7 @@ template<class In> void filter(const RankPlan& plan, const Layout& layout, const
     const uint64_t most = 1 + static_cast<uint64_t>(15000.0 / unit);
 
     parallel::Shares shares(items, lanes, 2 * most);
-    parallel::run_lanes(lanes, [&](unsigned index) {
+    parallel::run_team(lanes, [&](unsigned index) {
         uint64_t begin, end;
         bool fresh;
         if (!shares.next(index, most, begin, end, fresh)) return;
