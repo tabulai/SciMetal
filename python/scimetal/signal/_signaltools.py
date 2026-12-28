@@ -8,8 +8,8 @@ and ``complex128`` (ranks 1 to 8). Integer, boolean, ``float16``,
 SciPy.
 
 Under ``strict`` precision, ``convolve2d`` and ``correlate2d`` use a native CPU
-implementation for verified SciPy builds and same-dtype real inputs. Other calls
-delegate to the installed SciPy to preserve its summation order.
+implementation for verified SciPy builds and real inputs with a ``float32`` or
+``float64`` result, integer and boolean images included. Other calls delegate to the installed SciPy to preserve its summation order.
 
 Double-precision FFT convolution (and ``fftconvolve``/``oaconvolve``) declines to SciPy wrapped in
 ``scipy.fft.set_workers(performance_cores())`` for large calls (``>= 2^17``
@@ -50,6 +50,8 @@ __all__ = [
 # Native float/complex type characters: excludes float16 ('e'), longdouble ('g'),
 # clongdouble ('G'), integers, booleans, and objects.
 _NATIVE_CHARS = ("f", "d", "F", "D")
+# The strict 2-D filters also take booleans and integers with a floating-point partner.
+_FIR_CHARS = _NATIVE_CHARS + tuple("?bBhHiIlLqQ")
 
 _DIRECT_BREAK_EVEN_1D = 1 << 16
 _DIRECT_BREAK_EVEN_ND = 1 << 12
@@ -113,12 +115,12 @@ def _threaded_fft_context(in1, in2):
     return None
 
 
-def _check_arrays(in1, in2):
+def _check_arrays(in1, in2, chars=_NATIVE_CHARS):
     if type(in1) is not np.ndarray or type(in2) is not np.ndarray:
         _decline("inputs are not plain NumPy arrays")
-    if in1.dtype.char not in _NATIVE_CHARS or not in1.dtype.isnative:
+    if in1.dtype.char not in chars or not in1.dtype.isnative:
         _decline(f"no native signal path for dtype {in1.dtype}")
-    if in2.dtype.char not in _NATIVE_CHARS or not in2.dtype.isnative:
+    if in2.dtype.char not in chars or not in2.dtype.isnative:
         _decline(f"no native signal path for dtype {in2.dtype}")
     if not (in1.flags.aligned and in2.flags.aligned):
         _decline("input data is not aligned")
@@ -318,7 +320,8 @@ def oaconvolve(in1, in2, mode="full", axes=None):
 
 
 def _convolve2d_or_correlate2d(function: str, in1, in2, mode, boundary, fillvalue, is_correlate: bool) -> np.ndarray:
-    in1, in2 = _check_arrays(in1, in2)
+    scipy_fir = get_precision() == "strict"
+    in1, in2 = _check_arrays(in1, in2, _FIR_CHARS if scipy_fir else _NATIVE_CHARS)
     if in1.ndim != 2 or in2.ndim != 2:
         _decline("convolve2d/correlate2d inputs must be 2-D")
     mode_code = _parse_mode(mode)
@@ -332,12 +335,11 @@ def _convolve2d_or_correlate2d(function: str, in1, in2, mode, boundary, fillvalu
         # SciPy 1.18.1 correlate2d reverses without conjugating when swapped in 'valid' mode.
         _decline("complex swapped valid correlate2d uses SciPy parity")
 
-    scipy_fir = get_precision() == "strict"
     if scipy_fir:
         if _config.get_device() == "gpu":
             _decline(f"strict {function} requires CPU accumulation")
-        if in1.dtype != in2.dtype or out_dtype.kind != "f":
-            _decline(f"strict native {function} requires same-dtype real inputs")
+        if out_dtype.char not in ("f", "d"):
+            _decline(f"strict native {function} requires real inputs and a floating-point result")
         if b_code == _sig.BOUNDARY_FILL and (
             type(fillvalue) not in (int, float) or (type(fillvalue) is int and abs(fillvalue) > 2**53)
         ):

@@ -115,8 +115,8 @@ bool run_fir_blocks(const StencilSpec& spec, const void* input, void* output, bo
 // CPU engine: threaded across P-cores, vectorized across innermost axis.
 BufferPtr run_cpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps, const void* input);
 
-// The verified SciPy arm64 FIR reduction for same-dtype real 2-D convolution or correlation.
-// spec.weights stores the original (unreversed) kernel.
+// The verified SciPy arm64 FIR reduction for real 2-D convolution or correlation with a float32 or
+// float64 result; both inputs may have any real dtype. spec.weights stores the original (unreversed) kernel.
 BufferPtr run_scipy_fir(sm_context* ctx, const StencilSpec& spec, const void* input, bool correlate);
 
 // GPU engine support & execution.

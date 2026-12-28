@@ -557,6 +557,17 @@ sm_status sm_signal_fftconvolve(sm_context* context, const sm_array* in1, const 
     });
 }
 
+// The dtype SciPy's 2-D filters compute in: NumPy's promotion of two real
+// dtypes, one of them floating-point.
+static uint32_t fir_dtype(uint32_t dtype1, uint32_t dtype2) {
+    if (!array::is_real(dtype1) || !array::is_real(dtype2) || !(array::is_float(dtype1) || array::is_float(dtype2)))
+        throw Error(SM_ENOTSUP, "strict FIR requires real inputs and a floating-point result");
+    const auto fits_single = [](uint32_t dtype) {
+        return dtype == SM_FLOAT32 || (array::is_int_or_bool(dtype) && array::dtype_size(dtype) <= 2);
+    };
+    return fits_single(dtype1) && fits_single(dtype2) ? SM_FLOAT32 : SM_FLOAT64;
+}
+
 static sm_status signal_convolve(sm_context* context, const sm_array* in1, const sm_array* in2,
                                 const sm_signal_conv_options* options, const sm_route_options* route_options,
                                 sm_array_result* out, sm_route_info* info, bool scipy_fir) {
@@ -581,13 +592,13 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
         if (s1.elements == 0 || s2.elements == 0) throw Error(SM_ENOTSUP, "empty signal input");
 
         const uint32_t ndim = s1.ndim;
-        const uint32_t out_dtype = sig::promote_dtype(in1->dtype, in2->dtype);
+        const uint32_t out_dtype =
+            scipy_fir ? fir_dtype(in1->dtype, in2->dtype) : sig::promote_dtype(in1->dtype, in2->dtype);
         if (scipy_fir &&
-            (ndim != 2 || in1->dtype != in2->dtype || (out_dtype != SM_FLOAT32 && out_dtype != SM_FLOAT64) ||
-             options->center != SM_SIGNAL_CENTER_2D_CORR || options->method != SM_SIGNAL_METHOD_DIRECT ||
+            (ndim != 2 || options->center != SM_SIGNAL_CENTER_2D_CORR || options->method != SM_SIGNAL_METHOD_DIRECT ||
              route_options->precision != SM_PRECISION_STRICT ||
              route_options->execution == SM_EXECUTION_GPU)) {
-            throw Error(SM_ENOTSUP, "strict FIR requires direct CPU execution for same-dtype real 2-D inputs");
+            throw Error(SM_ENOTSUP, "strict FIR requires direct CPU execution for 2-D inputs");
         }
 
         if (options->boundary == SM_SIGNAL_BOUNDARY_FILL && !array::is_complex(out_dtype) &&

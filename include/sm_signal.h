@@ -97,9 +97,9 @@ sm_status sm_signal_convolve(sm_context* context, const sm_array* in1, const sm_
                              sm_array_result* out, sm_route_info* info);
 
 /* Direct 2-D convolution or correlation with the accumulation order from the official
- * SciPy 1.18.1 macOS arm64 _sigtools builds. Both inputs must have the same
- * dtype (SM_FLOAT32 or SM_FLOAT64). Use strict precision, CPU or AUTO
- * execution, and SM_SIGNAL_CENTER_2D_CORR for the 2-D modes. The caller
+ * SciPy 1.18.1 macOS arm64 _sigtools builds. The inputs may have any real
+ * dtypes that NumPy promotes to SM_FLOAT32 or SM_FLOAT64, which is the dtype of
+ * the arithmetic and of the result. Use strict precision, CPU or AUTO execution, and SM_SIGNAL_CENTER_2D_CORR for the 2-D modes. The caller
  * verifies the reference build. Nondefault FPCR or nonfinite output returns
  * SM_ENOTSUP so the caller can delegate to SciPy. */
 sm_status sm_signal_convolve_scipy_fir(sm_context* context, const sm_array* in1, const sm_array* in2,

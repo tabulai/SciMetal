@@ -306,8 +306,21 @@ private:
         return y < 0 ? nullptr : image + static_cast<size_t>(y * st_.in_columns) * st_.in.size;
     }
     void convert(const uint8_t* row, T* out, int64_t n) const {
-        if constexpr (std::is_same_v<T, double>) st_.in.load(row, out, static_cast<size_t>(n));
-        else std::memcpy(out, row, static_cast<size_t>(n) * sizeof(T));
+        if constexpr (std::is_same_v<T, double>) {
+            st_.in.load(row, out, static_cast<size_t>(n));
+        } else if (st_.spec->in_dtype == SM_FLOAT32) {
+            std::memcpy(out, row, static_cast<size_t>(n) * sizeof(T));
+        } else {
+            double values[64];
+            for (int64_t i = 0; i < n; i += 64) {
+                const size_t count = static_cast<size_t>(std::min<int64_t>(64, n - i));
+                st_.in.load(row + static_cast<size_t>(i) * st_.in.size, values, count);
+                for (size_t j = 0; j < count; ++j) out[static_cast<size_t>(i) + j] = static_cast<T>(values[j]);
+            }
+        }
+        // The signal functions take a bool as 0 or 1, ndimage as the byte it is.
+        if (st_.grouped && st_.spec->in_dtype == SM_BOOL)
+            for (int64_t i = 0; i < n; ++i) out[i] = static_cast<T>(out[i] != T{0});
     }
     // Input columns [from, to), extended, then zeros for the columns a last block reads too many.
     void copy_row(const uint8_t* row, int64_t from, int64_t to, T* out) const {
