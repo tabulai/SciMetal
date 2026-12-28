@@ -30,7 +30,8 @@ double exact_cost(const Pass& pass, uint64_t elements, double width) {
     return cost;
 }
 
-// Filters along the axes of a volume, whose long strides cost both engines more.
+// Filters along the axes of a volume or of an image with its colours, whose
+// long strides or short rows cost both engines more.
 bool is_volume(const LinearPlan& plan) {
     int axes = 0;
     for (uint32_t d = 0; d < plan.shape.ndim; ++d) axes += plan.shape.dims[d] > 1;
@@ -41,10 +42,57 @@ bool is_volume(const LinearPlan& plan) {
         return chain.size() == 2 && std::all_of(chain.begin(), chain.end(), [&](const Pass& pass) { return pass.inner == 1 || pass.inner == row; });
     });
 }
+
+// Three passes or more along the axes of a volume.
+struct Volume {
+    explicit Volume(const LinearPlan& plan)
+        : elements(static_cast<double>(plan.shape.elements)), first(static_cast<double>(plan.shape.dims[0])),
+          row(static_cast<double>(plan.shape.dims[plan.shape.ndim - 1])), chains(static_cast<double>(plan.chains.size())),
+          wide((Widths(plan).mean - 4) / 4) {
+        for (const auto& chain : plan.chains)
+            for (const Pass& pass : chain) passes += 1, taps += static_cast<double>(pass.size);
+        many = passes >= 3 && is_volume(plan);
+    }
+    double elements, first, row, chains;
+    double wide; // 0 for single precision to 1 for double
+    double passes = 0, taps = 0;
+    bool many;
+};
+double exact_time(const LinearPlan& plan, const Volume& volume) {
+    double cost = (volume.chains - 1) * (15.8 + 16.5 * volume.wide);
+    for (const auto& chain : plan.chains) {
+        for (const Pass& pass : chain) {
+            // Short lines are mostly ends.
+            const double taps = static_cast<double>(pass.size), length = static_cast<double>(pass.length);
+            const double sums = pass.symmetry == Symmetry::none ? taps / 2 : std::floor(taps / 2 + 1);
+            cost += pass.kind == SM_NDIMAGE_UNIFORM
+                        ? (43.6 + 13.3 * volume.wide) * (1 + 0.7 * std::min(taps / length, 4.0))
+                        : (21.9 + 6.1 * sums + 16.2 * volume.wide) * (1 + 2.4 / length) * (volume.row <= 64 ? 1.22 : 1.0);
+        }
+    }
+    return 41e3 + volume.elements * 1e-3 * cost;
+}
+bool blocks_pay(const Volume& v) {
+    if (!v.many) return true;
+    const bool colours = v.row < 32;
+    if (v.chains > 1 && v.passes > v.chains) return !colours && v.first >= 32;
+    if (v.chains > 1) return v.elements > 14e6 && v.first >= 64;
+    return !colours && v.first >= 64 && ((v.taps >= 27 && v.elements > 12e6) || (v.taps >= 15 && v.elements > 40e6));
+}
+double single_time(const Volume& v, bool blocks) {
+    const double n = v.elements * 1e-3;
+    if (blocks)
+        return 629e3 + n * (29.7 + 5.5 * v.passes + 0.83 * v.taps + 22.8 * v.wide + 16.8 * (v.chains - 1) + (v.first < 128 ? 12 : 0));
+    return 165e3 + 92e3 * v.passes +
+           n * (37.4 + 9.4 * v.passes + 1.05 * v.taps + 25.1 * v.wide + 23.2 * (v.chains - 1) + (v.first < 32 ? 11.7 : 0) + (v.row < 32 ? 5.8 : 0));
+}
 } // namespace
+
+bool blocks_pay(const LinearPlan& plan) { return blocks_pay(Volume(plan)); }
 
 double exact_time(const LinearPlan& plan) {
     const Widths width(plan);
+    if (const Volume volume(plan); volume.many) return exact_time(plan, volume);
     if (is_volume(plan)) {
         double cost = 0;
         for (const auto& chain : plan.chains) {
@@ -65,6 +113,7 @@ double exact_time(const LinearPlan& plan) {
 }
 
 double single_time(const LinearPlan& plan, bool covered, bool resident) {
+    if (const Volume volume(plan); volume.many) return single_time(volume, blocks_pay(volume));
     const auto [in, out, wide] = Widths(plan);
     double passes = 0, taps = 0, lanes = 10.0 * static_cast<double>(plan.chains.size()), kernel = 0;
     for (const auto& chain : plan.chains) {

@@ -23,5 +23,8 @@ double exact_time(const LinearPlan&);
 // `covered`: the cores have single-precision kernels for the plan (fir::lanes_cover).
 // `resident`: the input lies in device memory (see find_owned).
 double single_time(const LinearPlan&, bool covered, bool resident);
+// Whether the block kernels of filters_gpu_fir.cpp beat the general ones on the GPU. They do on images;
+// on volumes they make up for the memory they jump about in with many taps, or by sharing passes.
+bool blocks_pay(const LinearPlan&);
 constexpr double worth_of_digits = 36e3; // nanoseconds that are not worth losing some of them for
 } // namespace sm::detail::ndimage

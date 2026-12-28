@@ -8,6 +8,7 @@
 // conversion pass runs (probes/README.md, rules 1 and 2).
 #include "filters.hpp"
 #include "filters_gpu_fir.hpp"
+#include "linear_times.hpp"
 #include "minmax_tiles.hpp"
 #include "ndimage_kernels.h"
 #include "core/device_io.hpp"
@@ -389,7 +390,7 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
     const size_t count = plan.passes.size();
     const uint64_t elements = plan.shape.elements;
     const bool input_is_double = plan.dtype == SM_FLOAT64;
-    {
+    if (blocks_pay({plan.shape, plan.dtype, plan.out_dtype ? plan.out_dtype : plan.dtype, {plan.passes}})) {
         bool bad_input = false;
         const auto check = [&](const array::ConvertReport& report) -> std::string {
             const char* error = report.filter_input_range_error();
@@ -595,7 +596,7 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
 
     const uint64_t elements = plan.shape.elements;
     const bool input_is_double = plan.in_dtype == SM_FLOAT64;
-    {
+    if (blocks_pay({plan.shape, plan.in_dtype, plan.out_dtype, plan.chains})) {
         bool bad_input = false;
         const auto check = [&](const array::ConvertReport& report) -> std::string {
             const char* error = report.filter_input_range_error();
