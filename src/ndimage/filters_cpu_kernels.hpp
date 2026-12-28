@@ -17,6 +17,7 @@ using namespace sm::detail::cpu;
 struct Taps {
     const double* weights = nullptr;
     size_t size = 0, half = 0, unfused = 0;
+    size_t spacing = 1;  // of a line's values, for line(): the number of lines that are interleaved
     Symmetry symmetry = Symmetry::none;
     // For bounded sinks (cpu_neon.hpp), whose kernels fuse every pair, two
     // operations instead of three: how far their sums and correlate_row's can
@@ -222,7 +223,8 @@ void two_rows(const Taps& taps, const double* const* rows, size_t first, void* t
     }
 }
 
-// A pass along a line: x[c + j] is tap j of output c. `count` is a multiple of 8.
+// A pass along a line, or along `spacing` interleaved ones: x[c + j spacing] is
+// tap j of output c. `count` is a multiple of 8.
 //
 // A pair takes two loads and two or three operations per vector, about as many
 // loads as the core has pipes for, or more. Neighbouring outputs read the same
@@ -319,6 +321,37 @@ SM_INLINE void line_block(const Taps& taps, const double* x, Vec* s) noexcept {
         }
     }
 }
+// Interleaved lines: the taps of an output share no vectors with those of its neighbours.
+template<Symmetry S, size_t B, bool Fused>
+SM_INLINE void interleaved_block(const Taps& taps, const double* x, Vec* s) noexcept {
+    const double* w = taps.weights;
+    const size_t spacing = taps.spacing, unfused = Fused ? 0 : taps.unfused;
+    if constexpr (S == Symmetry::none) {
+        const double* p = x + (taps.size - 1) * spacing;
+        Vec v = splat(w + taps.size - 1);
+        for (size_t i = 0; i < B; ++i) s[i] = mul(load(p + 2 * i), v);
+        p = x;
+        for (size_t j = 0; j + 1 < taps.size; ++j, p += spacing) {
+            v = splat(w + j);
+            for (size_t i = 0; i < B; ++i) s[i] = fma<0>(s[i], load(p + 2 * i), v);
+        }
+    } else {
+        const double* p = x + taps.half * spacing;
+        Vec v = splat(w + taps.half);
+        const Vec below = vdupq_n_f64(-taps.slack);
+        for (size_t i = 0; i < B; ++i) s[i] = Fused ? fma<0>(below, load(p + 2 * i), v) : mul(load(p + 2 * i), v);
+        const double *a = x, *b = x + 2 * taps.half * spacing;
+        size_t k = 0;
+        for (; k < unfused; ++k, a += spacing, b -= spacing) {
+            v = splat(w + k);
+            for (size_t i = 0; i < B; ++i) s[i] = step<false, 0>(s[i], pair<S>(load(a + 2 * i), load(b + 2 * i)), v);
+        }
+        for (; k < taps.half; ++k, a += spacing, b -= spacing) {
+            v = splat(w + k);
+            for (size_t i = 0; i < B; ++i) s[i] = step<true, 0>(s[i], pair<S>(load(a + 2 * i), load(b + 2 * i)), v);
+        }
+    }
+}
 // What the row kernel does to memory on the way, a block at a time, hidden
 // behind the arithmetic. Done for a whole row at once, the lines would keep each
 // other waiting.
@@ -348,11 +381,12 @@ void line(const Taps& taps, const double* x, void* target, size_t count, Along a
     auto* out = static_cast<typename Sink::Type*>(target);
     size_t c = 0;
     const Vec span = vdupq_n_f64(2 * taps.slack);
-    const auto blocks = [&]<size_t B>() SM_INLINE_LAMBDA {
+    const auto blocks = [&]<size_t B, bool Interleaved>() SM_INLINE_LAMBDA {
         for (; c + 2 * B <= count; c += 2 * B) {
             along.block<2 * B>(c);
             Vec s[B];
-            line_block<S, B, Bounded<Sink>>(taps, x + c, s);
+            if constexpr (Interleaved) interleaved_block<S, B, Bounded<Sink>>(taps, x + c, s);
+            else line_block<S, B, Bounded<Sink>>(taps, x + c, s);
             if constexpr (Bounded<Sink>) {
                 uint32x4_t doubt = Sink::put(out + c, s[0], s[1], s[2], s[3], span);
                 if constexpr (B > 4) doubt = vorrq_u32(doubt, Sink::put(out + c + 8, s[4], s[5], s[6], s[7], span));
@@ -362,9 +396,13 @@ void line(const Taps& taps, const double* x, void* target, size_t count, Along a
             }
         }
     };
-    if constexpr (S == Symmetry::none) blocks.template operator()<16>();
-    blocks.template operator()<8>();
-    blocks.template operator()<4>();
+    const auto all = [&]<bool Interleaved>() SM_INLINE_LAMBDA {
+        if constexpr (S == Symmetry::none) blocks.template operator()<16, Interleaved>();
+        blocks.template operator()<8, Interleaved>();
+        blocks.template operator()<4, Interleaved>();
+    };
+    if (taps.spacing == 1) all.template operator()<false>();
+    else all.template operator()<true>();
 }
 } // namespace sm::detail::ndimage::kernels
 #endif

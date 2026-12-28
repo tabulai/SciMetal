@@ -5,6 +5,8 @@ import sys
 
 import pytest
 
+from scimetal import _native
+
 PROGRAM = """
 import time, warnings
 warnings.filterwarnings("ignore")
@@ -41,7 +43,8 @@ print("moved", moved)
 """
 
 
-def test_results_do_not_depend_on_compilation(gpu):
+@pytest.mark.skipif(not _native.has_metal(), reason="requires a Metal GPU build")
+def test_results_do_not_depend_on_compilation():
     run = subprocess.run([sys.executable, "-c", PROGRAM], capture_output=True, text=True, timeout=240, env=dict(os.environ))
     assert run.returncode == 0, run.stderr[-3000:]
     if run.stdout.strip() == "moved 0":
