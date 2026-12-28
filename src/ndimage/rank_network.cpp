@@ -526,12 +526,18 @@ Program plan(const std::vector<std::vector<Tap>>& taps, int sources, int rank) {
     // Splitting a row into its phases and joining them again costs SIMD
     // operations too: one per source and output vector for each halving.
     const auto shuffle = [&](int phases) { return phases == 1 ? 0.0 : 0.5 * phases * (phases == 2 ? 1 : 2) * static_cast<double>(taps.size()); };
+    // Which tiles are best is a question of the window's width. A lead of one
+    // column suits odd widths: the pairs of columns then lie inside all windows of a tile.
+    const bool small = taps[0].size() <= 49;
     std::vector<Planner> candidates;
     size_t best = 0;
     double least = 0;
     for (int phases : {1, 2, 4}) {
         if (phases > 1 && phases >= width) continue;
+        if (width > 2 && phases == 1) continue;
+        if (!small && width > 10 && phases != 4) continue;
         for (int lead = 0; lead < std::min(phases, 2); ++lead) {
+            if (!small && phases > 1 && lead != width % 2) continue;
             candidates.emplace_back(taps, sources, rank, phases, lead);
             const double cost = (candidates.back().cycles() + shuffle(phases)) / phases;
             if (candidates.size() == 1 || cost < least) {
