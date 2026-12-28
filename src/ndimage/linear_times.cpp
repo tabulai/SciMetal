@@ -33,7 +33,7 @@ double exact_cost(const Pass& pass, uint64_t elements, double width) {
 
 double exact_time(const LinearPlan& plan) {
     const Widths width(plan);
-    double cost = 10.0 * static_cast<double>(plan.chains.size() - 1);
+    double cost = 15.0 * static_cast<double>(plan.chains.size() - 1);
     for (const auto& chain : plan.chains)
         for (const Pass& pass : chain) cost += exact_cost(pass, plan.shape.elements, width.mean);
     return 25e3 + static_cast<double>(plan.shape.elements) * 1e-3 * std::max(cost, 3.9 * (width.in + width.out));

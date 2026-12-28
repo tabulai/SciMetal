@@ -331,8 +331,11 @@ router::Decision decide(sm_context* context, const auto& plan, const sm_array& i
                 return router::decide(context, setting == router::Sums::single ? router::Times{1, 0} : router::Times{0, 1}, route, input.dtype);
             const LinearPlan wanted{plan.shape, input.dtype, out_dtype, chains};
             router::Times times{exact_time(wanted), HUGE_VAL};
-            if (times.cpu > 2 * worth_of_digits && (array::is_float(out_dtype) || work >= family.gpu_min_work))
-                times.gpu = single_time(wanted, fir::lanes_cover(plan), is_resident(context, input, plan.shape)) + worth_of_digits;
+            // Doubles gain so little from lying in device memory that they take one route wherever they lie.
+            if (times.cpu > 2 * worth_of_digits && (array::is_float(out_dtype) || work >= family.gpu_min_work)) {
+                const bool resident = input.dtype != SM_FLOAT64 && is_resident(context, input, plan.shape);
+                times.gpu = single_time(wanted, fir::lanes_cover(plan), resident) + worth_of_digits;
+            }
             return router::decide(context, times, route, input.dtype);
         }
     }
