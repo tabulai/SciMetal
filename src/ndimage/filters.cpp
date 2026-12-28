@@ -321,7 +321,7 @@ router::Decision decide(sm_context* context, const auto& plan, const sm_array& i
         const auto& chains = chains_of(plan);
         const uint32_t out_dtype = plan.out_dtype ? plan.out_dtype : input.dtype;
         if (plan_minmax_tiles(plan)) {
-            router::Times times = rectangle_times(plan.shape.elements, input.dtype, chains, is_resident(context, input, plan.shape));
+            router::Times times = rectangle_times(plan.shape, input.dtype, chains, is_resident(context, input, plan.shape));
             for (const auto& chain : chains)
                 if (!native_minmax(chain, input.dtype, plan.out_dtype)) times.cpu *= 2; // the engine in double precision
             return router::decide(context, times, route, input.dtype);

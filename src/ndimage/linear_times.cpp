@@ -50,6 +50,7 @@ double exact_time(const LinearPlan& plan) {
         for (const auto& chain : plan.chains) {
             for (const Pass& pass : chain) {
                 const double taps = static_cast<double>(pass.size);
+                if (pass.inner >= 65536) cost += 20; // neighbouring planes outgrow the caches
                 const double sums = pass.symmetry == Symmetry::none ? taps / 2 : std::floor(taps / 2 + 1);
                 cost += pass.kind == SM_NDIMAGE_UNIFORM ? 40 + 4 * (width.mean - 4)
                                                         : 18 + 7.5 * sums + (1.5 + 0.3 * sums) * (width.mean - 4);
