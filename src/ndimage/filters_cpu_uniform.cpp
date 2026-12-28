@@ -355,8 +355,9 @@ constexpr size_t cache_line = 128;
 
 // Strips on their way from the first row to the last, shared by lanes. Those
 // that are open have a Track each, held by one lane at a time. A lane stays
-// with its strip while none that is free is further behind.
-// Track::open(i) starts strip i, run(rows) takes it on by about that many rows
+// with its strip unless one that is free is further behind.
+//
+// Track::open(i) starts strip i, run(rows) takes it on by about that many rows,
 // or as far as it can go, ready() tells whether it can go on at all, and gone()
 // how many rows it has come out of whole().
 template<class Track>
@@ -364,12 +365,11 @@ class Sharing {
 public:
     static constexpr size_t most_tracks = 64;
     Sharing(size_t strips, std::vector<std::unique_ptr<Track>> tracks, unsigned lanes, int64_t least, int64_t most)
-        : strips_(strips), count_(tracks.size()), seats_(new Seat[count_]), lanes_(lanes), least_(least), most_(most),
-          left_(static_cast<int64_t>(strips) * tracks[0]->whole()), free_(static_cast<int>(count_)),
-          open_(static_cast<int>(count_)), next_(count_) {
-        for (size_t i = 0; i < count_; ++i) {
-            seats_[i].track = std::move(tracks[i]);
-            seats_[i].track->open(i);
+        : strips_(strips), tracks_(std::move(tracks)), lanes_(lanes), least_(least), most_(most),
+          left_(static_cast<int64_t>(strips) * tracks_[0]->whole()), open_(tracks_.size()), next_(tracks_.size()) {
+        for (size_t i = 0; i < tracks_.size(); ++i) {
+            tracks_[i]->open(i);
+            release(i);
         }
     }
     void work() {
@@ -377,9 +377,9 @@ public:
         for (unsigned spins = 0;;) {
             const int64_t left = left_.load(std::memory_order_relaxed);
             const int64_t rows = std::clamp<int64_t>(left / (4 * static_cast<int64_t>(lanes_)), least_, most_);
-            const bool stuck = mine == none || !seats_[mine].track->ready();
-            if (free_.load(std::memory_order_relaxed) > 0) {
-                const size_t other = look(stuck ? std::numeric_limits<int64_t>::max() : seats_[mine].track->gone() - rows);
+            const bool stuck = mine == none || !tracks_[mine]->ready();
+            if (const uint64_t free = free_.load(std::memory_order_relaxed)) {
+                const size_t other = take(free, stuck ? std::numeric_limits<int64_t>::max() : tracks_[mine]->gone() - rows);
                 if (other != none) {
                     if (mine != none) release(mine);
                     mine = other;
@@ -394,65 +394,58 @@ public:
                 continue;
             }
             spins = 0;
-            Track& track = *seats_[mine].track;
+            Track& track = *tracks_[mine];
             const int64_t before = track.gone();
             track.run(rows);
             left_.fetch_sub(track.gone() - before, std::memory_order_relaxed);
-            if (track.gone() == track.whole()) {
-                const size_t next = next_.fetch_add(1, std::memory_order_relaxed);
-                if (next < strips_) {
-                    track.open(next);
-                } else {
-                    // Its seat stays held.
-                    mine = none;
-                    open_.fetch_sub(1, std::memory_order_release);
-                }
+            if (track.gone() < track.whole()) continue;
+            const size_t next = next_.fetch_add(1, std::memory_order_relaxed);
+            if (next < strips_) {
+                track.open(next);
+            } else {
+                mine = none;
+                open_.fetch_sub(1, std::memory_order_release);
             }
         }
     }
 
 private:
     static constexpr size_t none = ~size_t{0};
-    struct alignas(cache_line) Seat {
-        std::atomic<bool> held{false};
-        std::atomic<int64_t> gone{0};  // of a free track
-        std::unique_ptr<Track> track;
-    };
+    static constexpr uint64_t bit(size_t i) noexcept { return uint64_t{1} << i; }
     void release(size_t i) noexcept {
-        seats_[i].gone.store(seats_[i].track->gone(), std::memory_order_relaxed);
-        seats_[i].held.store(false, std::memory_order_release);
-        free_.fetch_add(1, std::memory_order_relaxed);
+        gone_[i].store(tracks_[i]->gone(), std::memory_order_relaxed);
+        free_.fetch_or(bit(i), std::memory_order_release);
     }
-    // Takes the free track furthest behind of those that have come less than
-    // `limit` rows and can go on.
-    size_t look(int64_t limit) noexcept {
-        for (uint64_t tried = 0;;) {
+    // Takes the one furthest behind of the tracks `free` that have come less
+    // than `limit` rows and can go on.
+    size_t take(uint64_t free, int64_t limit) noexcept {
+        while (free) {
             size_t best = none;
             int64_t least = limit;
-            for (size_t i = 0; i < count_; ++i) {
-                if (tried >> i & 1 || seats_[i].held.load(std::memory_order_relaxed)) continue;
-                const int64_t gone = seats_[i].gone.load(std::memory_order_relaxed);
-                if (gone < least) {
+            for (uint64_t rest = free; rest; rest &= rest - 1) {
+                const size_t i = static_cast<size_t>(__builtin_ctzll(rest));
+                if (const int64_t gone = gone_[i].load(std::memory_order_relaxed); gone < least) {
                     least = gone;
                     best = i;
                 }
             }
             if (best == none) return none;
-            tried |= uint64_t{1} << best;
-            if (seats_[best].held.exchange(true, std::memory_order_acquire)) continue;
-            free_.fetch_sub(1, std::memory_order_relaxed);
-            if (seats_[best].track->ready()) return best;
+            free &= ~bit(best);
+            if (!(free_.fetch_and(~bit(best), std::memory_order_acquire) & bit(best))) continue;  // another lane has it
+            if (tracks_[best]->ready()) return best;
             release(best);
         }
+        return none;
     }
 
-    const size_t strips_, count_;
-    const std::unique_ptr<Seat[]> seats_;
+    const size_t strips_;
+    const std::vector<std::unique_ptr<Track>> tracks_;
     const unsigned lanes_;
     const int64_t least_, most_;
+    alignas(cache_line) std::atomic<uint64_t> free_{0};  // tracks no lane holds
+    alignas(cache_line) std::atomic<int64_t> gone_[most_tracks] = {};
     alignas(cache_line) std::atomic<int64_t> left_;  // rows to go, of all strips
-    alignas(cache_line) std::atomic<int> free_;
-    std::atomic<int> open_;
+    alignas(cache_line) std::atomic<size_t> open_;
     std::atomic<size_t> next_;
 };
 template<class Track>
@@ -465,9 +458,9 @@ void share(size_t strips, std::vector<std::unique_ptr<Track>> tracks, unsigned l
 // A strip with a pass down the columns alone.
 class alignas(cache_line) DownTrack {
 public:
-    explicit DownTrack(const Stage& st)
-        : st_(st), workspace_(Down::room(st) + (1 + block_rows) * st.widest), down_(st, workspace_),
-          sums_(workspace_.carve(st.widest)), rows_(workspace_.carve(block_rows * st.widest)) {}
+    DownTrack(const Stage& st, Workspace& workspace)
+        : st_(st), down_(st, workspace), sums_(workspace.carve(st.widest)), rows_(workspace.carve(block_rows * st.widest)) {}
+    static size_t room(const Stage& st) { return Down::room(st) + (1 + block_rows) * st.widest; }
     void open(size_t i) {
         section_ = i / st_.strips.size();
         strip_ = &st_.strips[i % st_.strips.size()];
@@ -497,7 +490,6 @@ public:
 
 private:
     const Stage& st_;
-    Workspace workspace_;
     Down down_;
     double *sums_, *rows_;
     uint64_t section_ = 0;
@@ -508,9 +500,9 @@ private:
 // How many rows of each strip are done, and the running sum of each row where the strip ends.
 class Borders {
 public:
-    Borders(size_t strips, size_t rows)
-        : pitch_(Workspace::room(rows)), workspace_(strips * pitch_), sums_(workspace_.carve(strips * pitch_)),
-          done_(new Done[strips]) {}
+    Borders(size_t strips, size_t rows, Workspace& workspace)
+        : pitch_(Workspace::room(rows)), sums_(workspace.carve(strips * pitch_)), done_(new Done[strips]) {}
+    static size_t room(size_t strips, size_t rows) { return strips * Workspace::room(rows); }
     double* sums(size_t strip) const noexcept { return sums_ + strip * pitch_; }
     int64_t done(size_t strip) const noexcept { return done_[strip].rows.load(std::memory_order_acquire); }
     void set_done(size_t strip, int64_t rows) const noexcept { done_[strip].rows.store(rows, std::memory_order_release); }
@@ -520,7 +512,6 @@ private:
         std::atomic<int64_t> rows{0};
     };
     size_t pitch_;
-    Workspace workspace_;
     double* sums_;
     std::unique_ptr<Done[]> done_;
 };
@@ -530,10 +521,10 @@ class alignas(cache_line) BothTrack {
 public:
     static constexpr size_t most_units = 32;
     // Of the units of `unit` rows a strip has summed down, up to `units` wait for the strip to the left.
-    BothTrack(const Stage& st, const Borders& borders, int64_t unit, size_t units)
-        : st_(st), borders_(borders), unit_(unit), units_(units), workspace_(room(st, unit, units)), down_(st, workspace_),
-          across_(st, workspace_), sums_(workspace_.carve(st.widest)),
-          values_(workspace_.carve(units * static_cast<size_t>(unit) * st.values_pitch)) {
+    BothTrack(const Stage& st, const Borders& borders, int64_t unit, size_t units, Workspace& workspace)
+        : st_(st), borders_(borders), unit_(unit), units_(units), down_(st, workspace), across_(st, workspace),
+          sums_(workspace.carve(st.widest)),
+          values_(workspace.carve(units * static_cast<size_t>(unit) * st.values_pitch)) {
         for (; idle_count_ < units; ++idle_count_) idle_[idle_count_] = units - 1 - idle_count_;
     }
     static size_t room(const Stage& st, int64_t unit, size_t units) {
@@ -611,7 +602,6 @@ private:
     const Borders& borders_;
     const int64_t unit_;
     const size_t units_;
-    Workspace workspace_;
     Down down_;
     Across across_;
     double *sums_, *values_;
@@ -626,24 +616,23 @@ private:
 
 void run_down(const Stage& st, unsigned lanes) {
     const size_t strips = st.sections * st.strips.size();
+    const size_t open = std::min<size_t>(strips, lanes == 1 ? 1 : 2 * size_t{lanes});
+    Workspace workspace(open * DownTrack::room(st), Workspace::Of::call);
     std::vector<std::unique_ptr<DownTrack>> tracks;
-    for (size_t i = 0; i < std::min<size_t>(strips, lanes == 1 ? 1 : 2 * size_t{lanes}); ++i)
-        tracks.push_back(std::make_unique<DownTrack>(st));
+    while (tracks.size() < open) tracks.push_back(std::make_unique<DownTrack>(st, workspace));
     share(strips, std::move(tracks), lanes, 32, tune("LF_UNI_SEG", 256));
 }
 
 void run_both(const Stage& st, unsigned lanes) {
-    const size_t strips = st.sections * st.strips.size();
+    const size_t strips = st.sections * st.strips.size(), rows = static_cast<size_t>(st.rows);
+    const size_t open = std::min<size_t>(strips, lanes);
     const int64_t unit = tune("LF_UNI_UNIT", 16);
-    // The last strip should go on until the row sums have come through to it.
-    const size_t bytes = static_cast<size_t>(unit) * st.values_pitch * sizeof(double);
-    const size_t others = BothTrack::room(st, unit, 0) * sizeof(double);
-    const size_t fit = others < largest_kept_workspace / 2 ? (largest_kept_workspace - others) / bytes : 0;
-    const size_t wanted = lanes == 1 ? 2 : std::min<size_t>(static_cast<size_t>(st.rows / unit) + 1, std::min<size_t>(BothTrack::most_units, tune("LF_UNI_UNITS", 24)));
-    const Borders borders(strips, static_cast<size_t>(st.rows));
+    // Enough for the last strip to go on until the row sums have come through to it.
+    const size_t units = lanes == 1 ? 2 : std::clamp<size_t>(rows / static_cast<size_t>(unit) + 1, 2, tune("LF_UNI_UNITS", 8));
+    Workspace workspace(Borders::room(strips, rows) + open * BothTrack::room(st, unit, units), Workspace::Of::call);
+    const Borders borders(strips, rows, workspace);
     std::vector<std::unique_ptr<BothTrack>> tracks;
-    for (size_t i = 0; i < std::min<size_t>(strips, lanes); ++i)
-        tracks.push_back(std::make_unique<BothTrack>(st, borders, unit, std::max<size_t>(2, std::min(fit, wanted))));
+    while (tracks.size() < open) tracks.push_back(std::make_unique<BothTrack>(st, borders, unit, units, workspace));
     share(strips, std::move(tracks), lanes, 2 * unit, tune("LF_UNI_SEG", 256));
 }
 
@@ -787,8 +776,8 @@ void run_stage(Stage& st, uint32_t in_dtype, uint32_t out_dtype, const void* inp
 } // namespace
 
 size_t uniform_stages(const array::Shape& shape, const std::vector<Pass>& passes) {
-    if (!shape.elements || passes.empty() || tune("LF_OFF", 0)) return 0;
-    const unsigned lanes = parallel::hardware_lanes();
+    if (shape.elements < static_cast<uint64_t>(tune("LF_UNI_LEAST", 3)) << 20 || passes.empty() || tune("LF_OFF", 0)) return 0;
+    const unsigned lanes = std::min<unsigned>(parallel::hardware_lanes(), tune("LF_UNI_LANES", 15));
     size_t stages = 0;
     for (size_t i = 0; i < passes.size(); ++stages) {
         if (!covers(passes[i])) return 0;
@@ -807,7 +796,7 @@ size_t uniform_stages(const array::Shape& shape, const std::vector<Pass>& passes
 
 void run_uniform(const array::Shape& shape, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype,
                  const void* input, void* output, void* scratch) {
-    const unsigned lanes = parallel::hardware_lanes();
+    const unsigned lanes = std::min<unsigned>(parallel::hardware_lanes(), tune("LF_UNI_LANES", 15));
     const size_t stages = uniform_stages(shape, passes);
     size_t i = 0;
     for (size_t stage = 0; stage < stages; ++stage) {

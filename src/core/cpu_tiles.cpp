@@ -1,36 +1,36 @@
 #include "cpu_tiles.hpp"
 
+#include <array>
+#include <mutex>
+#include <utility>
+
 namespace sm::detail::cpu {
-
-ArenaPool& ArenaPool::shared() {
-    static ArenaPool* pool = new ArenaPool;  // lanes may outlive static destruction
-    return *pool;
+namespace {
+constexpr size_t most_kept_by_lane = size_t{2} << 20, most_kept_by_calls = size_t{32} << 20;  // bytes
+struct Pool {
+    std::mutex mutex;
+    std::array<Arena, 2> idle;
+};
+Pool& pool() {
+    static Pool* shared = new Pool;  // calls may outlive static destruction
+    return *shared;
 }
+thread_local Arena own;
+}  // namespace
 
-Arena ArenaPool::take(size_t doubles) {
+Arena Workspace::take(size_t doubles, Of of) {
     Arena arena;
-    {
-        // The smallest that is large enough; of equals the one used last. If none
-        // is, the largest makes room for a new one.
-        std::lock_guard lock(mutex_);
-        size_t best = idle_.size();
-        for (size_t i = idle_.size(); i-- > 0;) {
-            if (best == idle_.size()) {
-                best = i;
-                continue;
-            }
-            const size_t held = idle_[i].capacity, chosen = idle_[best].capacity;
-            if (chosen < doubles ? held > chosen : held >= doubles && held < chosen) best = i;
-        }
-        if (best < idle_.size()) {
-            arena = std::move(idle_[best]);
-            idle_.erase(idle_.begin() + static_cast<ptrdiff_t>(best));
-        }
+    if (of == Of::lane) {
+        arena = std::exchange(own, {});
+    } else {
+        std::lock_guard lock(pool().mutex);
+        for (Arena& idle : pool().idle)
+            if (idle.capacity >= doubles && arena.capacity == 0) arena = std::exchange(idle, {});
     }
-    if (arena.capacity < doubles) {
+    if (arena.capacity < doubles || !arena.memory) {
         arena = {};
         void* p = nullptr;
-        const size_t bytes = (doubles * sizeof(double) + 16383) & ~size_t{16383};
+        const size_t bytes = (std::max<size_t>(doubles, 1) * sizeof(double) + 16383) & ~size_t{16383};
         if (posix_memalign(&p, 16384, bytes) != 0) throw std::bad_alloc();
         std::memset(p, 0, bytes);
         arena.memory.reset(static_cast<double*>(p));
@@ -39,10 +39,18 @@ Arena ArenaPool::take(size_t doubles) {
     return arena;
 }
 
-void ArenaPool::give(Arena arena) noexcept {
-    if (arena.capacity * sizeof(double) > largest_kept_workspace) return;
-    std::lock_guard lock(mutex_);
-    if (idle_.size() < parallel::max_lanes) idle_.push_back(std::move(arena));
+void Workspace::give(Arena arena, Of of) noexcept {
+    const size_t bytes = arena.capacity * sizeof(double);
+    if (of == Of::lane) {
+        if (bytes <= most_kept_by_lane && arena.capacity > own.capacity) own = std::move(arena);
+        return;
+    }
+    if (bytes > most_kept_by_calls) return;
+    // In place of the smallest that is smaller; what it replaces is freed after the lock.
+    std::lock_guard lock(pool().mutex);
+    Arena& least = *std::min_element(pool().idle.begin(), pool().idle.end(),
+                                     [](const Arena& a, const Arena& b) { return a.capacity < b.capacity; });
+    if (least.capacity < arena.capacity) std::swap(least, arena);
 }
 
 Schedule::Schedule(const Grid& grid, unsigned lanes)

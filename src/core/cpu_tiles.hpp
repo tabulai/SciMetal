@@ -9,9 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <new>
-#include <vector>
 
 namespace sm::detail::cpu {
 
@@ -29,7 +27,11 @@ inline void prefetch(const void* p, size_t bytes, int kind = 2) noexcept {
     else if (kind == 3) for (size_t offset = 0; offset < bytes; offset += 128) __builtin_prefetch(line + offset, 0, 3);
 }
 
-// ---- lane workspaces --------------------------------------------------------
+// ---- workspaces ----------------------------------------------------------------
+// Memory for one call, carved into blocks that start on cache lines, and kept
+// for the next: fresh pages cost a fault each. A lane's stays with its thread,
+// in the caches next to it, and no lane waits for another to get one. What the
+// calling thread takes for all lanes together comes from a pool.
 struct Arena {
     struct Free {
         void operator()(double* p) const noexcept { std::free(p); }
@@ -37,24 +39,11 @@ struct Arena {
     std::unique_ptr<double, Free> memory;
     size_t capacity = 0;  // doubles
 };
-// Kept between calls, up to this size: fresh memory costs a page fault per 16 KiB.
-constexpr size_t largest_kept_workspace = size_t{1} << 20;
-class ArenaPool {
-public:
-    static ArenaPool& shared();
-    Arena take(size_t doubles);
-    void give(Arena arena) noexcept;
-
-private:
-    ArenaPool() { idle_.reserve(parallel::max_lanes); }
-    std::mutex mutex_;
-    std::vector<Arena> idle_;
-};
-// One lane's workspace, carved into blocks that start on cache lines.
 class Workspace {
 public:
-    explicit Workspace(size_t doubles) : arena_(ArenaPool::shared().take(doubles)), next_(arena_.memory.get()) {}
-    ~Workspace() { ArenaPool::shared().give(std::move(arena_)); }
+    enum class Of { lane, call };
+    explicit Workspace(size_t doubles, Of of = Of::lane) : of_(of), arena_(take(doubles, of)), next_(arena_.memory.get()) {}
+    ~Workspace() { give(std::move(arena_), of_); }
     Workspace(const Workspace&) = delete;
     Workspace& operator=(const Workspace&) = delete;
     // The room carve(n) takes.
@@ -66,6 +55,10 @@ public:
     }
 
 private:
+    static Arena take(size_t doubles, Of of);
+    static void give(Arena arena, Of of) noexcept;
+
+    const Of of_;
     Arena arena_;
     double* next_;
 };
