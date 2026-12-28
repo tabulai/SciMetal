@@ -49,8 +49,8 @@ from ._native_fft import C2R, FORWARD, INVERSE, R2C
 __all__ = ["fft", "ifft", "rfft", "irfft", "fft2", "ifft2", "fftn", "ifftn",
            "rfft2", "irfft2", "rfftn", "irfftn"]
 
-# SciPy's own threading starts paying at about this many points, over a batch
-# or within one transform of a 1-D array.
+# SciPy's own threading starts paying at about this many complex points, or
+# twice as many real ones, over a batch or within one transform of a 1-D array.
 _THREADED_MIN_POINTS = 1 << 16
 _THREADED_FALLBACK = os.environ.get("SCIMETAL_FFT_THREADED_FALLBACK", "1").strip().lower() not in ("0", "false", "no", "off")
 _CPU_COUNT = os.cpu_count() or 1
@@ -107,6 +107,8 @@ def _input(x, norm, workers, plan, overwrite_x=False):
     except (KeyError, TypeError):
         raise Declined("unknown norm") from None
     threads = _workers(workers)
+    if workers is None and threads == 1:
+        threads = 0  # ours to choose: see _transform
 
     # Promotion as in scipy.fft._duccfft.helper._asfarray: float16 to float32,
     # integers and booleans to float64.
@@ -153,6 +155,9 @@ def _length(value):
 
 
 def _transform(x, kind, norm, axes, n, threads, function):
+    # The router weighs the GPU against SciPy on the threads it would get.
+    if not threads:
+        threads = 1 if _config.get_precision() == "strict" else _useful_threads(x, kind)
     try:
         return _native_fft.transform(x, _native_fft.options(kind, norm, axes, n, threads), function)
     except Declined:
@@ -262,7 +267,7 @@ def threaded(reference, kind, x, arguments, why, workers, plan):
     if not (_THREADED_FALLBACK and getattr(why, "threaded", False)) or workers is not None or plan is not None \
             or scipy.fft.get_workers() != 1:
         return None
-    if not isinstance(x, np.ndarray) or x.size < _THREADED_MIN_POINTS:
+    if not isinstance(x, np.ndarray):
         return None
     s, axes, norm, overwrite_x = arguments
     if x.ndim > 1:
@@ -273,6 +278,8 @@ def threaded(reference, kind, x, arguments, why, workers, plan):
         except (TypeError, ValueError, IndexError, ZeroDivisionError):
             return None  # arguments SciPy will reject
     threads = limit = _useful_threads(x, kind)
+    if threads < 2:
+        return None
     if _config.get_precision() == "strict":
         try:
             lengths, axes = _shape_and_axes(x, s, axes)
@@ -299,6 +306,8 @@ def threaded(reference, kind, x, arguments, why, workers, plan):
 
 def _useful_threads(x, kind):
     """How many threads SciPy gains from for a transform of this size (measured on 16 cores)."""
+    if not _THREADED_FALLBACK or x.size < _THREADED_MIN_POINTS * (1 if x.dtype.kind == "c" else 2):
+        return 1
     cores = _native.performance_cores()
     if x.ndim > 1:
         return cores if x.size >= 1 << 17 else min(cores, 8)

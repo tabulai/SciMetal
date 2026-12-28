@@ -443,8 +443,10 @@ def test_device_policies_and_the_crossover():
             short_plan = _native_fft.plan(np.complex64, (1 << 14, 16), _native_fft.options(_native_fft.FORWARD, 0, [1]))
             assert long_plan.status == 0 and short_plan.status != 0
             # SciPy threaded over a batch is a stronger alternative: the crossover moves up.
+            # So does our own fallback, unless the caller asks for a single thread.
             batch = random((128, 4096), np.complex64)
-            check("fft", batch)
+            check("fft", batch, workers=1)
+            assert "crossover" in declined("fft", batch).reason
             assert "crossover" in declined("fft", batch, workers=16).reason
         with scimetal.device("gpu"):
             check("fft", random((2, 8), np.complex64))         # forced: any size
