@@ -30,8 +30,10 @@ inline void system_barrier() noexcept { __builtin_arm_dmb(0xF); }
 
 bool rendezvous_available() noexcept {
     static const bool available = []() noexcept {
+        // Opt-in: coherent(system) and the system scope work on the GPUs tried,
+        // but Apple documents neither.
         const char* mode = std::getenv("SCIMETAL_GPU_SYNC");
-        if (mode && std::strcmp(mode, "wait") == 0) return false;
+        if (!mode || std::strcmp(mode, "gate") != 0) return false;
         const char* validation = std::getenv("MTL_SHADER_VALIDATION");
         if (validation && *validation && std::strcmp(validation, "0") != 0) return false;
         try {

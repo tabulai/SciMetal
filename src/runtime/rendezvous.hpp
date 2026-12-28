@@ -24,9 +24,9 @@
 #include <cstdint>
 
 namespace sm::detail::gpu {
-// Whether this process may use gates: a Metal 3 GPU, no shader validation
-// (whose instrumentation slows the spinning kernels down by orders of
-// magnitude), and not SCIMETAL_GPU_SYNC=wait.
+// Whether this process uses gates: SCIMETAL_GPU_SYNC=gate, a Metal 3 GPU, and
+// no shader validation (whose instrumentation slows the spinning kernels down
+// by orders of magnitude).
 bool rendezvous_available() noexcept;
 
 class Rendezvous {

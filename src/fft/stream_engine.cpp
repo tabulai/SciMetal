@@ -37,7 +37,9 @@ struct Pipeline {
     uint32_t threads = 1;
 };
 Pipeline resolve(Pass pass) {
-    const std::string kernel = pass.split ? "sm_fft_split" : "sm_fft_pass_" + std::to_string(pass.elements);
+    // Which kind a process uses never changes, so programs need not remember it.
+    const std::string family = gpu::rendezvous_available() ? "sm_fft_shared_" : "sm_fft_";
+    const std::string kernel = family + (pass.split ? "split" : "pass_" + std::to_string(pass.elements));
     for (;;) {
         const gpu::Specialization constants = specialization(pass);
         MTL::ComputePipelineState* state = gpu::resolve_pipeline(kernel.c_str(), &constants);
@@ -462,16 +464,50 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
         if (complete) return std::move(buffers[static_cast<size_t>(Slot::result)]);
     }
 
-    // Without gates: load, then run.
+    // Bands complete in any order; whenever enough of the leading ones have, a
+    // command buffer takes them. What needs all of the input comes last.
     gpu::doorbell();
-    const float peak = load_bands(loader, plan, point_bytes, [](uint32_t) {});
+    std::vector<std::unique_ptr<gpu::Batch>> batches; // after the buffers they bind: destroyed first, waiting
+    std::mutex order;
+    std::vector<char> loaded(plan.bands.size(), 0);
+    size_t leading = 0, sent = 0;
+    static const std::vector<double> schedule = [] {
+        std::vector<double> parts;
+        const char* text = std::getenv("SM_FFT_PARTS");
+        for (const char* at = text ? text : "0.2,0.4,0.6,0.8"; *at;) {
+            char* end = nullptr;
+            parts.push_back(std::strtod(at, &end));
+            if (end == at) break;
+            at = *end ? end + 1 : end;
+        }
+        return parts;
+    }();
+    size_t step = 0;
+    const auto commit = [&] {
+        auto batch = std::make_unique<gpu::Batch>(context);
+        for (; sent < leading; ++sent)
+            for (size_t j = 0; j < plan.bands[sent].passes.size(); ++j) encode(*batch, plan.bands[sent].passes[j], program.bands[sent][j]);
+        if (leading == loaded.size())
+            for (size_t j = 0; j < plan.rest.size(); ++j) encode(*batch, plan.rest[j], program.rest[j]);
+        batches.push_back(std::move(batch));
+        batches.back()->commit();
+        trace_mark("part");
+    };
+    const float peak = load_bands(loader, plan, point_bytes, [&](uint32_t band) {
+        std::lock_guard lock(order);
+        loaded[band] = 1;
+        while (leading < loaded.size() && loaded[leading]) ++leading;
+        const bool last = leading == loaded.size();
+        const double share = static_cast<double>(leading) / static_cast<double>(loaded.size());
+        if (last ? sent < leading : step < schedule.size() && share >= schedule[step]) {
+            while (step < schedule.size() && share >= schedule[step]) ++step;
+            commit();
+        }
+    });
+    trace_mark("loaded");
     check(loader, peak);
-    gpu::Batch batch(context);
-    for (size_t i = 0; i < plan.bands.size(); ++i) {
-        for (size_t j = 0; j < plan.bands[i].passes.size(); ++j) encode(batch, plan.bands[i].passes[j], program.bands[i][j]);
-    }
-    for (size_t j = 0; j < plan.rest.size(); ++j) encode(batch, plan.rest[j], program.rest[j]);
-    batch.commit_and_wait();
+    for (const auto& batch : batches) batch->wait();
+    trace_mark("finished");
     return std::move(buffers[static_cast<size_t>(Slot::result)]);
 }
 } // namespace sm::detail::fft::stream
