@@ -13,6 +13,24 @@ namespace sm::detail::ndimage {
 // matches filters_cpu.cpp's StoreOp.
 enum class Combine : uint32_t { write, add, square, square_add, square_sqrt, square_add_sqrt, sub, xor_op };
 
+// Passes with few elements from one value of a line to the next run along the
+// rows of an image that has those lines interleaved, like the channels of a
+// picture; the others run down its columns.
+constexpr uint64_t most_interleaved = 16;
+inline bool across_pass(const Pass& pass) noexcept { return pass.inner <= most_interleaved; }
+// Rows with fewer elements are not worth a trip of their own: many at a time
+// go through the kernels for columns, transposed.
+constexpr uint64_t short_row = 24;
+// The place on the axis that position p of the extended axis repeats, or -1 for
+// the constant; `spacing` places apart, each value of the pass belongs to a line of its own.
+inline int64_t repeated(int64_t p, const Pass& pass, int64_t spacing) noexcept {
+    const int64_t length = static_cast<int64_t>(pass.length);
+    if (p >= 0 && p < length * spacing) return p;
+    const int64_t at = p >= 0 ? p / spacing : (p + 1) / spacing - 1;
+    const int64_t from = extend(at, length, pass.mode);
+    return from < 0 ? -1 : from * spacing + (p - at * spacing);
+}
+
 // The number of trips over the array that correlation passes take; 0 when the
 // engine does not cover them.
 size_t fused_stages(const array::Shape&, const std::vector<Pass>& passes);

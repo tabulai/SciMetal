@@ -250,5 +250,26 @@ RowOps ops_of(uint32_t dtype) noexcept {
     default: return {};
     }
 }
+
+// to[x * to_pitch + y] = from[y * from_pitch + x]
+inline void transpose(const double* from, size_t from_pitch, double* to, size_t to_pitch, size_t rows,
+                      size_t columns) noexcept {
+    size_t y = 0;
+    for (; y + 2 <= rows; y += 2) {
+        const double *upper = from + y * from_pitch, *lower = upper + from_pitch;
+        size_t x = 0;
+        for (; x + 2 <= columns; x += 2) {
+            const Vec a = vld1q_f64(upper + x), b = vld1q_f64(lower + x);
+            vst1q_f64(to + x * to_pitch + y, vzip1q_f64(a, b));
+            vst1q_f64(to + (x + 1) * to_pitch + y, vzip2q_f64(a, b));
+        }
+        if (x < columns) {
+            to[x * to_pitch + y] = upper[x];
+            to[x * to_pitch + y + 1] = lower[x];
+        }
+    }
+    if (y < rows)
+        for (size_t x = 0; x < columns; ++x) to[x * to_pitch + y] = from[y * from_pitch + x];
+}
 } // namespace sm::detail::cpu
 #endif

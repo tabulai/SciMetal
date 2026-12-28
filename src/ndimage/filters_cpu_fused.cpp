@@ -82,14 +82,11 @@ struct Layout {
 struct Axis {
     const Pass* pass = nullptr;
     Taps taps;
-    int64_t before = 0, after = 0, length = 0;
+    int64_t before = 0, after = 0, length = 0;  // in rows, or elements of a row
     // Of inputs up to `peak` in magnitude the outputs are at most norm * peak,
     // and sums of the bounded kernels at most slack * peak off the exact ones.
     double norm = 0, slack = 0;
-    // The line element extension position p repeats, or -1 for the constant.
-    int64_t source(int64_t p) const noexcept {
-        return p >= 0 && p < length ? p : extend(p, length, pass->mode);
-    }
+    int64_t source(int64_t p) const noexcept { return repeated(p, *pass, static_cast<int64_t>(taps.spacing)); }
     bool constant() const noexcept { return pass->mode == SM_NDIMAGE_CONSTANT; }
 };
 Axis axis_of(const Pass& pass) {
@@ -100,9 +97,10 @@ Axis axis_of(const Pass& pass) {
     axis.taps.half = static_cast<size_t>(pass.size / 2);
     axis.taps.unfused = pass.symmetry != Symmetry::none && axis.taps.half >= 10 ? axis.taps.half & ~size_t{7} : 0;
     axis.taps.symmetry = pass.symmetry;
-    axis.before = static_cast<int64_t>(pass.before);
-    axis.after = static_cast<int64_t>(pass.after);
-    axis.length = static_cast<int64_t>(pass.length);
+    if (across_pass(pass)) axis.taps.spacing = static_cast<size_t>(pass.inner);
+    axis.before = static_cast<int64_t>(pass.before * axis.taps.spacing);
+    axis.after = static_cast<int64_t>(pass.after * axis.taps.spacing);
+    axis.length = static_cast<int64_t>(pass.length * axis.taps.spacing);
     // Both kinds of kernel round a term at most half + 2 times on its way into
     // a sum: with u = 2^-53 each sum is within (half + 3) u norm peak of the
     // true one. A few more u cover the ends of the range themselves.
@@ -145,6 +143,7 @@ struct Stage {
     // Reach of the across passes over the tile's columns: all, and those applied to source rows.
     int64_t before = 0, after = 0, before_lines = 0;
     std::vector<int64_t> left_of_rows, right_of_rows;  // the columns that repeat there, from the row outwards; -1: the constant
+    bool lines = false;     // rows too short for the row kernels
     bool lockstep = false;  // every chain goes down then across with the same reach
     bool bounded = false;   // a kernel may be bounded: rows are read with their largest magnitude
     const Axis* down = nullptr;    // any chain's: they agree
@@ -167,7 +166,8 @@ public:
         const uint64_t offset = st_.layout.offset(section);
         source_ = st_.source + offset * st_.in.size;
         target_ = st_.target + offset * st_.out.size;
-        if (!st_.down) across_only(y0, y1, k0, k1);
+        if (st_.lines) short_lines(y0, y1);
+        else if (!st_.down) across_only(y0, y1, k0, k1);
         else if (st_.chains.size() == 1 && (!st_.across || st_.chains[0].across_first)) ring_then_down(y0, y1, k0, k1);
         else down_then_across(y0, y1, k0, k1);
     }
@@ -176,6 +176,7 @@ private:
     void down_then_across(int64_t y0, int64_t y1, size_t k0, size_t k1);
     void ring_then_down(int64_t y0, int64_t y1, size_t k0, size_t k1);
     void across_only(int64_t y0, int64_t y1, size_t k0, size_t k1);
+    void short_lines(int64_t y0, int64_t y1);
 
     const uint8_t* source_row(int64_t y) const noexcept {
         return source_ + static_cast<uint64_t>(y) * st_.layout.stride * st_.in.size;
@@ -238,7 +239,7 @@ private:
     const uint8_t* source_ = nullptr;
     uint8_t* target_ = nullptr;
     double* ring_ = nullptr;
-    const double** table_ = nullptr;
+    const double** table_ = nullptr;  // the ring twice over; for short lines the values of each extended line
     size_t head_ = 0;
     Fresh fresh_;
     double* values_ = nullptr;  // final doubles per chain and row, for stages that are not direct
@@ -262,9 +263,12 @@ Lane::Lane(const Stage& stage)
     const size_t ring = st_.ring_rows * st_.pitch;
     const size_t values = 2 * chains * values_pitch_;
     const size_t between = 2 * chains * between_pitch_;
+    const Axis* const lines = st_.lines ? st_.across : nullptr;
+    const size_t line_entries = lines ? static_cast<size_t>(lines->pass->length) + lines->taps.size : 0;
+    const size_t entries = lines ? lines->taps.spacing * line_entries : 2 * st_.ring_rows;
     using cpu::Workspace;
     size_t total = Workspace::room(ring) + Workspace::room(values) + Workspace::room(between) +
-                   Workspace::room(between_pitch_) + Workspace::room(2 * st_.ring_rows);
+                   Workspace::room(between_pitch_) + Workspace::room(entries);
     for (const Chain& chain : st_.chains) total += Workspace::room(static_cast<size_t>(chain.keep * st_.max_run));
     workspace_ = std::make_unique<Workspace>(total);
     ring_ = workspace_->carve(ring);
@@ -273,8 +277,18 @@ Lane::Lane(const Stage& stage)
     line_ = workspace_->carve(between_pitch_);
     for (const Chain& chain : st_.chains)
         carry_.push_back(workspace_->carve(static_cast<size_t>(chain.keep * st_.max_run)));
-    table_ = reinterpret_cast<const double**>(workspace_->carve(2 * st_.ring_rows));
-    for (size_t i = 0; i < 2 * st_.ring_rows; ++i) table_[i] = ring_ + i % st_.ring_rows * st_.pitch;
+    table_ = reinterpret_cast<const double**>(workspace_->carve(entries));
+    if (lines) {
+        // The ring holds the columns of a block of lines, and a last one of constants.
+        std::fill_n(slot(st_.ring_rows - 1), st_.pitch, lines->pass->cval);
+        for (size_t i = 0; i < entries; ++i) {
+            const size_t line = i / line_entries, position = i % line_entries;
+            const int64_t from = lines->source(static_cast<int64_t>(position * lines->taps.spacing + line) - lines->before);
+            table_[i] = slot(from < 0 ? st_.ring_rows - 1 : static_cast<size_t>(from));
+        }
+        return;
+    }
+    for (size_t i = 0; i < entries; ++i) table_[i] = ring_ + i % st_.ring_rows * st_.pitch;
 }
 
 // Columns [from, to) of a source row, extended along the row as the across passes read it.
@@ -367,7 +381,7 @@ void Lane::finish(uint8_t* out, int64_t count, size_t row) {
     if (st_.direct) return;
     const size_t chains = st_.chains.size();
     const size_t n = static_cast<size_t>(count);
-    if (chains == 1 && st_.combine[0] == Combine::write) {
+    if (chains == 1 && st_.combine[0] == Combine::write && !st_.stream) {
         st_.out.store(values(0, row), out, n);
         return;
     }
@@ -557,22 +571,46 @@ void Lane::across_only(int64_t y0, int64_t y1, size_t k0, size_t k1) {
     }
 }
 
+void Lane::short_lines(int64_t y0, int64_t y1) {
+    const Chain& chain = st_.chains[0];
+    const Axis& across = chain.across;
+    const size_t columns = static_cast<size_t>(st_.layout.columns), length = static_cast<size_t>(across.pass->length);
+    const size_t spacing = across.taps.spacing, pitch = st_.pitch;
+    for (int64_t y = y0; y < y1; y += static_cast<int64_t>(pitch)) {
+        const size_t lines = static_cast<size_t>(std::min(y1 - y, static_cast<int64_t>(pitch)));
+        const size_t whole = static_cast<size_t>(up8(static_cast<int64_t>(lines)));
+        double peak = load_inside(source_row(y), line_, lines * columns);
+        if (st_.bounded && across.constant()) peak = std::max(peak, magnitude(across.pass->cval));
+        cpu::transpose(line_, columns, ring_, pitch, lines, columns);
+        const Taps taps = bounded_taps(across, peak);
+        const TwoRows two = taps.slack > 0 ? chain.last.two_bounded : chain.last.two;
+        for (size_t line = 0; line < spacing; ++line) {
+            const double* const* window = table_ + line * (length + taps.size);
+            for (size_t x = 0; x < length; x += 2) {
+                double* out = between_ + (x * spacing + line) * pitch;
+                if (x + 1 < length) two(taps, window + x, 0, out, out + spacing * pitch, whole, nullptr);
+                else chain.last.one(taps, window + x, 0, out, whole);
+            }
+        }
+        cpu::transpose(between_, pitch, values(0, 0), columns, columns, lines);
+        finish(target_at(y, 0), static_cast<int64_t>(lines * columns), 0);
+    }
+}
+
 // ---- planning ---------------------------------------------------------------
 constexpr uint64_t max_taps = 1024;
-constexpr uint64_t min_columns = 8;
 // One lane per this many tap-element operations (see filters_cpu.cpp).
 constexpr uint64_t min_work_per_lane = uint64_t{1} << 17;
 
-bool across_pass(const Pass& pass) noexcept { return pass.inner == 1; }
-
 bool covers(const Pass& pass) noexcept {
-    return pass.kind == SM_NDIMAGE_CORRELATE && pass.size && pass.size <= max_taps && pass.length && pass.outer &&
-           pass.inner && (across_pass(pass) ? pass.length : pass.inner) >= min_columns;
+    return pass.kind == SM_NDIMAGE_CORRELATE && pass.size && pass.size <= max_taps && pass.length && pass.outer && pass.inner;
 }
 // Two passes one trip can do: one along the rows and one down the columns. With
 // the rows first every block repeats that pass for the rows around its own.
 bool pairs(const Pass& first, const Pass& second) noexcept {
     if (across_pass(first) == across_pass(second)) return false;
+    const Pass& across = across_pass(first) ? first : second;
+    if (across.length * across.inner < short_row) return false;
     return across_pass(first) ? second.size <= 9 : second.size - 1 <= second.length;
 }
 
@@ -609,7 +647,8 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
     st.target = static_cast<uint8_t*>(output);
     st.doubles_in = in_dtype == SM_FLOAT64;
     const bool floats = out_dtype == SM_FLOAT64 || out_dtype == SM_FLOAT32;
-    st.direct = st.chains.size() == 1 && st.combine[0] == Combine::write && floats;
+    st.lines = !st.chains[0].has_down && st.chains[0].across.length < static_cast<int64_t>(short_row);
+    st.direct = st.chains.size() == 1 && st.combine[0] == Combine::write && floats && !st.lines;
     st.stream = floats && shape.elements * st.out.size >= cpu::least_streamed;
     uint64_t work_per_element = 0;
     for (Chain& chain : st.chains) {
@@ -653,8 +692,8 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
         layout.stride = static_cast<uint64_t>(layout.columns);
         layout.sections = 1;
     }
-    for (int64_t p = 0; p < st.before; ++p) st.left_of_rows.push_back(extend(-1 - p, layout.columns, st.across->pass->mode));
-    for (int64_t p = 0; p < st.after; ++p) st.right_of_rows.push_back(extend(layout.columns + p, layout.columns, st.across->pass->mode));
+    for (int64_t p = 0; p < st.before; ++p) st.left_of_rows.push_back(st.across->source(-1 - p));
+    for (int64_t p = 0; p < st.after; ++p) st.right_of_rows.push_back(st.across->source(layout.columns + p));
     st.lockstep = true;
     int64_t keep = 1;
     for (Chain& chain : st.chains) {
@@ -687,6 +726,11 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
     st.cuts.push_back(layout.columns);
     for (size_t k = 0; k + 1 < st.cuts.size(); ++k) st.widest = std::max(st.widest, st.cuts[k + 1] - st.cuts[k]);
     st.pitch = static_cast<size_t>(up8(st.widest + (overlap ? st.before + st.after : 0)) + 8);
+    if (st.lines) {
+        st.pitch = 128;
+        st.ring_rows = static_cast<size_t>(layout.columns) + 1;
+        st.widest = layout.columns * static_cast<int64_t>(st.pitch);
+    }
     st.prefetch_rows = cpu::rows_ahead(st.widest * static_cast<int64_t>(st.in.size));
 
     // Rows handled in one go: the carries of so many rows should stay in the L2 cache.
@@ -776,7 +820,7 @@ bool one_trip(const std::vector<std::vector<Pass>>& tails) {
             if (!across_pass(pass) && (pass.size != seen->size || pass.before != seen->before)) return false;
         }
     }
-    return down && (!across || down->inner % across->length == 0);
+    return down && (!across || down->inner % (across->length * across->inner) == 0);
 }
 } // namespace
 

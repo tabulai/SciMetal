@@ -108,29 +108,62 @@ struct ColumnRows {
     bool fetch = false;               // rows further down: the hardware does not see where they are
 };
 template<class Source, class Sink, size_t Columns>
-void sum_columns(const double* sums, double* sums_after, ColumnRows rows, double size) noexcept {
+void sum_columns(const double* sums, double* sums_after, const ColumnRows& rows, double size) noexcept {
+    // The pointers in registers as well: in memory they would be a chain as long as the sums'.
+    const uint8_t *entering = rows.entering, *leaving = rows.leaving;
+    uint8_t* out = rows.out;
+    const size_t pitch = rows.pitch, out_pitch = rows.out_pitch;
+    const bool fetch = rows.fetch;
     const Vec divisor = vdupq_n_f64(size);
     Vec s[Columns / 2];
     for (size_t i = 0; i < Columns / 2; ++i) s[i] = load(sums + 2 * i);
-    for (; rows.count > 0; --rows.count) {
-        if (rows.fetch) {
-            const uint8_t* ahead = rows.entering + 32 * rows.pitch;
+    for (int64_t left = rows.count; left > 0; --left) {
+        if (fetch) {
+            const uint8_t* ahead = entering + 32 * pitch;
             __builtin_prefetch(ahead, 0, 3);
             __builtin_prefetch(ahead + Columns * sizeof(Source) - 1, 0, 3);
         }
         for (size_t c = 0; c < Columns; c += 8) {
             Vec x[4], y[4], *own = s + c / 2;
-            load_eight(reinterpret_cast<const Source*>(rows.entering) + c, x);
-            load_eight(reinterpret_cast<const Source*>(rows.leaving) + c, y);
+            load_eight(reinterpret_cast<const Source*>(entering) + c, x);
+            load_eight(reinterpret_cast<const Source*>(leaving) + c, y);
             for (size_t i = 0; i < 4; ++i) own[i] = add(own[i], sub(x[i], y[i]));
-            Sink::put(reinterpret_cast<typename Sink::Type*>(rows.out) + c, vdivq_f64(own[0], divisor),
+            Sink::put(reinterpret_cast<typename Sink::Type*>(out) + c, vdivq_f64(own[0], divisor),
                       vdivq_f64(own[1], divisor), vdivq_f64(own[2], divisor), vdivq_f64(own[3], divisor));
         }
-        rows.entering += rows.pitch;
-        rows.leaving += rows.pitch;
-        rows.out += rows.out_pitch;
+        entering += pitch;
+        leaving += pitch;
+        out += out_pitch;
     }
     for (size_t i = 0; i < Columns / 2; ++i) vst1q_f64(sums_after + 2 * i, s[i]);
+}
+// Rows of 2 * Pairs columns, or one fewer: then every row reads and writes one
+// element of the next, whose own come after.
+SM_INLINE Vec load_two(const double* p) noexcept { return vld1q_f64(p); }
+SM_INLINE Vec load_two(const float* p) noexcept { return vcvt_f64_f32(vld1_f32(p)); }
+SM_INLINE void store_two(double* p, Vec v) noexcept { vst1q_f64(p, v); }
+SM_INLINE void store_two(float* p, Vec v) noexcept { vst1_f32(p, vcvt_f32_f64(v)); }
+template<class Source, class Target, size_t Pairs>
+void sum_few_columns(const double* sums, double* sums_after, const ColumnRows& rows, double size) noexcept {
+    const uint8_t *entering = rows.entering, *leaving = rows.leaving;
+    uint8_t* out = rows.out;
+    const size_t pitch = rows.pitch, out_pitch = rows.out_pitch;
+    const Vec divisor = vdupq_n_f64(size);
+    Vec s[Pairs];
+    for (size_t i = 0; i < Pairs; ++i) s[i] = load(sums + 2 * i);
+    const auto pair = [&](size_t i) SM_INLINE_LAMBDA {
+        const Vec x = load_two(reinterpret_cast<const Source*>(entering) + 2 * i);
+        s[i] = add(s[i], sub(x, load_two(reinterpret_cast<const Source*>(leaving) + 2 * i)));
+        store_two(reinterpret_cast<Target*>(out) + 2 * i, vdivq_f64(s[i], divisor));
+    };
+    for (int64_t left = rows.count; left > 0; --left) {
+        // Written out: a loop would keep the sums in memory.
+        [&]<size_t... I>(std::index_sequence<I...>) SM_INLINE_LAMBDA { (pair(I), ...); }(std::make_index_sequence<Pairs>{});
+        entering += pitch;
+        leaving += pitch;
+        out += out_pitch;
+    }
+    for (size_t i = 0; i < Pairs; ++i) vst1q_f64(sums_after + 2 * i, s[i]);
 }
 // target = values / size, in whole blocks of eight.
 template<class Sink>
@@ -184,6 +217,43 @@ void sum_across(const double* rows, size_t pitch, size_t size, double* running, 
     for (size_t p = 0; p < Pairs; ++p) vst1q_f64(running + 2 * p, s[p]);
 }
 
+// The same with `lines` lines interleaved in a row: output c belongs to line
+// (line + c) % lines, whose sums are at running[8 * line], and rows[reach + c]
+// enters it.
+template<size_t Pairs>
+void sum_interleaved(const double* rows, size_t pitch, size_t reach, double* running, size_t lines, size_t line,
+                     double* out, size_t out_pitch, size_t count, double size) noexcept {
+    const Vec divisor = vdupq_n_f64(size);
+    double* const end = running + block_rows * lines;
+    double* sums = running + block_rows * line;
+    const auto pair_of_rows = [&](size_t p, size_t c, double* own, double* next) SM_INLINE_LAMBDA {
+        const double *l = rows + 2 * p * pitch + c, *e = l + reach;
+        double* target = out + 2 * p * out_pitch + c;
+        const Vec a = sub(load(e), load(l)), b = sub(load(e + pitch), load(l + pitch));
+        const Vec first = add(load(own + 2 * p), vzip1q_f64(a, b)), second = add(load(next + 2 * p), vzip2q_f64(a, b));
+        vst1q_f64(own + 2 * p, first);
+        vst1q_f64(next + 2 * p, second);
+        vst1q_f64(target, vdivq_f64(vzip1q_f64(first, second), divisor));
+        vst1q_f64(target + out_pitch, vdivq_f64(vzip2q_f64(first, second), divisor));
+    };
+    const auto following = [&](double* own) SM_INLINE_LAMBDA {
+        own += block_rows;
+        return own == end ? running : own;
+    };
+    size_t c = 0;
+    for (; c + 2 <= count; c += 2) {
+        double* const next = following(sums);
+        for (size_t p = 0; p < Pairs; ++p) pair_of_rows(p, c, sums, next);
+        sums = following(next);
+    }
+    if (c < count)
+        for (size_t r = 0; r < 2 * Pairs; ++r) {
+            const double* l = rows + r * pitch + c;
+            sums[r] += l[reach] - l[0];
+            out[r * out_pitch + c] = sums[r] / size;
+        }
+}
+
 // The kernels of a pass by where its quotients go.
 struct Kernels {
     using Down = void (*)(double*, const DownRows&, void* const*, size_t, double) noexcept;
@@ -191,25 +261,33 @@ struct Kernels {
     Down kept = nullptr;                       // entering rows already kept
     void (*divide)(const double*, void*, size_t, double) noexcept = nullptr;
     void (*place)(const double*, void*, size_t) noexcept = nullptr;
-    using Columns = void (*)(const double*, double*, ColumnRows, double) noexcept;
-    Columns columns[2][2] = {};                // of doubles or floats, 8 or 16
+    using Columns = void (*)(const double*, double*, const ColumnRows&, double) noexcept;
+    Columns columns[2][5] = {};                // of doubles or floats: up to 2, 4, 6, 8, or 16
 };
 template<class Sink>
-constexpr Kernels kernels_of{&sum_down<double, true, Sink>, &sum_down<float, true, Sink>, &sum_down<double, false, Sink>,
-                             &divide<Sink>, &place<Sink>,
-                             {{&sum_columns<double, Sink, 8>, &sum_columns<double, Sink, 16>},
-                              {&sum_columns<float, Sink, 8>, &sum_columns<float, Sink, 16>}}};
+constexpr Kernels kernels_of{
+    &sum_down<double, true, Sink>, &sum_down<float, true, Sink>, &sum_down<double, false, Sink>, &divide<Sink>, &place<Sink>,
+    {{&sum_few_columns<double, typename Sink::Type, 1>, &sum_few_columns<double, typename Sink::Type, 2>,
+      &sum_few_columns<double, typename Sink::Type, 3>, &sum_columns<double, Sink, 8>, &sum_columns<double, Sink, 16>},
+     {&sum_few_columns<float, typename Sink::Type, 1>, &sum_few_columns<float, typename Sink::Type, 2>,
+      &sum_few_columns<float, typename Sink::Type, 3>, &sum_columns<float, Sink, 8>, &sum_columns<float, Sink, 16>}}};
 
 // ---- the work -------------------------------------------------------------------
+// Lines interleaved in a row keep a lane as busy as eight rows do; with fewer
+// rows than lanes their columns are better taken as such.
+bool along_rows(const Pass& pass) noexcept { return pass.inner == 1 || (across_pass(pass) && pass.outer >= 16); }
+
 struct Axis {
     const Pass* pass = nullptr;
-    int64_t before = 0, after = 0, length = 0;
     size_t size = 0;
+    int64_t lines = 1;  // interleaved in a row
+    int64_t before = 0, after = 0, length = 0, reach = 0;  // in rows, or elements of a row; reach is the window's size
     Axis() = default;
     explicit Axis(const Pass& p)
-        : pass(&p), before(static_cast<int64_t>(p.before)), after(static_cast<int64_t>(p.after)),
-          length(static_cast<int64_t>(p.length)), size(static_cast<size_t>(p.size)) {}
-    int64_t source(int64_t p) const noexcept { return p >= 0 && p < length ? p : extend(p, length, pass->mode); }
+        : pass(&p), size(static_cast<size_t>(p.size)), lines(along_rows(p) ? static_cast<int64_t>(p.inner) : 1),
+          before(static_cast<int64_t>(p.before) * lines), after(static_cast<int64_t>(p.after) * lines),
+          length(static_cast<int64_t>(p.length) * lines), reach(static_cast<int64_t>(p.size) * lines) {}
+    int64_t source(int64_t p) const noexcept { return repeated(p, *pass, lines); }
 };
 struct Strip {
     int64_t out0 = 0, out1 = 0;  // output columns
@@ -220,6 +298,7 @@ struct Strip {
 struct Stage {
     unsigned lanes = 1;
     bool has_down = false, has_across = false;
+    bool short_lines = false;
     Axis down, across;
     uint64_t sections = 1;
     int64_t rows = 0, columns = 0;
@@ -244,7 +323,7 @@ struct Stage {
     size_t offset(int64_t y, int64_t x) const noexcept { return static_cast<size_t>(y * columns + x); }
 };
 constexpr int64_t most_columns = 512;  // of a strip's outputs
-constexpr size_t most_across = 480;    // window along a row
+constexpr int64_t most_across = 480;   // window along a row
 constexpr int64_t most_narrow = 64;    // of a strip that is summed block of columns by block of columns
 
 // The column sums of a strip on their way down: the window's rows stay in a
@@ -344,38 +423,50 @@ public:
     Across(const Stage& st, Workspace& workspace) : st_(st), quotients_(workspace.carve(room(st))) {}
 
     // values[r * values_pitch + i] is column base + i of row r: the strip's
-    // columns are in place, what lies outside the image is added here. running[r]
-    // is the sum of the last window to the left of the strip, then the strip's last.
+    // columns are in place, what lies outside the image is added here.
+    // running[8 * line + r] is a line's sum of the last window to the left of
+    // the strip in row r, then the strip's last.
     void run(const Strip& strip, double* values, size_t n, double* running, uint8_t* const* target) {
         const Axis& across = st_.across;
-        const size_t size = across.size, pitch = st_.values_pitch;
+        const size_t reach = static_cast<size_t>(across.reach), lines = static_cast<size_t>(across.lines);
+        const size_t pitch = st_.values_pitch, out_pitch = st_.outputs_pitch;
         const size_t count = static_cast<size_t>(strip.out1 - strip.out0);
-        const auto extended = [&](const double* row, int64_t position) {
-            const int64_t x = across.source(position);
-            return x < 0 ? across.pass->cval : row[x - strip.base];
+        const double size = static_cast<double>(across.size);
+        const auto fill = [&](int64_t begin, int64_t end) {  // columns outside the image
+            for (int64_t p = begin; p < end; ++p) {
+                const int64_t x = across.source(p);
+                for (size_t r = 0; r < n; ++r) {
+                    double* row = values + r * pitch;
+                    row[p - strip.base] = x < 0 ? across.pass->cval : row[x - strip.base];
+                }
+            }
         };
-        if (strip.out1 == st_.columns)
-            for (size_t r = 0; r < n; ++r)
-                for (int64_t p = st_.columns; p < st_.columns + across.after; ++p)
-                    values[static_cast<int64_t>(r * pitch) + p - strip.base] = extended(values + r * pitch, p);
-        double* window = values + (strip.out0 - 1 - across.before - strip.base);
+        if (strip.out1 == st_.columns) fill(st_.columns, st_.columns + across.after);
+        const double* window = values + (strip.out0 - across.lines - across.before - strip.base);
         size_t done = 0;
         if (strip.out0 == 0) {
-            // The first window, in order.
+            fill(-across.before, 0);
+            // The first windows, in order.
             for (size_t r = 0; r < n; ++r) {
-                double* row = window + r * pitch;
-                for (size_t j = 1; j <= static_cast<size_t>(across.before); ++j)
-                    row[j] = extended(values + r * pitch, static_cast<int64_t>(j) - 1 - across.before);
-                Vec sum = vdupq_n_f64(0.0);
-                for (size_t j = 1; j <= size; ++j) sum = add(sum, splat(row + j));
-                running[r] = sum[0];
-                quotients_[r * st_.outputs_pitch] = running[r] / static_cast<double>(size);
+                for (; done < lines; ++done) {
+                    double sum = 0;
+                    for (size_t j = 1; j <= across.size; ++j) sum += window[r * pitch + j * lines + done];
+                    running[block_rows * done + r] = sum;
+                    quotients_[r * out_pitch + done] = sum / size;
+                }
+                done = 0;
             }
-            done = 1;
+            done = lines;
         }
         // Rows past the n are summed for nothing: every buffer has room for eight.
-        const auto sums = n > 4 ? &sum_across<4> : n > 2 ? &sum_across<2> : &sum_across<1>;
-        sums(window + done, pitch, size, running, quotients_ + done, st_.outputs_pitch, count - done);
+        if (lines == 1) {
+            const auto sums = n > 4 ? &sum_across<4> : n > 2 ? &sum_across<2> : &sum_across<1>;
+            sums(window + done, pitch, reach, running, quotients_ + done, out_pitch, count - done);
+        } else {
+            const auto sums = n > 4 ? &sum_interleaved<4> : n > 2 ? &sum_interleaved<2> : &sum_interleaved<1>;
+            const size_t line = (static_cast<size_t>(strip.out0) + done) % lines;
+            sums(window + done, pitch, reach, running, lines, line, quotients_ + done, out_pitch, count - done, size);
+        }
         for (size_t r = 0; r < n; ++r) {
             const double* quotients = quotients_ + r * st_.outputs_pitch;
             const size_t whole = st_.into.place ? count & ~size_t{7} : 0;
@@ -510,7 +601,8 @@ public:
         strip_ = &st_.strips[i % st_.strips.size()];
         const int64_t columns = strip_->out1 - strip_->out0;
         // Values that need a cast are converted many rows at once, so the strip has to hold the whole rows.
-        narrow_ = columns >= 8 && columns <= most_narrow && (!st_.converts || columns == st_.columns);
+        // So have those with fewer columns than the kernels for 8 take.
+        narrow_ = columns <= most_narrow && ((columns >= 8 && !st_.converts) || columns == st_.columns);
         y_ = 0;
         behind_ = true;
     }
@@ -523,8 +615,8 @@ public:
         const size_t count = static_cast<size_t>(strip_->out1 - strip_->out0);
         void* out[block_rows];
         for (const int64_t end = std::min(y_ + rows, st_.rows); y_ < end;) {
-            // Rows whose windows, and that of the row before, lie inside.
-            if (const int64_t inside = std::min(end, st_.rows - st_.down.after) - y_;
+            // Rows whose windows, and that of the row before, lie inside, and not on the last row.
+            if (const int64_t inside = std::min(end, st_.rows - st_.down.after - 1) - y_;
                 narrow_ && inside > 0 && y_ > st_.down.before) {
                 const int64_t n = std::min(inside, rows_at_once);
                 run_columns(source, target, n, count);
@@ -574,16 +666,16 @@ private:
         }
         // The last block may overlap the one before, which has moved the sums on.
         double sums[most_narrow];
-        std::copy_n(sums_, count, sums);
+        std::copy_n(sums_, up(static_cast<int64_t>(count), 2), sums);
         for (size_t c = 0; c < count;) {
             const size_t block = count - c > 8 && count >= 16 ? 16 : 8;
-            const size_t at = std::min(c, count - block);
+            const size_t at = count < block ? 0 : std::min(c, count - block);
             ColumnRows own = rows;
             own.entering += at * in_size;
             own.leaving += at * in_size;
             own.out += at * out_size;
-            kernels->columns[in_size == sizeof(float)][block == 16](sums + at, sums_ + at, own,
-                                                                    static_cast<double>(st_.down.size));
+            const size_t kernel = count < 7 ? (count - 1) / 2 : block == 16 ? 4 : 3;
+            kernels->columns[in_size == sizeof(float)][kernel](sums + at, sums_ + at, own, static_cast<double>(st_.down.size));
             c = at + block;
         }
         if (st_.converts) st_.out.store(rows_ + 2 * rows_at_once * st_.widest, out, values);
@@ -599,12 +691,13 @@ private:
     bool behind_ = true;  // `down_` does not hold the rows before y_
 };
 
-// How many rows of each strip are done, and the running sum of each row where the strip ends.
+// How many rows of each strip are done, and the running sums of each row where
+// the strip ends: those of a block of rows, line by line.
 class Borders {
 public:
-    Borders(size_t strips, size_t rows, Workspace& workspace)
-        : pitch_(Workspace::room(rows)), sums_(workspace.carve(strips * pitch_)), done_(new Done[strips]) {}
-    static size_t room(size_t strips, size_t rows) { return strips * Workspace::room(rows); }
+    Borders(size_t strips, size_t rows, size_t lines, Workspace& workspace)
+        : pitch_(Workspace::room(rows + block_rows) * lines), sums_(workspace.carve(strips * pitch_)), done_(new Done[strips]) {}
+    static size_t room(size_t strips, size_t rows, size_t lines) { return strips * Workspace::room(rows + block_rows) * lines; }
     double* sums(size_t strip) const noexcept { return sums_ + strip * pitch_; }
     int64_t done(size_t strip) const noexcept { return done_[strip].rows.load(std::memory_order_acquire); }
     void set_done(size_t strip, int64_t rows) const noexcept { done_[strip].rows.store(rows, std::memory_order_release); }
@@ -689,10 +782,12 @@ private:
             uint8_t* out[block_rows];
             for (size_t r = 0; r < n; ++r)
                 out[r] = target + st_.offset(done_ + static_cast<int64_t>(r), strip_->out0) * st_.out.size;
-            double running[block_rows] = {};
-            if (arriving) std::copy_n(arriving + done_, n, running);
+            double running[block_rows * most_interleaved] = {};
+            const int64_t at = done_ * st_.across.lines;
+            const size_t sums = block_rows * static_cast<size_t>(st_.across.lines);
+            if (arriving) std::copy_n(arriving + at, sums, running);
             across_.run(*strip_, values, n, running, out);
-            std::copy_n(running, n, leaving + done_);
+            std::copy_n(running, sums, leaving + at);
             values += n * st_.values_pitch;
             done_ += static_cast<int64_t>(n);
         }
@@ -734,8 +829,9 @@ void run_both(const Stage& st, unsigned lanes) {
     constexpr int64_t unit = 16;
     // Enough for the last strip to go on until the row sums have come through to it.
     const size_t units = lanes == 1 ? 2 : std::clamp<size_t>(rows / static_cast<size_t>(unit) + 1, 2, 16);
-    Workspace workspace(Borders::room(strips, rows) + open * BothTrack::room(st, unit, units), Workspace::Of::call);
-    const Borders borders(strips, rows, workspace);
+    const size_t lines = static_cast<size_t>(st.across.lines);
+    Workspace workspace(Borders::room(strips, rows, lines) + open * BothTrack::room(st, unit, units), Workspace::Of::call);
+    const Borders borders(strips, rows, lines, workspace);
     std::vector<std::unique_ptr<BothTrack>> tracks;
     while (tracks.size() < open) tracks.push_back(std::make_unique<BothTrack>(st, borders, unit, units, workspace));
     share(strips, std::move(tracks), lanes, 2 * unit, most_at_once);
@@ -761,7 +857,7 @@ void run_across(const Stage& st, unsigned lanes) {
             } while (!next.compare_exchange_weak(begin, end, std::memory_order_relaxed));
             for (uint64_t y = begin; y < end; y += block) {
                 const size_t n = static_cast<size_t>(std::min<uint64_t>(block, end - y));
-                double running[block_rows] = {};
+                double running[block_rows * most_interleaved] = {};
                 for (const Strip& strip : st.strips) {
                     uint8_t* out[block_rows];
                     for (size_t r = 0; r < n; ++r) {
@@ -778,12 +874,76 @@ void run_across(const Stage& st, unsigned lanes) {
     });
 }
 
+// Rows of few elements, transposed: their lines are the columns of a small image.
+void run_short_lines(const Stage& st, unsigned lanes) {
+    constexpr size_t block = 128;
+    const Axis& across = st.across;
+    const size_t columns = static_cast<size_t>(st.columns), lines = static_cast<size_t>(across.lines);
+    const uint64_t rows = static_cast<uint64_t>(st.rows);
+    const Kernels& kernels = kernels_of<Doubles>;
+    const double size = static_cast<double>(across.size);
+    std::atomic<uint64_t> next{0};
+    parallel::run_lanes(lanes, [&](unsigned) {
+        Workspace workspace((3 * columns + 2) * block);
+        double* const values = workspace.carve(columns * block);
+        double* const quotients = workspace.carve(columns * block);
+        double* const planes = workspace.carve((columns + 1) * block);  // the last one of constants
+        double* const sums = workspace.carve(block);
+        std::fill_n(planes + columns * block, block, across.pass->cval);
+        const auto plane = [&](int64_t position) {
+            const int64_t x = across.source(position);
+            return planes + (x < 0 ? columns : static_cast<size_t>(x)) * block;
+        };
+        for (;;) {
+            uint64_t begin = next.load(std::memory_order_relaxed), end = 0;
+            do {
+                if (begin >= rows) return;
+                end = std::min<uint64_t>(rows, begin + up(static_cast<int64_t>((rows - begin) / (2 * lanes) + 1), block));
+            } while (!next.compare_exchange_weak(begin, end, std::memory_order_relaxed));
+            for (uint64_t y = begin; y < end; y += block) {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(block, end - y));
+                const size_t count = static_cast<size_t>(up(static_cast<int64_t>(n), static_cast<int64_t>(block_columns)));
+                st.in.load(st.source + y * columns * st.in.size, values, n * columns);
+                transpose(values, columns, planes, block, n, columns);
+                for (size_t line = 0; line < lines; ++line) {
+                    // The first window in order, then what enters and leaves.
+                    std::fill_n(sums, count, 0.0);
+                    for (size_t j = 0; j < across.size; ++j) {
+                        const double* x = plane(static_cast<int64_t>(j * lines + line) - across.before);
+                        for (size_t c = 0; c < count; c += 2) vst1q_f64(sums + c, add(load(sums + c), load(x + c)));
+                    }
+                    kernels.divide(sums, quotients + line * block, count, size);
+                    for (size_t at = line + lines; at < columns;) {
+                        DownRows steps;
+                        void* out[most_down];
+                        for (; at < columns && steps.count < most_down; at += lines, ++steps.count) {
+                            steps.entering[steps.count] = plane(static_cast<int64_t>(at) + across.after);
+                            steps.leaving[steps.count] = plane(static_cast<int64_t>(at) - across.lines - across.before);
+                            out[steps.count] = quotients + at * block;
+                        }
+                        kernels.kept(sums, steps, out, count, size);
+                    }
+                }
+                transpose(quotients, block, values, columns, columns, n);
+                const size_t all = n * columns, whole = st.into.place ? all & ~size_t{7} : 0;
+                uint8_t* target = st.target + y * columns * st.out.size;
+                if (whole) st.into.place(values, target, whole);
+                if (whole < all) st.out.store(values + whole, target + whole * st.out.size, all - whole);
+            }
+        }
+    });
+}
+
 // ---- plans ---------------------------------------------------------------------
-bool across_pass(const Pass& pass) noexcept { return pass.inner == 1; }
+bool short_lines(const Pass& pass) noexcept { return along_rows(pass) && pass.length * pass.inner < short_row; }
 bool covers(const Pass& pass, bool converts) noexcept {
     if (pass.kind != SM_NDIMAGE_UNIFORM || !pass.size || !pass.length || !pass.outer || !pass.inner) return false;
-    // Opening the window should be a small part of a strip.
-    if (!across_pass(pass)) return pass.inner >= 8 && pass.length >= 12 && pass.size <= pass.length / 4;
+    if (short_lines(pass)) return true;
+    if (!along_rows(pass)) {
+        // Two or three lines take a lane as long together as one alone; that
+        // engine gives each a lane. Opening the window should be a small part of a strip.
+        return (pass.inner >= 4 || converts) && pass.length >= 12 && pass.size <= pass.length / 4;
+    }
     // One or two rows cannot keep the pipes busy: buffers only add to the work.
     return pass.length >= 8 && pass.size <= pass.length && (pass.outer > 2 || converts);
 }
@@ -794,10 +954,10 @@ bool cut_across(Stage& st, int64_t count) {
     const Axis& across = st.across;
     const int64_t columns = st.columns, block = static_cast<int64_t>(block_columns);
     // The first and the last strip make the columns outside the image from their own.
-    const int64_t least = static_cast<int64_t>(across.size) + across.after + 1 + block;
+    const int64_t least = across.reach + across.after + across.lines + block;
     count = std::clamp<int64_t>(count, 1, std::max<int64_t>(1, columns / least));
     if (across.pass->mode == SM_NDIMAGE_WRAP) count = 1;
-    if (across.size > most_across || columns > count * most_columns) return false;
+    if (across.reach > most_across || columns > count * most_columns) return false;
     const auto cut = [&](int64_t k) { return k == count ? columns : columns * k / count / block * block; };
     for (int64_t k = 0; k < count; ++k) {
         Strip strip;
@@ -805,14 +965,14 @@ bool cut_across(Stage& st, int64_t count) {
         strip.out1 = cut(k + 1);
         // From the window that ends left of the first output to the last output's;
         // in whole blocks where the image is wide enough.
-        strip.in0 = k ? (strip.out0 - 1 - across.before) / 4 * 4 : 0;
+        strip.in0 = k ? (strip.out0 - across.lines - across.before) / 4 * 4 : 0;
         strip.in1 = std::min(columns, strip.out1 + across.after);
         const int64_t width = up(strip.in1 - strip.in0, block);
         if (width <= columns) {
             strip.in0 = std::min(strip.in0, columns - width);
             strip.in1 = strip.in0 + width;
         }
-        strip.base = k ? strip.in0 : -up(across.before + 1, block);
+        strip.base = k ? strip.in0 : -up(across.before + across.lines, block);
         st.strips.push_back(strip);
     }
     return true;
@@ -820,7 +980,7 @@ bool cut_across(Stage& st, int64_t count) {
 
 // Sets up the stage of one pass, or of one down and one across. False when it is not covered.
 bool cut(Stage& st, const Pass& first, const Pass* second, bool converts, unsigned lanes) {
-    const Pass* down = across_pass(first) ? nullptr : &first;
+    const Pass* down = along_rows(first) ? nullptr : &first;
     const Pass* across = down ? second : &first;
     st.lanes = lanes;
     st.converts = converts;
@@ -850,7 +1010,8 @@ bool cut(Stage& st, const Pass& first, const Pass* second, bool converts, unsign
     if (!down) {
         st.rows = static_cast<int64_t>(across->outer);
         st.columns = st.across.length;
-        return cut_across(st, (st.columns + most_columns - 1) / most_columns);
+        st.short_lines = short_lines(*across);
+        return st.short_lines || cut_across(st, (st.columns + most_columns - 1) / most_columns);
     }
     if (st.across.length != st.columns) return false;
     // Strips wait for each other here, so all would wait for a lane that has to
@@ -858,7 +1019,7 @@ bool cut(Stage& st, const Pass& first, const Pass* second, bool converts, unsign
     if (lanes >= 8) --lanes;
     st.lanes = lanes;
     // Strips sum the columns around their borders twice.
-    if (st.across.size > 64) return false;
+    if (st.across.reach > 64) return false;
     if (st.sections >= uint64_t{2} * lanes) return cut_across(st, (st.columns + 255) / 256);
     // As many strips as lanes, or a multiple. Tall and narrow images have too
     // few of them for the lanes, and in low ones the row sums are too long a
@@ -877,8 +1038,8 @@ size_t plan(Stage& st, const array::Shape& shape, const std::vector<Pass>& passe
     const bool converts = !array::is_float(in_dtype) || !array::is_float(out_dtype);
     if (shape.elements < uint64_t{1} << (converts ? 14 : 16) || !covers(passes[first], converts)) return 0;
     const unsigned lanes = parallel::hardware_lanes();
-    if (first + 1 < passes.size() && !across_pass(passes[first]) && across_pass(passes[first + 1]) &&
-        covers(passes[first + 1], converts) && cut(st, passes[first], &passes[first + 1], converts, lanes))
+    if (first + 1 < passes.size() && !along_rows(passes[first]) && along_rows(passes[first + 1]) &&
+        !short_lines(passes[first + 1]) && covers(passes[first + 1], converts) && cut(st, passes[first], &passes[first + 1], converts, lanes))
         return 2;
     st = Stage();
     return cut(st, passes[first], nullptr, converts, lanes) ? 1 : 0;
@@ -906,7 +1067,8 @@ void run_stage(Stage& st, uint32_t in_dtype, uint32_t out_dtype, const void* inp
     st.values_pitch += static_cast<size_t>(up(st.across.after, block_columns)) + block_columns;
     if (st.values_pitch % 512 == 0) st.values_pitch += block_columns;
     const unsigned lanes = static_cast<unsigned>(std::clamp<uint64_t>(elements / min_elements_per_lane, 1, st.lanes));
-    if (st.has_down && st.has_across) run_both(st, lanes);
+    if (st.short_lines) run_short_lines(st, lanes);
+    else if (st.has_down && st.has_across) run_both(st, lanes);
     else if (st.has_down) run_down(st, lanes);
     else run_across(st, lanes);
 }
