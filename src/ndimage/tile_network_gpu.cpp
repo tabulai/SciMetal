@@ -346,6 +346,7 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
         }
         kernel->refusals.store(0, std::memory_order_relaxed);
         served_calls.fetch_add(1, std::memory_order_relaxed);
+        trace_mark("done");
         if (store != Store::Float32 || filter.out_dtype == SM_FLOAT32) return std::move(output);
         BufferPtr typed = array::allocate(context, elements * array::dtype_size(filter.out_dtype));
         array::ndimage_cast_from_float(reinterpret_cast<const float*>(read(output.get(), context).data), filter.out_dtype,
