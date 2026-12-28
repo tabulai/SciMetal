@@ -103,6 +103,8 @@ struct Tuning {
     uint32_t pad = UINT32_MAX;                 // elements added to every stride that can be padded; UINT32_MAX: the planner's
 };
 
+// Whether there are plans for the call. Cheap.
+bool covers(const Request& request);
 // Null when the call is not covered.
 std::shared_ptr<const Plan> build(const Request& request, const Limits& limits, const Tuning* tuning = nullptr);
 

@@ -190,20 +190,7 @@ public:
     Planner(const Request& request, const Limits& limits, const Tuning* tuning)
         : request_(request), tuning_(tuning), capacity_(static_cast<uint32_t>(limits.group_elements)) {}
 
-    std::shared_ptr<const Plan> build() {
-        if (!describe()) return nullptr;
-        choose();
-        if (!(best_cost_ < 1e300)) return nullptr;
-        lay_out(best_digits_);
-        schedule(best_band_);
-        return emit();
-    }
-
-private:
-    static constexpr int32_t no_band = -1;
-    int32_t columns_band() const { return static_cast<int32_t>(digits_.size()); } // bands over the H + 1 points of c2r rows
-
-    // The call in terms of axes: lengths_[i] complex points along axis i.
+    // The call in terms of axes. False when it is not covered.
     bool describe() {
         const Request& r = request_;
         real_ = r.transform != Transform::c2c;
@@ -226,6 +213,19 @@ private:
         if (points_ + 1 > max_points / rows_) return false;
         return true;
     }
+
+    std::shared_ptr<const Plan> build() {
+        if (!describe()) return nullptr;
+        choose();
+        if (!(best_cost_ < 1e300)) return nullptr;
+        lay_out(best_digits_);
+        schedule(best_band_);
+        return emit();
+    }
+
+private:
+    static constexpr int32_t no_band = -1;
+    int32_t columns_band() const { return static_cast<int32_t>(digits_.size()); } // bands over the H + 1 points of c2r rows
 
     uint32_t axis_count() const { return static_cast<uint32_t>(request_.outer.size()) + 1; }
     bool transformed(uint32_t axis) const {
@@ -912,6 +912,8 @@ std::vector<uint32_t> radices(uint32_t digit, uint32_t stages) {
     for (uint32_t i = 0; i < stage_count(digit); ++i) result.push_back((packed >> (5 * i) & 31u) + 1);
     return result;
 }
+
+bool covers(const Request& request) { return Planner(request, Limits{}, nullptr).describe(); }
 
 std::shared_ptr<const Plan> build(const Request& request, const Limits& limits, const Tuning* tuning) {
     return Planner(request, limits, tuning).build();
