@@ -6,7 +6,7 @@
 
 #include "../kernels/sm_kernels.h"
 
-// sm_ndimage_minmax_{f32,u8,i8,u16,i16,u32,i32}_{N}x{C}: sliding minimum and/or
+// sm_ndimage_minmax_{f32,u8,u16,u32}_{N}x{C}: sliding minimum and/or
 // maximum over size_y rows by size_x columns of a slices x height x width
 // view, both axes in one dispatch. The columns of a window can be `stride_x`
 // elements apart: the pixels of an image with interleaved channels.
@@ -30,9 +30,29 @@
 // Function constants: 0 which extremum, 1 combine step, 2 store in 64 bits
 // (float64 from f32, int64 and uint64 from i32 and u32), 3 whether positions
 // off the array read `cval`, 4 whether stride_x is not 1.
+//
+// sm_ndimage_minmax_blocks_{...}_{N}x{C}: the same for a minimum or a maximum over
+// tall windows, 2 * N < size_y <= (SM_NDIMAGE_TILES_BLOCKS(C) - groups_high) * N,
+// at a cost that hardly depends on size_y. The SIMD groups of a threadgroup
+// share the extrema of blocks of N rows through threadgroup memory. NaNs are
+// not handled.
+//
+// sm_ndimage_minmax_chain_{...}_{N}x{C}_{size_y}: an opening or closing, which
+// is one of these filters on the results of the opposite one, in a single
+// dispatch. The windows have the same size_x and size_y (the latter compiled
+// in) and may have different elements before them. NaNs are not handled. A tile
+// of the last column moves back onto the array, so the width must be at least
+// out_columns, 32 * C - 2 * (size_x - 1) * stride_x.
+//
+// Function constants 5: (chain) the tiles touch the first or last rows, else all
+// their rows exist; 6: (first kernels) there may be NaNs in the source, 7: size_y
+// is 1. Otherwise these need size_y >= N. 8: the integers are signed.
+#define SM_NDIMAGE_TILES_BLOCKS(C) ((C) == 1 ? 48 : 16) // per threadgroup
 #define SM_NDIMAGE_TILES_MIN 0u
 #define SM_NDIMAGE_TILES_MAX 1u
 #define SM_NDIMAGE_TILES_BOTH 2u
+#define SM_NDIMAGE_TILES_OPEN 3u  // the maximum of the minimum
+#define SM_NDIMAGE_TILES_CLOSE 4u // the minimum of the maximum
 
 // What is stored at each element, from the window's extremum v (or minimum lo
 // and maximum hi) and the operands a and b at that element. Integers wrap
@@ -59,10 +79,11 @@ struct SMNdimageTilesParams {
     sm_u32 stride_x;                  // elements between neighbours in a row window
     sm_u32 stride_reciprocal;         // 2^32 / stride_x rounded up: mulhi(u, .) is u / stride_x
     sm_u32 pixels;                    // width / stride_x
+    sm_u32 before_x2, before_y2;      // chains: window elements before the second filter's output
 };
 
 #ifndef __METAL_VERSION__
-static_assert(sizeof(SMNdimageTilesParams) == 80,
+static_assert(sizeof(SMNdimageTilesParams) == 88,
               "SMNdimageTilesParams layout changed: update minmax_tiles_kernels.h and the kernels together");
 #endif
 

@@ -98,18 +98,19 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
 // The loops below for input without infinities, at half their arithmetic: that
 // is what bounds loading while few enough lanes share the memory. Copies (or
 // narrows) and finds the largest magnitude, which NaNs do not count towards;
-// false if that is infinite, or if a signaling NaN hides it.
+// false if that is infinite. |v - 0| is |v|, and turns a signaling NaN, which
+// would wipe out the peak, into a quiet one.
 inline void load_block(const float* in, float* out, float32x4_t& peak, float32x4_t& with_nan) {
     const float32x4x2_t v = vld1q_f32_x2(in);
     vst1q_f32_x2(out, v);
-    const float32x4_t a = vabsq_f32(v.val[0]), b = vabsq_f32(v.val[1]);
+    const float32x4_t zero = vdupq_n_f32(0.0f), a = vabdq_f32(v.val[0], zero), b = vabdq_f32(v.val[1], zero);
     peak = vmaxnmq_f32(vmaxnmq_f32(peak, a), b);
     with_nan = vmaxq_f32(vmaxq_f32(with_nan, a), b);
 }
 inline void load_block(const double* in, float* out, float64x2_t& peak, float64x2_t& with_nan) {
     const float64x2x2_t v = vld1q_f64_x2(in);
     vst1q_f32(out, vcvt_high_f32_f64(vcvt_f32_f64(v.val[0]), v.val[1]));
-    const float64x2_t a = vabsq_f64(v.val[0]), b = vabsq_f64(v.val[1]);
+    const float64x2_t zero = vdupq_n_f64(0.0), a = vabdq_f64(v.val[0], zero), b = vabdq_f64(v.val[1], zero);
     peak = vmaxnmq_f64(vmaxnmq_f64(peak, a), b);
     with_nan = vmaxq_f64(vmaxq_f64(with_nan, a), b);
 }
@@ -806,7 +807,8 @@ BufferPtr load_single(sm_context* context, const sm_array& array, const Shape& s
 namespace {
 BufferPtr load_banded(sm_context* context, const sm_array& array, const Shape& shape, uint32_t src_dtype,
                       uint32_t single, ConvertReport* report, uint64_t rows, uint32_t bands,
-                      const std::function<void(const sm_buffer*, uint64_t)>& ready) {
+                      const std::function<void(const sm_buffer*, uint64_t)>& ready,
+                      std::atomic<bool>* nonfinite = nullptr) {
     constexpr uint32_t max_bands = 64;
     uint64_t bytes = 0;
     if (sm_checked_mul(shape.elements, dtype_size(single), &bytes) != SM_OK)
@@ -850,6 +852,7 @@ BufferPtr load_banded(sm_context* context, const sm_array& array, const Shape& s
             mine.has_nonfinite |= part.has_nonfinite;
             mine.max_finite = std::max(mine.max_finite, part.max_finite);
             mine.max_magnitude = std::max(mine.max_magnitude, part.max_magnitude);
+            if (nonfinite && part.has_nonfinite) nonfinite->store(true, std::memory_order_relaxed);
             if (left[band].fetch_sub(1, std::memory_order_acq_rel) != 1) continue;
             std::lock_guard lock(ready_mutex);
             uint32_t complete = announced;
@@ -880,9 +883,10 @@ BufferPtr load_banded(sm_context* context, const sm_array& array, const Shape& s
 
 BufferPtr load_single_banded(sm_context* context, const sm_array& array, const Shape& shape, ConvertReport* report,
                              bool raw_bool, uint64_t rows, uint32_t bands,
-                             const std::function<void(const sm_buffer*, uint64_t)>& ready) {
+                             const std::function<void(const sm_buffer*, uint64_t)>& ready,
+                             std::atomic<bool>* nonfinite) {
     return load_banded(context, array, shape, raw_bool && array.dtype == SM_BOOL ? uint32_t{SM_UINT8} : array.dtype,
-                       single_of(array.dtype), report, rows, bands, ready);
+                       single_of(array.dtype), report, rows, bands, ready, nonfinite);
 }
 
 BufferPtr load_integer_banded(sm_context* context, const sm_array& array, const Shape& shape, uint32_t dtype,

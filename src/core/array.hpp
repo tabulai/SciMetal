@@ -53,8 +53,11 @@ struct ConvertReport;
 // order, and ready(buffer, n) runs whenever the first n rows are complete, for
 // growing n up to `rows`. Calls come one at a time but on any lane, while the
 // other lanes go on converting, so `ready` should only encode and commit.
+// By the time it hears of a row, `nonfinite` is set if there was a NaN or an
+// infinity up to that row.
 BufferPtr load_single_banded(sm_context*, const sm_array&, const Shape&, ConvertReport*, bool raw_bool, uint64_t rows,
-                             uint32_t bands, const std::function<void(const sm_buffer*, uint64_t)>& ready);
+                             uint32_t bands, const std::function<void(const sm_buffer*, uint64_t)>& ready,
+                             std::atomic<bool>* nonfinite = nullptr);
 // The same for integers that stay integers: `dtype` is the array's own (SM_UINT8
 // for bool, copied as its bytes), or 32 bits for a 64-bit array, where
 // report->inexact_int tells that some value did not fit.
