@@ -133,20 +133,17 @@ private:
     }
 };
 
-// SM_RANK_NETWORK=0 turns the route off; =2 always waits for the compilation
-// and takes arrays of any size, for tests and measurements.
+// SCIMETAL_RANK_NETWORKS=0 turns the route off; =2 always waits for the
+// compilation and takes arrays of any size, for tests and measurements.
 int network_setting() {
     static const int setting = [] {
-        const char* text = std::getenv("SM_RANK_NETWORK");
+        const char* text = std::getenv("SCIMETAL_RANK_NETWORKS");
         return text && *text ? std::atoi(text) : 1;
     }();
     return setting;
 }
 
-uint32_t band_setting() {
-    static const uint32_t bands = [] { const char* v = std::getenv("SM_BANDS"); return v ? static_cast<uint32_t>(std::atoi(v)) : 4u; }();
-    return bands;
-}
+std::atomic<uint64_t> served_calls{0};
 
 // Describes the filter as a job; false when no network can serve it.
 bool describe(const NetworkFilter& filter, Job& job, ExtendedLayout& layout, std::string& key) {
@@ -212,10 +209,8 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
     std::string key;
     // Kernels index with 32 bits, and the margins of a thin array can be many times its size.
     if (!describe(filter, job, layout, key) || layout.elements() > INT32_MAX ||
-        static_cast<uint64_t>(layout.elements()) > 2 * elements + (1 << 16)) {
-        trace_mark("no:describe");
+        static_cast<uint64_t>(layout.elements()) > 2 * elements + (1 << 16))
         return {};
-    }
     const Value value = job.value;
     const Store store = job.store;
     // The general kernels need about 0.04 ns for each element and tap. Only a
@@ -224,11 +219,11 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
     if (patience < std::chrono::milliseconds(50)) patience = {};
     if (setting == 2) patience = std::chrono::minutes(1);
     const auto kernel = Compiler::instance().find(key, std::move(job), patience);
-    if (!kernel || !kernel->worth_trying()) { trace_mark("no:kernel"); return {}; }
+    if (!kernel || !kernel->worth_trying()) return {};
     Params params{};
     for (int d = 0; d < 3; ++d) {
         const uint32_t length = static_cast<uint32_t>(layout.dims[d]), tile = kernel->tile[d];
-        if (length < tile) { trace_mark("no:small"); return {}; }
+        if (length < tile) return {};
         params.dims[d] = length;
         params.tiles[d] = (length + tile - 1) / tile;
         params.last[d] = static_cast<int32_t>(length - tile);
@@ -249,7 +244,7 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
     // the rest is still being loaded.
     const int slow = layout.dims[0] > 1 ? 0 : 1;
     const uint32_t tile_rows = params.tiles[slow], tile = kernel->tile[slow], reach = kernel->box[slow];
-    const uint32_t bands = elements >= (uint64_t{1} << 22) && tile_rows >= 64 ? band_setting() : 1;
+    const uint32_t bands = elements >= (uint64_t{1} << 22) && tile_rows >= 64 ? 4 : 1;
     std::vector<std::unique_ptr<gpu::Batch>> batches;
     uint32_t done = 0;
     const auto ready = [&](int64_t loaded, bool negative_zero) {
@@ -290,11 +285,11 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
     batches.clear(); // waits
     const bool served = ordinary && *reinterpret_cast<const uint32_t*>(read(mixed.get(), context).data) == 0;
     if (!served) {
-        trace_mark(ordinary ? "no:zeros" : "no:values");
         kernel->refusals.fetch_add(1, std::memory_order_relaxed);
         return {};
     }
     kernel->refusals.store(0, std::memory_order_relaxed);
+    served_calls.fetch_add(1, std::memory_order_relaxed);
     if (store == Store::Float32 && filter.out_dtype != SM_FLOAT32) {
         BufferPtr typed = array::allocate(context, elements * array::dtype_size(filter.out_dtype));
         array::ndimage_cast_from_float(reinterpret_cast<const float*>(read(output.get(), context).data), filter.out_dtype,
@@ -304,5 +299,7 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
     trace_mark("done");
     return output;
 }
+
+uint64_t network_calls_served() noexcept { return served_calls.load(std::memory_order_relaxed); }
 
 } // namespace sm::detail::ndimage

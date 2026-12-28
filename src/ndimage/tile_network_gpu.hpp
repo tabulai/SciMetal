@@ -22,5 +22,7 @@ struct NetworkFilter {
 // serve the calls until it is done, unless one would take them so long that
 // waiting pays.
 BufferPtr run_gpu_network(sm_context*, const NetworkFilter&, const sm_array& input);
+// How many calls networks have served in this process, for tests.
+uint64_t network_calls_served() noexcept;
 
 } // namespace sm::detail::ndimage
