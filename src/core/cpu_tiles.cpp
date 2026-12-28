@@ -1,0 +1,95 @@
+#include "cpu_tiles.hpp"
+
+namespace sm::detail::cpu {
+
+ArenaPool& ArenaPool::shared() {
+    static ArenaPool* pool = new ArenaPool;  // lanes may outlive static destruction
+    return *pool;
+}
+
+Arena ArenaPool::take(size_t doubles) {
+    Arena arena;
+    {
+        // The smallest that is large enough; of equals the one used last. If none
+        // is, the largest makes room for a new one.
+        std::lock_guard lock(mutex_);
+        size_t best = idle_.size();
+        for (size_t i = idle_.size(); i-- > 0;) {
+            if (best == idle_.size()) {
+                best = i;
+                continue;
+            }
+            const size_t held = idle_[i].capacity, chosen = idle_[best].capacity;
+            if (chosen < doubles ? held > chosen : held >= doubles && held < chosen) best = i;
+        }
+        if (best < idle_.size()) {
+            arena = std::move(idle_[best]);
+            idle_.erase(idle_.begin() + static_cast<ptrdiff_t>(best));
+        }
+    }
+    if (arena.capacity < doubles) {
+        arena = {};
+        void* p = nullptr;
+        const size_t bytes = (doubles * sizeof(double) + 16383) & ~size_t{16383};
+        if (posix_memalign(&p, 16384, bytes) != 0) throw std::bad_alloc();
+        std::memset(p, 0, bytes);
+        arena.memory.reset(static_cast<double*>(p));
+        arena.capacity = bytes / sizeof(double);
+    }
+    return arena;
+}
+
+void ArenaPool::give(Arena arena) noexcept {
+    if (arena.capacity * sizeof(double) > largest_kept_workspace) return;
+    std::lock_guard lock(mutex_);
+    if (idle_.size() < parallel::max_lanes) idle_.push_back(std::move(arena));
+}
+
+Schedule::Schedule(const Grid& grid, unsigned lanes)
+    : grid_(grid), total_(grid.rows * grid.sections), lanes_(lanes) {
+    constexpr uint64_t least_elements = 16384;
+    const uint64_t columns = static_cast<uint64_t>(std::max<int64_t>(grid.columns, 1));
+    if (lanes > 1 && grid.overlap == 0 && grid.tiles >= 4 * size_t{lanes}) {
+        // Tiles alone: no row is read twice.
+        const uint64_t wanted = std::max<uint64_t>(1, (uint64_t{8} * lanes + grid.sections - 1) / grid.sections);
+        piece_rows_ = grid.rows;
+        split_ = std::min<uint64_t>(grid.tiles, std::max<uint64_t>(wanted, 1));
+        pieces_ = grid.sections * split_;
+        return;
+    }
+    least_ = std::max<uint64_t>(static_cast<uint64_t>(tune("LF_MIN_RUN", 32)), least_elements / columns);
+    piece_rows_ = std::max<uint64_t>(static_cast<uint64_t>(tune("LF_PIECE_ROWS", 32)), least_elements / columns);
+    split_ = std::min<uint64_t>(static_cast<uint64_t>(tune("LF_PIECES", 8)), grid.tiles);
+    if (grid.overlap) split_ = std::min<uint64_t>(split_, static_cast<uint64_t>(grid.columns / (4 * grid.overlap) + 1));
+    uint64_t rows = lanes > 1 ? total_ * static_cast<uint64_t>(tune("LF_PIECE_SHARE", 6)) / 100 : 0;
+    rows -= rows % piece_rows_;
+    runs_end_ = total_ - rows;
+    pieces_ = rows / piece_rows_ * split_;
+}
+
+bool Schedule::run(Block& block) noexcept {
+    uint64_t begin = next_row_.load(std::memory_order_relaxed), end = 0;
+    do {
+        if (begin >= runs_end_) return false;
+        const uint64_t left = runs_end_ - begin;
+        uint64_t size = lanes_ == 1 ? total_ : left * 100 / (static_cast<uint64_t>(guide_) * lanes_);
+        size = std::max(least_, size + (size & 1));
+        end = left < size + least_ / 2 ? runs_end_ : begin + size;
+        const uint64_t section_end = begin - begin % grid_.rows + grid_.rows;
+        if (end > section_end) end = std::max(section_end, end - end % grid_.rows);
+    } while (!next_row_.compare_exchange_weak(begin, end, std::memory_order_relaxed));
+    block = {begin, end, 0, grid_.tiles};
+    return true;
+}
+
+bool Schedule::piece(Block& block) noexcept {
+    if (next_piece_.load(std::memory_order_relaxed) >= pieces_) return false;
+    const uint64_t i = next_piece_.fetch_add(1, std::memory_order_relaxed);
+    if (i >= pieces_) return false;
+    const uint64_t begin = runs_end_ + i / split_ * piece_rows_, part = i % split_;
+    block = {begin, begin + piece_rows_, static_cast<size_t>(grid_.tiles * part / split_),
+             static_cast<size_t>(grid_.tiles * (part + 1) / split_)};
+    return true;
+}
+
+} // namespace sm::detail::cpu

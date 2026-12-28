@@ -12,11 +12,11 @@ namespace sm::detail::ndimage {
 // matches filters_cpu.cpp's StoreOp.
 enum class Combine : uint32_t { write, add, square, square_add, square_sqrt, square_add_sqrt, sub, xor_op };
 
-// Runs the passes from `input` (in_dtype) into `output` (out_dtype); `scratch` is
-// null or a second array of the output's size, needed when fused_stages() > 1.
-// Returns false, having written nothing, when the engine does not cover the plan.
-// 0: not covered; otherwise the number of trips over the array.
+// The number of trips over the array that correlation passes take; 0 when the
+// engine does not cover them.
 size_t fused_stages(const array::Shape&, const std::vector<Pass>& passes);
+// Runs the passes from `input` (in_dtype) into `output` (out_dtype). `scratch`
+// is a second array of the output's size, needed for more than one trip.
 void run_fused(const array::Shape&, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype,
                const void* input, void* output, void* scratch);
 
@@ -25,6 +25,11 @@ void run_fused(const array::Shape&, const std::vector<Pass>& passes, uint32_t in
 bool run_fused_chains(const array::Shape&, const std::vector<std::vector<Pass>>& chains,
                       const std::vector<Combine>& combine, uint32_t in_dtype, uint32_t out_dtype, const void* input,
                       void* output);
+
+// The same for uniform passes (filters_cpu_uniform.cpp).
+size_t uniform_stages(const array::Shape&, const std::vector<Pass>& passes);
+void run_uniform(const array::Shape&, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype,
+                 const void* input, void* output, void* scratch);
 
 // filters_cpu.cpp: target[i] = combine(target[i], cast(values[i])) in any dtype.
 void store_combined(uint32_t dtype, Combine combine, const double* values, void* target, size_t count);

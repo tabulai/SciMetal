@@ -13,16 +13,11 @@
 // of a tile plus the across window's reach to its right, and the last columns
 // of every row are carried into the next tile, so no column is computed twice.
 #include "filters_cpu_fused.hpp"
+#include "filters_cpu_kernels.hpp"
 #include "filters_cpu_rows.hpp"
-#include "sm/detail/parallel.hpp"
+#include "core/cpu_tiles.hpp"
 
 #include <algorithm>
-#include <atomic>
-#include <cstdio>
-#include <cstdlib>
-#include <time.h>
-#include <memory>
-#include <mutex>
 #include <vector>
 
 #pragma STDC FP_CONTRACT OFF
@@ -31,12 +26,9 @@ namespace sm::detail::ndimage {
 #if defined(__aarch64__) && defined(__ARM_NEON)
 namespace {
 using namespace kernels;
-using rows::RowOps;
-
-int tune(const char* name, int fallback) {
-    const char* v = std::getenv(name);
-    return v ? std::atoi(v) : fallback;
-}
+using cpu::prefetch;
+using cpu::RowOps;
+using cpu::tune;
 
 // ---- kernels by weights and destination -------------------------------------
 using OneRow = void (*)(const Taps&, const double* const*, size_t, void*, size_t) noexcept;
@@ -127,70 +119,15 @@ struct Stage {
     size_t ring_rows = 0, pitch = 0;
     int64_t max_run = 0;
     int64_t prefetch_rows = 0;
+    int kind = tune("LF_PF_KIND", 2), line_kind = tune("LF_LINE_KIND", 2), line_copy = tune("LF_LINE_COPY", 0);
+    int64_t line_ahead = static_cast<int64_t>(tune("LF_LINE_PF", 1)) << 10, line_segment = tune("LF_SEGMENT", 512);
 };
 
 constexpr int64_t up8(int64_t n) noexcept { return (n + 7) & ~int64_t{7}; }
 
-SM_INLINE void prefetch(const uint8_t* p, size_t bytes) noexcept {
-    static const int level = tune("LF_PL", 2);
-    if (level == 1) for (size_t offset = 0; offset < bytes; offset += 128) __builtin_prefetch(p + offset, 0, 3);
-    else for (size_t offset = 0; offset < bytes; offset += 128) __builtin_prefetch(p + offset, 0, 2);
-}
-
-// ---- lane workspace ---------------------------------------------------------
-struct FreeDeleter {
-    void operator()(void* p) const noexcept { std::free(p); }
-};
-struct Arena {
-    std::unique_ptr<double, FreeDeleter> memory;
-    size_t capacity = 0;
-};
-// Kept between calls: fresh memory costs a page fault per 16 KiB.
-class ArenaPool {
-public:
-    Arena take(size_t doubles) {
-        Arena arena;
-        {
-            std::lock_guard lock(mutex_);
-            if (!idle_.empty()) {
-                arena = std::move(idle_.back());
-                idle_.pop_back();
-            }
-        }
-        if (arena.capacity < doubles) {
-            arena = {};
-            void* p = nullptr;
-            const size_t bytes = (doubles * sizeof(double) + 16383) & ~size_t{16383};
-            if (posix_memalign(&p, 16384, bytes) != 0) throw std::bad_alloc();
-            std::memset(p, 0, bytes);
-            arena.memory.reset(static_cast<double*>(p));
-            arena.capacity = bytes / sizeof(double);
-        }
-        return arena;
-    }
-    void give(Arena arena) noexcept {
-        if (arena.capacity > largest_kept) return;
-        std::lock_guard lock(mutex_);
-        if (idle_.size() < parallel::max_lanes) idle_.push_back(std::move(arena));
-    }
-    ArenaPool() { idle_.reserve(parallel::max_lanes); }
-
-private:
-    static constexpr size_t largest_kept = size_t{1} << 17;  // 1 MiB
-    std::mutex mutex_;
-    std::vector<Arena> idle_;
-};
-ArenaPool& arenas() {
-    static ArenaPool* pool = new ArenaPool;  // lanes may outlive static destruction
-    return *pool;
-}
-
 class Lane {
 public:
     explicit Lane(const Stage& stage);
-    ~Lane() { arenas().give(std::move(arena_)); }
-    Lane(const Lane&) = delete;
-    Lane& operator=(const Lane&) = delete;
     // Rows [y0, y1) of a section, tiles [k0, k1).
     void run(uint64_t section, int64_t y0, int64_t y1, size_t k0, size_t k1) {
         const uint64_t offset = st_.layout.offset(section);
@@ -253,7 +190,7 @@ private:
     double* values(size_t chain, size_t row) const noexcept { return values_ + (2 * chain + row) * values_pitch_; }
 
     const Stage& st_;
-    Arena arena_;
+    std::unique_ptr<cpu::Workspace> workspace_;
     const uint8_t* source_ = nullptr;
     uint8_t* target_ = nullptr;
     double* ring_ = nullptr;
@@ -277,21 +214,18 @@ Lane::Lane(const Stage& stage) : st_(stage) {
     const size_t ring = st_.ring_rows * st_.pitch;
     const size_t values = 2 * chains * values_pitch_;
     const size_t between = 2 * chains * between_pitch_;
-    size_t total = ring + 2 * st_.ring_rows + values + between + between_pitch_ + 64;
-    for (const Chain& chain : st_.chains) total += static_cast<size_t>(chain.keep * st_.max_run);
-    arena_ = arenas().take(total);
-    double* p = arena_.memory.get();
-    const auto carve = [&](size_t doubles) {
-        double* block = p;
-        p += doubles;
-        return block;
-    };
-    ring_ = carve(ring);
-    values_ = carve(values);
-    between_ = carve(between);
-    line_ = carve(between_pitch_);
-    for (const Chain& chain : st_.chains) carry_.push_back(carve(static_cast<size_t>(chain.keep * st_.max_run)));
-    table_ = reinterpret_cast<const double**>(carve(2 * st_.ring_rows));
+    using cpu::Workspace;
+    size_t total = Workspace::room(ring) + Workspace::room(values) + Workspace::room(between) +
+                   Workspace::room(between_pitch_) + Workspace::room(2 * st_.ring_rows);
+    for (const Chain& chain : st_.chains) total += Workspace::room(static_cast<size_t>(chain.keep * st_.max_run));
+    workspace_ = std::make_unique<Workspace>(total);
+    ring_ = workspace_->carve(ring);
+    values_ = workspace_->carve(values);
+    between_ = workspace_->carve(between);
+    line_ = workspace_->carve(between_pitch_);
+    for (const Chain& chain : st_.chains)
+        carry_.push_back(workspace_->carve(static_cast<size_t>(chain.keep * st_.max_run)));
+    table_ = reinterpret_cast<const double**>(workspace_->carve(2 * st_.ring_rows));
     for (size_t i = 0; i < 2 * st_.ring_rows; ++i) table_[i] = ring_ + i % st_.ring_rows * st_.pitch;
 }
 
@@ -417,7 +351,7 @@ void Lane::down_then_across(int64_t y0, int64_t y1, size_t k0, size_t k1) {
             const uint8_t* row = source_row(y);
             if (y + st_.prefetch_rows < down.length && ahead < ahead_end)
                 prefetch(source_row(y + st_.prefetch_rows) + static_cast<size_t>(ahead) * st_.in.size,
-                         static_cast<size_t>(ahead_end - ahead) * st_.in.size);
+                         static_cast<size_t>(ahead_end - ahead) * st_.in.size, st_.kind);
             if (partly) {
                 if (fresh_begin) load_columns(row, lo, lo + static_cast<int64_t>(fresh_begin), slot);
                 if (fresh_end < width) load_columns(row, lo + static_cast<int64_t>(fresh_end), p1, slot + fresh_end);
@@ -501,7 +435,7 @@ void Lane::ring_then_down(int64_t y0, int64_t y1, size_t k0, size_t k1) {
             }
             const uint8_t* row = source_row(y);
             if (y + st_.prefetch_rows < down.length)
-                prefetch(source_row(y + st_.prefetch_rows) + start, width * st_.in.size);
+                prefetch(source_row(y + st_.prefetch_rows) + start, width * st_.in.size, st_.kind);
             if (chain.has_across) across_row(chain, row, o0, o1, slot);
             else if (!partly) st_.in.load(row + start, slot, width);
             else if (fresh_end < width)
@@ -525,7 +459,7 @@ void Lane::across_only(int64_t y0, int64_t y1) {
     const int64_t inner_begin = std::min(columns, up8(before));
     const int64_t inner_end =
         columns - after > inner_begin ? inner_begin + ((columns - after - inner_begin) & ~int64_t{7}) : inner_begin;
-    const int64_t segment = tune("LF_SEGMENT", 512), ahead = static_cast<int64_t>(tune("LF_LINE_PF", 16)) << 10;
+    const int64_t segment = st_.line_segment, ahead = st_.line_ahead;
     const uint8_t* const source_end = source_row(st_.layout.rows);
     for (int64_t y = y0; y < y1; ++y) {
         const uint8_t* row = source_row(y);
@@ -543,7 +477,11 @@ void Lane::across_only(int64_t y0, int64_t y1) {
         for (int64_t from = inner_begin; from < inner_end; from += segment) {
             const int64_t to = std::min(inner_end, from + segment);
             const uint8_t* next = row + static_cast<size_t>(from) * sizeof(double) + ahead;
-            if (ahead && next + (to - from) * 8 < source_end) prefetch(next, static_cast<size_t>(to - from) * sizeof(double));
+            if (ahead && next + (to - from) * 8 < source_end) prefetch(next, static_cast<size_t>(to - from) * sizeof(double), st_.line_kind);
+            if (st_.line_copy) {
+                extended(from, to);
+                continue;
+            }
             last_line(chain, reinterpret_cast<const double*>(row) + (from - before), target_at(y, from), to - from, 0, 0);
             finish(target_at(y, from), to - from, 0);
         }
@@ -589,106 +527,14 @@ Chain chain_of(const Pass* passes, size_t count) {
     return chain;
 }
 
-// Hands out the rows of a stage. A run reads the rows around it once more, so
-// runs start large and shrink with what is left, and the last rows are cut into
-// pieces: few rows by some of the tiles. With helpers (lanes that may land on
-// efficiency cores) every lane starts with a piece; one that turns out slow
-// stays with pieces, and stops when the others would finish the rest sooner.
-class Schedule {
-public:
-    struct Run {
-        uint64_t begin = 0, end = 0;  // rows, counted through the sections
-        size_t k0 = 0, k1 = 0;        // tiles
-    };
-    struct Pace {
-        uint64_t since = 0, load = 0;  // the run in hand: when it began, rows x tiles
-        double cost = 0.0;             // nanoseconds per row and tile
-    };
-    const uint64_t section_rows;
-    const size_t tiles;
-
-    Schedule(uint64_t rows, uint64_t sections, size_t tile_count, int64_t columns, int64_t keep, unsigned lanes,
-             unsigned helpers)
-        : section_rows(rows), tiles(tile_count), total_(rows * sections), lanes_(lanes), helpers_(helpers) {
-        const uint64_t least_elements = 16384;
-        least_ = std::max<uint64_t>(static_cast<uint64_t>(tune("LF_MIN_RUN", 32)),
-                                    least_elements / static_cast<uint64_t>(columns));
-        piece_rows_ = std::max<uint64_t>(static_cast<uint64_t>(tune("LF_PIECE_ROWS", 32)),
-                                         least_elements / static_cast<uint64_t>(columns));
-        split_ = std::min<uint64_t>({static_cast<uint64_t>(tune("LF_PIECES", 8)), tiles,
-                                     static_cast<uint64_t>(columns / (4 * keep) + 1)});
-        uint64_t pieces = lanes > 1 ? total_ * static_cast<uint64_t>(tune("LF_PIECE_SHARE", helpers ? 15 : 6)) / 100 : 0;
-        pieces -= pieces % piece_rows_;
-        runs_end_ = total_ - pieces;
-        piece_count_ = pieces / piece_rows_ * split_;
-    }
-
-    bool next(Pace& pace, Run& run) noexcept {
-        bool slow = false;
-        const uint64_t now = helpers_ ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-        if (helpers_ && pace.load) {
-            pace.cost = static_cast<double>(now - pace.since) / static_cast<double>(pace.load);
-            double best = best_.load(std::memory_order_relaxed);
-            while (pace.cost < best && !best_.compare_exchange_weak(best, pace.cost, std::memory_order_relaxed)) {}
-            slow = pace.cost > 1.6 * best_.load(std::memory_order_relaxed);
-        }
-        const bool found = (helpers_ && !pace.load ? piece(run) || rows(run) : !slow ? rows(run) || piece(run)
-                                                                       : worthwhile(pace.cost) && piece(run));
-        pace.since = now;
-        pace.load = (run.end - run.begin) * (run.k1 - run.k0);
-        return found;
-    }
-
-private:
-    bool rows(Run& run) noexcept {
-        uint64_t begin = next_row_.load(std::memory_order_relaxed), end = 0;
-        do {
-            if (begin >= runs_end_) return false;
-            const uint64_t left = runs_end_ - begin;
-            uint64_t size = lanes_ == 1 ? total_ : left * 100 / (static_cast<uint64_t>(guide_) * lanes_);
-            size = std::max(least_, size + (size & 1));
-            end = left < size + least_ / 2 ? runs_end_ : begin + size;
-            const uint64_t section_end = begin - begin % section_rows + section_rows;
-            if (end > section_end) end = std::max(section_end, end - end % section_rows);
-        } while (!next_row_.compare_exchange_weak(begin, end, std::memory_order_relaxed));
-        run = {begin, end, 0, tiles};
-        return true;
-    }
-    bool piece(Run& run) noexcept {
-        if (next_piece_.load(std::memory_order_relaxed) >= piece_count_) return false;
-        const uint64_t i = next_piece_.fetch_add(1, std::memory_order_relaxed);
-        if (i >= piece_count_) return false;
-        const uint64_t begin = runs_end_ + i / split_ * piece_rows_, part = i % split_;
-        run = {begin, begin + piece_rows_, static_cast<size_t>(tiles * part / split_),
-               static_cast<size_t>(tiles * (part + 1) / split_)};
-        return true;
-    }
-    // A slow lane's next piece should end before the others run out of work.
-    bool worthwhile(double cost) const noexcept {
-        const uint64_t row = std::min(next_row_.load(std::memory_order_relaxed), runs_end_);
-        const uint64_t taken = std::min(next_piece_.load(std::memory_order_relaxed), piece_count_);
-        const double piece_load = static_cast<double>(piece_rows_ * tiles) / static_cast<double>(split_);
-        const double left = static_cast<double>((runs_end_ - row) * tiles) +
-                            static_cast<double>(piece_count_ - taken) * piece_load;
-        return left * best_.load(std::memory_order_relaxed) / lanes_ > piece_load * cost;
-    }
-
-    const uint64_t total_;
-    const unsigned lanes_, helpers_;
-    const int guide_ = tune("LF_GUIDE", 105);
-    uint64_t least_ = 0, piece_rows_ = 0, split_ = 1, runs_end_ = 0, piece_count_ = 0;
-    std::atomic<uint64_t> next_row_{0}, next_piece_{0};
-    std::atomic<double> best_{1e300};
-};
-
 void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector<Combine> combine, uint32_t in_dtype,
                uint32_t out_dtype, const void* input, void* output) {
     Stage st;
     st.chains = std::move(chains);
     st.combine = std::move(combine);
     st.out_dtype = out_dtype;
-    st.in = rows::ops_of(in_dtype);
-    st.out = rows::ops_of(out_dtype);
+    st.in = cpu::ops_of(in_dtype);
+    st.out = cpu::ops_of(out_dtype);
     st.source = static_cast<const uint8_t*>(input);
     st.target = static_cast<uint8_t*>(output);
     st.doubles_in = in_dtype == SM_FLOAT64;
@@ -755,44 +601,31 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
     st.pitch = static_cast<size_t>(up8(st.widest + (overlap ? st.before + st.after : 0)) + 8);
     st.prefetch_rows = std::clamp<int64_t>((static_cast<int64_t>(tune("LF_PREFETCH_KB", 8)) << 10) / (st.widest * static_cast<int64_t>(st.in.size)), 2, 32);
 
-    st.max_run = tune("LF_MAX_RUN", static_cast<int>(std::clamp<int64_t>((int64_t{1} << 16) / keep, 64, 1024)));
+    // Rows handled in one go: the carries of so many rows should stay in the L2 cache.
+    st.max_run = overlap ? tune("LF_MAX_RUN", static_cast<int>(std::clamp<int64_t>((int64_t{1} << 16) / keep, 64, 1024)))
+                         : layout.rows;
 
     uint64_t work = 0;
     if (sm_checked_mul(shape.elements, work_per_element, &work) != SM_OK) work = UINT64_MAX;
     const unsigned lanes = static_cast<unsigned>(std::clamp<uint64_t>(
         work / min_work_per_lane, 1, static_cast<uint64_t>(tune("LF_LANES", static_cast<int>(parallel::hardware_lanes())))));
-    const unsigned helpers = lanes == parallel::hardware_lanes() && work > (uint64_t{1} << tune("LF_HELP_WORK", 28))
-        ? static_cast<unsigned>(tune("LF_HELPERS", 0)) : 0;
-    Schedule schedule(static_cast<uint64_t>(layout.rows), layout.sections, st.cuts.size() - 1, layout.columns, keep,
-                      lanes, helpers);
-    static const bool times = std::getenv("LF_TIMES") != nullptr;
-    static uint64_t stamp[64][4];
-    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    struct Report {
-        unsigned lanes; uint64_t t0; bool on;
-        ~Report() {
-            if (!on) return;
-            const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            std::fprintf(stderr, "stage %.3f ms:", (t1 - t0) * 1e-6);
-            for (unsigned i = 0; i < lanes; ++i) std::fprintf(stderr, " [%.2f-%.2f %llu %llu]", (stamp[i][0] - t0) * 1e-6, (stamp[i][1] - t0) * 1e-6, stamp[i][2], stamp[i][3]);
-            std::fprintf(stderr, "\n");
-        }
-    } report{lanes + helpers, t0, times};
-    parallel::run_lanes(lanes + helpers, [&](unsigned index) {
-        struct Mark { unsigned i; uint64_t rows = 0, runs = 0; Mark(unsigned k) : i(k) { stamp[i][0] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
-                      ~Mark() { stamp[i][1] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); stamp[i][2] = rows; stamp[i][3] = runs; } } mark(index);
+    cpu::Grid grid;
+    grid.sections = layout.sections;
+    grid.rows = static_cast<uint64_t>(layout.rows);
+    grid.tiles = st.cuts.size() - 1;
+    grid.columns = layout.columns;
+    grid.overlap = overlap ? keep : 0;
+    cpu::Schedule schedule(grid, lanes);
+    parallel::run_lanes(lanes, [&](unsigned) {
         Lane lane(st);
-        Schedule::Pace pace;
-        for (Schedule::Run run; schedule.next(pace, run);) {
-            for (uint64_t begin = run.begin; begin < run.end;) {
-                const uint64_t row = begin % schedule.section_rows;
-                const uint64_t end = std::min({row + (run.end - begin), schedule.section_rows,
-                                               row + static_cast<uint64_t>(st.max_run)});
-                lane.run(begin / schedule.section_rows, static_cast<int64_t>(row), static_cast<int64_t>(end), run.k0,
-                         run.k1);
+        for (cpu::Schedule::Block block; schedule.next(block);) {
+            for (uint64_t begin = block.begin; begin < block.end;) {
+                const uint64_t row = begin % grid.rows;
+                const uint64_t end =
+                    std::min({row + (block.end - begin), grid.rows, row + static_cast<uint64_t>(st.max_run)});
+                lane.run(begin / grid.rows, static_cast<int64_t>(row), static_cast<int64_t>(end), block.k0, block.k1);
                 begin += end - row;
             }
-            mark.rows += (run.end - run.begin) * (run.k1 - run.k0) / schedule.tiles; ++mark.runs;
         }
     });
 }

@@ -70,6 +70,48 @@ struct TapTable {
 
 TapTable build_taps(const StencilSpec& spec);
 
+// The element extension position `position` of a line repeats, or -1 for the constant.
+inline int64_t extend(int64_t position, int64_t length, uint32_t mode) noexcept {
+    if (position >= 0 && position < length) return position;
+    switch (mode) {
+    case Nearest:
+        return position < 0 ? 0 : length - 1;
+    case Wrap: {
+        if (position >= -length && position < 0) return position + length;
+        if (position >= length && position < 2 * length) return position - length;
+        const int64_t m = position % length;
+        return m < 0 ? m + length : m;
+    }
+    case Reflect: {
+        if (position >= -length && position < 0) return -1 - position;
+        if (position >= length && position < 2 * length) return 2 * length - 1 - position;
+        const int64_t period = 2 * length;
+        int64_t m = position % period;
+        if (m < 0) m += period;
+        return m < length ? m : period - 1 - m;
+    }
+    case Mirror: {
+        if (length == 1) return 0;
+        if (position > -length && position < 0) return -position;
+        if (position >= length && position <= 2 * length - 2) return 2 * length - 2 - position;
+        const int64_t period = 2 * length - 2;
+        int64_t m = position % period;
+        if (m < 0) m += period;
+        return m < length ? m : period - m;
+    }
+    default:
+        return -1;
+    }
+}
+
+// Vectorized engine for real data that keeps a block of sums in registers over
+// all taps (dense_correlate_blocks.cpp). Same results as the general engine;
+// false, with nothing written, when it leaves the case to that engine.
+bool run_blocks(const StencilSpec& spec, const TapTable& taps, const void* input, void* output);
+// The FIR order of run_scipy_fir. Every lane calls enter_lane first. Throws
+// SM_ENOTSUP when a result is not finite.
+bool run_fir_blocks(const StencilSpec& spec, const void* input, void* output, bool correlate, void (*enter_lane)());
+
 // CPU engine: threaded across P-cores, vectorized across innermost axis.
 BufferPtr run_cpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps, const void* input);
 
