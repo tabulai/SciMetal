@@ -994,8 +994,30 @@ void test_fft_and_oa_gpu() {
         CHECK(sm_signal_fftconvolve(ctx, &a1, &a2, &opts, &r, &out, nullptr) == SM_ENOTSUP);
         r = route_opts(SM_EXECUTION_CPU, SM_PRECISION_FAST);
         CHECK(sm_signal_fftconvolve(ctx, &a1, &a2, &opts, &r, &out, nullptr) == SM_ENOTSUP);
-        r = route_opts(SM_EXECUTION_AUTO, SM_PRECISION_FAST);
+        r = route_opts(SM_EXECUTION_AUTO, SM_PRECISION_STRICT);
         CHECK(sm_signal_fftconvolve(ctx, &a1, &a2, &opts, &r, &out, nullptr) == SM_ENOTSUP);
+        // Below the crossover the CPU engine does not take one real and one complex input...
+        r = route_opts(SM_EXECUTION_AUTO, SM_PRECISION_FAST);
+        const auto b3 = pack(d2, SM_COMPLEX128);
+        const sm_array a3 = describe({17}, SM_COMPLEX128, b3.data());
+        CHECK(sm_signal_fftconvolve(ctx, &a1, &a3, &opts, &r, &out, nullptr) == SM_ENOTSUP);
+        // ... but others, in double precision and without the GPU.
+        {
+            std::vector<uint64_t> ref_shape;
+            const auto ref = ref_conv(d1, {64}, d2, {17}, SM_SIGNAL_FULL, false, SM_SIGNAL_BOUNDARY_FILL,
+                                      {0, 0}, SM_SIGNAL_CENTER_ND, {}, ref_shape);
+            const auto before = exec_info();
+            sm_route_info info = new_info();
+            CHECK(sm_signal_fftconvolve(ctx, &a1, &a2, &opts, &r, &out, &info) == SM_OK);
+            CHECK(info.engine == SM_EXECUTION_CPU);
+            CHECK(info.compute_dtype == SM_FLOAT64);
+            CHECK(exec_info().gpu_command_buffers == before.gpu_command_buffers);
+            const auto got = unpack(out);
+            sm_buffer_release(out.buffer);
+            out = {};
+            CHECK(got.size() == ref.size());
+            CHECK(max_abs_diff(got, ref) <= 1e-14 * std::max(1.0, max_norm(ref)));
+        }
 
         // Magnitude > 2^96
         std::vector<double> huge(64, 1e30);

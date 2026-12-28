@@ -19,7 +19,9 @@ struct ReadView { const uint8_t* data; uint64_t size; };
 // `device_zero` and `device_unfilled` defer initialization to a GPU blit
 // command encoder when first consumed by a GPU batch (or materialize on CPU
 // if read/mutated on the host before any GPU batch claims them).
-enum class Fill { zero, unfilled, device_zero, device_unfilled };
+// `scratch` is `unfilled` without zeroed padding, for storage that never leaves
+// the library: reusing a larger cached buffer would otherwise clear its tail.
+enum class Fill { zero, unfilled, device_zero, device_unfilled, scratch };
 
 class Reservation {
 public:

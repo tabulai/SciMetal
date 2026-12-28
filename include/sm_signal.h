@@ -24,14 +24,21 @@ extern "C" {
  *   precision or whose gain exceeds single-precision range are re-routed to the
  *   CPU engine under SM_EXECUTION_AUTO (recording the reason in sm_route_info)
  *   or return SM_ENOTSUP under SM_EXECUTION_GPU.
- * - FFT / Overlap-Add GPU: GPU-only (single precision). In one command buffer
+ * - FFT / Overlap-Add GPU: single precision. In one command buffer
  *   per call, pads/chunks inputs, runs forward FFTs, multiplies spectra, runs
  *   inverse FFT, and overlap-adds / crops / widens to the promoted output
  *   dtype. Error is O(u * max|output|) (typically ~1e-6 * max|output| or
  *   ~1e-6 * ||in1||_2 * ||in2||_2); entries much smaller than max|output| can
- *   be dominated by u * max|output|. Double-precision calls under
- *   SM_PRECISION_STRICT, SM_EXECUTION_CPU, builds without Metal, calls below
- *   the GPU crossover, or double-precision inputs whose magnitudes fall outside
+ *   be dominated by u * max|output|. Outside strict precision, finite inputs
+ *   that are both real or both complex, along one or two axes, take fused
+ *   kernels with fewer passes over memory and a smaller error.
+ * - FFT CPU: takes such calls under SM_EXECUTION_AUTO without strict precision
+ *   if it expects to finish before the GPU, and reports SM_EXECUTION_CPU. Calls
+ *   below the GPU crossover are computed in input precision, others in input
+ *   or single precision (see compute_dtype).
+ * - Double-precision FFT calls under SM_PRECISION_STRICT, any FFT call under
+ *   SM_EXECUTION_CPU, builds without Metal, calls below the GPU crossover that
+ *   the CPU engine does not take, or double-precision inputs whose magnitudes fall outside
  *   [2^-100, 2^96] or whose product peak1 * peak2 * overlap_elems > 2^124
  *   return SM_ENOTSUP so callers fall through to SciPy (threaded via
  *   scipy.fft.set_workers).

@@ -377,6 +377,7 @@ uint64_t initialize(uint8_t* host, uint64_t logical, uint64_t capacity, sm::deta
         return capacity;
     }
     if (poison && logical) std::memset(host, 0xa5, static_cast<size_t>(logical));
+    if (fill == sm::detail::Fill::scratch) return 0;
     std::memset(host + logical, 0, static_cast<size_t>(capacity - logical));
     return capacity - logical;
 }
