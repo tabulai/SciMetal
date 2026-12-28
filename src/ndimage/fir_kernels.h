@@ -32,6 +32,7 @@
 // Two filters have the same length and origin and are even or odd.
 
 // Weights a kernel may load but not use, before and after each filter's own.
+// The first one after them is not a weight but what the sums start from: 0.0 or -0.0.
 #define SM_FIR_WEIGHT_PADDING 4u
 // Samples a kernel may load but not use on either side of a window.
 #define SM_FIR_SAMPLE_PADDING 3u

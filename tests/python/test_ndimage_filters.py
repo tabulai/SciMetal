@@ -10,9 +10,9 @@ CPU engine (strict precision; any policy on a forced-CPU device; small arrays):
     SciPy's order, including which multiply-adds its binary fuses. Against a
     SciPy build that fuses differently the results differ by an ulp or two.
 
-GPU engine (fast and refined precision above the routing threshold, or a
-forced-GPU device): float32 arithmetic, so the agreement is bounded relative
-to the data scale. With u = 2^-24 and, for pass i, K_i taps and S_i = sum|weights|,
+Single precision (fast and refined precision above the routing threshold, on the
+GPU, the performance cores or both; or a forced-GPU device): float32 arithmetic,
+so the agreement is bounded relative to the data scale. With u = 2^-24 and, for pass i, K_i taps and S_i = sum|weights|,
 a bound m on the magnitude of the data and a bound e on its error are carried
 through the passes:
 
@@ -487,9 +487,12 @@ def single_precision_calls(ndim):
     return calls
 
 
-@pytest.mark.parametrize("shape", [(700, 1500), (90, 110, 130)])
-@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.uint8, np.int16])
-def test_cores_and_gpu_agree_bit_for_bit(gpu, shape, dtype):
+@pytest.mark.parametrize("dtype, output, shape", [
+    (np.float64, None, (700, 1500)), (np.float32, None, (700, 1500)), (np.float32, np.float64, (700, 1500)),
+    (np.uint8, np.float32, (700, 1500)), (np.int16, np.float64, (700, 1500)),
+    (np.uint8, None, (1700, 2100)), (np.int16, None, (1700, 2100)),
+    (np.float64, None, (90, 110, 130)), (np.float32, None, (90, 110, 130)), (np.uint8, np.float32, (90, 110, 130))])
+def test_cores_and_gpu_agree_bit_for_bit(gpu, dtype, output, shape):
     """Under 'auto' any split of the rows between the performance cores and the GPU must give what the
     GPU gives alone: the split depends on the machine's state, the result may not."""
     rng = np.random.default_rng(21)
@@ -502,13 +505,13 @@ def test_cores_and_gpu_agree_bit_for_bit(gpu, shape, dtype):
     for name, args, kwargs in single_precision_calls(len(shape)):
         for mode, cval in (("reflect", 0.0), ("constant", 0.0), ("constant", 1.5), ("wrap", 0.0)):
             with scimetal.precision("fast"), np.errstate(all="ignore"):
-                ours = getattr(mn, name)(a, *args, mode=mode, cval=cval, **kwargs)
+                ours = getattr(mn, name)(a, *args, mode=mode, cval=cval, output=output, **kwargs)
                 route = scimetal.last_route()
                 if route.compute_dtype != "float32":
                     continue  # too little work: still double precision
                 on_cores += route.engine == "cpu"
                 with scimetal.device("gpu"):
-                    alone = getattr(mn, name)(a, *args, mode=mode, cval=cval, **kwargs)
+                    alone = getattr(mn, name)(a, *args, mode=mode, cval=cval, output=output, **kwargs)
                     assert scimetal.last_route().engine == "gpu"
             context = f"{name} {args} {kwargs} {mode} {cval}"
             np.testing.assert_array_equal(ours, alone, err_msg=context)  # NaN equals NaN here
@@ -516,6 +519,18 @@ def test_cores_and_gpu_agree_bit_for_bit(gpu, shape, dtype):
                 finite = ~np.isnan(ours)
                 assert np.array_equal(np.signbit(ours[finite]), np.signbit(alone[finite])), context
     assert on_cores  # else this compared the GPU with itself
+
+
+def test_mid_sized_integer_images_keep_scipys_integers(gpu):
+    """SciPy truncates integer results after every pass, single precision only after the last: below
+    the GPU's own crossover the performance cores must not take such a call over."""
+    a = np.random.default_rng(25).integers(0, 256, (1024, 1024)).astype(np.uint8)
+    for name, args in (("gaussian_filter", (2.0,)), ("uniform_filter", (5,)), ("gaussian_gradient_magnitude", (1.0,))):
+        with scimetal.precision("fast"):
+            assert_identical(getattr(mn, name)(a, *args), getattr(sn, name)(a, *args), name)
+            assert scimetal.last_route().compute_dtype == "float64"
+            getattr(mn, name)(a, *args, output=np.float32)
+            assert scimetal.last_route().compute_dtype == "float32"
 
 
 def test_one_sided_windows_on_large_arrays(gpu):
@@ -562,6 +577,55 @@ def test_3d_gaussian_laplace_with_a_constant_border(gpu):
             ours = mn.gaussian_laplace(a, 1.2, mode="constant", cval=cval)
             assert scimetal.last_route().engine == "gpu"
         assert np.abs(ours - exact).max() <= 1e-6 * max(1.0, abs(cval)) * 4
+
+
+def test_uniform_filters_return_no_negative_zeros(gpu):
+    """SciPy's uniform filters add to a 0.0, so that a window of negative zeros gives 0.0."""
+    rng = np.random.default_rng(26)
+    for shape in ((40, 70), (900, 1300)):
+        for a in (np.full(shape, -0.0, np.float32), np.where(rng.random(shape) < 0.9, -0.0, 0.0)):
+            for size in (4, 5):
+                for device in ("auto", "gpu"):
+                    with scimetal.precision("fast"), scimetal.device(device):
+                        ours = mn.uniform_filter(a, size)
+                    assert not ours.any() and not np.signbit(ours).any(), (shape, a.dtype, size, device)
+
+
+def test_mid_sized_arrays_keep_scipys_nan(gpu):
+    """A uniform filter's running sum carries NaN and infinities to the end of the line, and a weight
+    that vanishes in single precision turns an infinity into NaN. Arrays too small for the GPU alone
+    keep SciPy's answer, which they had before the performance cores took them over."""
+    a = np.random.default_rng(27).standard_normal((1024, 1024))
+    for name, args, kwargs in (("uniform_filter", (5,), {}), ("gaussian_filter", (1.0,), {"truncate": 14.0})):
+        for bad in (np.nan, np.inf):
+            b = a.copy()
+            b[300, 400] = bad
+            with scimetal.precision("fast"), np.errstate(all="ignore"):
+                getattr(mn, name)(a, *args, **kwargs)
+                assert scimetal.last_route().compute_dtype == "float32"
+                assert_identical(getattr(mn, name)(b, *args, **kwargs), getattr(sn, name)(b, *args, **kwargs), name)
+                assert scimetal.last_route().compute_dtype == "float64" and "NaN" in scimetal.last_route().reason
+
+
+def test_small_values_keep_their_digits(gpu):
+    """Products below 2^-126 vanish in float32, and so do squares of anything below 2^-63: under 'auto'
+    an array of nothing else is computed in double precision."""
+    rng = np.random.default_rng(28)
+    for shape in ((1100, 1100), (130, 150, 170)):
+        a = rng.standard_normal(shape)
+        for name, args in (("gaussian_filter", (2.0,)), ("uniform_filter", (5,)), ("sobel", ()), ("laplace", ()),
+                           ("gaussian_laplace", (2.0,)), ("gaussian_gradient_magnitude", (2.0,))):
+            routes = []
+            for exponent in (0, -10, -13, -16, -20, -28, -31, -34, -37):
+                b = a * 10.0 ** exponent
+                with scimetal.precision("strict"):
+                    exact = getattr(mn, name)(b, *args)
+                with scimetal.precision("fast"):
+                    ours = getattr(mn, name)(b, *args)
+                routes.append(scimetal.last_route().compute_dtype)
+                peak = max(np.abs(b).max(), np.abs(exact).max())
+                assert np.abs(ours - exact).max() <= 5e-7 * peak, (name, shape, exponent, routes[-1])
+            assert routes[:2] == ["float32"] * 2 and routes[-1] == "float64", (name, routes)
 
 
 def test_long_uniform_windows_stay_on_the_cpu(gpu):

@@ -110,11 +110,12 @@ BufferPtr run_cpu_composite(sm_context*, const CompositePlan&, const void* input
 // (SM_EXECUTION_GPU), throws SM_ENOTSUP. A caller that passes `engine` allows
 // the performance cores to take part of the work, or all of it, still in single
 // precision (filters_cpu_fir.hpp): it is set to SM_EXECUTION_CPU if the GPU had
-// no part in the result.
+// no part in the result. `finite_only` refuses NaN and infinities as well.
 bool gpu_supports(const Plan&) noexcept;
 bool gpu_supports_composite(const CompositePlan&) noexcept;
 BufferPtr run_gpu(sm_context*, const Plan&, const sm_array& input, bool allow_cpu_fallback,
-                  std::string& overflow_reason, bool dense_safe = false, uint32_t* engine = nullptr);
+                  std::string& overflow_reason, bool dense_safe = false, uint32_t* engine = nullptr,
+                  bool finite_only = false);
 BufferPtr run_gpu_composite(sm_context*, const CompositePlan&, const sm_array& input, bool allow_cpu_fallback,
-                            std::string& overflow_reason, uint32_t* engine = nullptr);
+                            std::string& overflow_reason, uint32_t* engine = nullptr, bool finite_only = false);
 } // namespace sm::detail::ndimage

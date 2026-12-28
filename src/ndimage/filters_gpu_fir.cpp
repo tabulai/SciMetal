@@ -24,7 +24,8 @@
 namespace sm::detail::ndimage {
 using namespace fir;
 namespace {
-constexpr uint64_t row_step = 32; // bands start at multiples of this: whole blocks for every kernel
+constexpr uint64_t block_rows = 8; // that a thread of the column kernel computes
+constexpr uint64_t row_step = 32;  // bands start at multiples of this: whole groups of threads
 
 // Rows a large power of two apart share a few address translation entries, and
 // a window reads one sample from each: at 1 MiB apart a pass takes 5 times as
@@ -90,7 +91,7 @@ public:
             source_row_ += row_gap;
         source_ = array::allocate(context, rows.count * source_row_ * sizeof(float));
         source_data_ = reinterpret_cast<float*>(mutable_data(source_.get()));
-        result_ = array::allocate(context, (share ? rows.count : limit) * rows.elements * (wide_ ? sizeof(double) : sizeof(float)));
+        result_ = array::allocate(context, (share ? rows.count : roomy(limit)) * rows.elements * (wide_ ? sizeof(double) : sizeof(float)));
         result_data_ = mutable_data(result_.get());
     }
 
@@ -126,7 +127,7 @@ public:
                 if (temporary.buffer) continue;
                 temporary.whole = i < program_.pivot;
                 const uint64_t count = !temporary.whole ? band_rows_ : wraps() ? rows_.count : loads();
-                temporary.buffer = array::allocate(context_, count * rows_.elements * sizeof(float));
+                temporary.buffer = array::allocate(context_, roomy(count) * rows_.elements * sizeof(float));
             }
     }
 
@@ -163,6 +164,14 @@ public:
 
 private:
     static uint64_t round_up(uint64_t rows) noexcept { return (rows + row_step - 1) / row_step * row_step; }
+    // Room for so many rows, as a half, a quarter, ... of the array. The buffer
+    // cache would lend a buffer up to 1.5 times too large and clear the rest of
+    // it, every time; the division of the rows moves a little with every call.
+    uint64_t roomy(uint64_t rows) const noexcept {
+        uint64_t room = rows_.count;
+        while (room > row_step && (room + 1) / 2 >= rows) room = (room + 1) / 2;
+        return room;
+    }
 
     void load_weights() {
         std::vector<const Pass*> filters;
@@ -179,6 +188,7 @@ private:
         uint64_t at = SM_FIR_WEIGHT_PADDING;
         for (const Pass* pass : filters) {
             for (uint64_t j = 0; j < pass->size; ++j) all[at + j] = weight(*pass, j);
+            all[at + pass->size] = sum_start(*pass);
             offsets_.push_back({pass, static_cast<uint32_t>(at)});
             at += pass->size + 2 * SM_FIR_WEIGHT_PADDING;
         }
@@ -326,7 +336,7 @@ private:
 // Costs are in picoseconds per element, fitted to calls on an M1 Ultra (16
 // performance cores, 64 GPU cores).
 struct Balance {
-    static constexpr double lead_ns = 600e3;   // what the GPU loses over the cores on starting and reporting
+    static constexpr double lead_ns = 700e3;   // what the GPU loses over the cores on starting and reporting
     static constexpr double margin_ns = 50e3;  // a division has to gain more than this
 
     // The GPU's clock follows its load, and other machines have other GPUs:
@@ -342,10 +352,12 @@ struct Balance {
         pace().store(before + (now - before) * 0.25f, std::memory_order_relaxed);
     }
     static double gpu_cost(const Program& program) {
+        // Moving the samples takes as long as nine taps.
+        const auto of = [](const Pass* filter) { return 12.0 + 0.95 * std::max(9.0, static_cast<double>(filter->size)); };
         double cost = 0.0;
         for (const Stage& stage : program.stages) {
-            cost += 12.0 + 0.95 * static_cast<double>(stage.f->size);
-            if (stage.g) cost += 12.0 + 0.95 * static_cast<double>(stage.g->size);
+            cost += of(stage.f);
+            if (stage.g) cost += of(stage.g);
         }
         return cost;
     }
@@ -396,7 +408,10 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
         const double load = load_cost * slower;
         const double part = Balance::gpu_part(static_cast<double>(elements), load, filter->cost() * slower,
                                               Balance::gpu_cost(program));
-        if (part < 1.0) limit = separable ? static_cast<uint64_t>(part * static_cast<double>(rows.count)) / row_step * row_step : 0;
+        if (part < 1.0) {
+            const auto blocks = static_cast<uint64_t>(part * static_cast<double>(rows.count) / block_rows + 0.5);
+            limit = separable ? std::min(rows.count, blocks * block_rows) : 0;
+        }
         if (limit && limit < rows.count && !filter->skip(limit * rows.elements)) limit = 0;
         if (limit == rows.count) filter.reset();
     }

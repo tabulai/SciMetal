@@ -218,9 +218,18 @@ std::string check_parameters_range(const Plan& plan) {
     return check_passes_parameters_range(plan.passes);
 }
 
+// A product below 2^-126 is lost in float32, a square of anything below 2^-63.
+// Next to values of ordinary size nobody misses them. But where not even the
+// largest result (times taps) could reach these bounds, they would cost more than
+// single precision's own rounding does, and SM_EXECUTION_AUTO keeps the CPU.
+constexpr double least_result = 0x1p-100, least_norm = 0x1p-40;
+constexpr const char* too_small = "values too small for the digits of single precision; re-routed to CPU";
+
+// out_least: the smallest bound of a pass's results, by the taps they sum.
 std::string check_chain_gain_range(const std::vector<Pass>& passes, const array::ConvertReport& report,
-                                   bool input_is_double, double& out_m, double& out_e) {
+                                   bool input_is_double, double& out_m, double& out_e, double& out_least) {
     constexpr double u = 0x1p-24;
+    out_least = INFINITY;
     double m = std::fabs(static_cast<double>(static_cast<float>(report.max_finite)));
     double e = u * m;
     for (const Pass& pass : passes) {
@@ -264,6 +273,7 @@ std::string check_chain_gain_range(const std::vector<Pass>& passes, const array:
         }
         e = gain * e + static_cast<double>(pass.size + 3) * u * gain * m;
         m *= gain;
+        if (m > 0.0) out_least = std::min(out_least, m / static_cast<double>(pass.size));
         if (!std::isfinite(m + e) || m + e >= float32_overflow_threshold) {
             return input_is_double
                        ? "float64 filter gain overflowed float32; re-routed to CPU"
@@ -275,19 +285,22 @@ std::string check_chain_gain_range(const std::vector<Pass>& passes, const array:
     return {};
 }
 
-std::string check_gain_range(const Plan& plan, const array::ConvertReport& report, bool input_is_double) {
-    double m = 0.0, e = 0.0;
-    return check_chain_gain_range(plan.passes, report, input_is_double, m, e);
+std::string check_gain_range(const Plan& plan, const array::ConvertReport& report, bool input_is_double, bool automatic) {
+    double m = 0.0, e = 0.0, least = 0.0;
+    std::string error = check_chain_gain_range(plan.passes, report, input_is_double, m, e, least);
+    if (error.empty() && automatic && least < least_result) error = too_small;
+    return error;
 }
 
 std::string check_composite_gain_range(const CompositePlan& plan, const array::ConvertReport& report,
-                                       bool input_is_double) {
+                                       bool input_is_double, bool automatic) {
     constexpr double u = 0x1p-24;
     const size_t k_count = plan.chains.size();
     double sum_m = 0.0, sum_e = 0.0, sq_sum = 0.0;
     for (size_t k = 0; k < k_count; ++k) {
-        double mk = 0.0, ek = 0.0;
-        std::string err = check_chain_gain_range(plan.chains[k], report, input_is_double, mk, ek);
+        double mk = 0.0, ek = 0.0, least = 0.0;
+        std::string err = check_chain_gain_range(plan.chains[k], report, input_is_double, mk, ek, least);
+        if (err.empty() && automatic && least < least_result) err = too_small;
         if (!err.empty()) return err;
         sum_m += mk;
         sum_e += ek;
@@ -324,13 +337,14 @@ std::string check_composite_gain_range(const CompositePlan& plan, const array::C
                        ? "float64 composite gradient square sum overflowed float32; re-routed to CPU"
                        : "mixed-precision composite gradient square sum overflowed float32; re-routed to CPU";
         }
+        if (automatic && sum_m > 0.0 && std::sqrt(sq_sum) < least_norm) return too_small;
     }
     return {};
 }
 } // namespace
 
 BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, bool allow_cpu_fallback,
-                  std::string& overflow_reason, bool dense_safe, uint32_t* engine) {
+                  std::string& overflow_reason, bool dense_safe, uint32_t* engine, bool finite_only) {
     static std::atomic<uint32_t> capacities[2][3] = {};
     trace_mark("enter");
     overflow_reason = check_parameters_range(plan);
@@ -349,7 +363,9 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
         const auto check = [&](const array::ConvertReport& report) -> std::string {
             const char* error = report.filter_input_range_error();
             bad_input = error != nullptr;
-            return error ? error : check_gain_range(plan, report, input_is_double);
+            if (!error && finite_only && report.has_nonfinite)
+                return "NaN and infinities do not spread like in double precision; re-routed to CPU";
+            return error ? error : check_gain_range(plan, report, input_is_double, allow_cpu_fallback);
         };
         BufferPtr result = run_gpu_fir(context, plan, input, check, overflow_reason, dense_safe, engine);
         if (settled_by_fir(result, overflow_reason, bad_input, allow_cpu_fallback)) return result;
@@ -464,7 +480,7 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
     // The values decide last whether single precision can carry this call. By
     // then the GPU may be at work on it: a refused result is dropped.
     if (const char* error = report.filter_input_range_error()) overflow_reason = error;
-    else overflow_reason = check_gain_range(plan, report, input_is_double);
+    else overflow_reason = check_gain_range(plan, report, input_is_double, allow_cpu_fallback);
     if (!overflow_reason.empty()) {
         batches.clear(); // waits
         if (!allow_cpu_fallback) {
@@ -496,7 +512,7 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
 }
 
 BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, const sm_array& input,
-                            bool allow_cpu_fallback, std::string& overflow_reason, uint32_t* engine) {
+                            bool allow_cpu_fallback, std::string& overflow_reason, uint32_t* engine, bool finite_only) {
     static std::atomic<uint32_t> capacities[2][3] = {};
     for (const auto& chain : plan.chains) {
         overflow_reason = check_passes_parameters_range(chain);
@@ -515,7 +531,9 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
         const auto check = [&](const array::ConvertReport& report) -> std::string {
             const char* error = report.filter_input_range_error();
             bad_input = error != nullptr;
-            return error ? error : check_composite_gain_range(plan, report, input_is_double);
+            if (!error && finite_only && report.has_nonfinite)
+                return "NaN and infinities do not spread like in double precision; re-routed to CPU";
+            return error ? error : check_composite_gain_range(plan, report, input_is_double, allow_cpu_fallback);
         };
         BufferPtr result = run_gpu_fir(context, plan, input, check, overflow_reason, engine);
         if (settled_by_fir(result, overflow_reason, bad_input, allow_cpu_fallback)) return result;
@@ -530,7 +548,7 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
         overflow_reason = error;
         return BufferPtr{};
     }
-    overflow_reason = check_composite_gain_range(plan, report, input_is_double);
+    overflow_reason = check_composite_gain_range(plan, report, input_is_double, allow_cpu_fallback);
     if (!overflow_reason.empty()) {
         single_in.reset();
         if (!allow_cpu_fallback) {

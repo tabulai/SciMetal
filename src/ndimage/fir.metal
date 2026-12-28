@@ -130,13 +130,14 @@ template <uint M, uint D, uint COUNT> struct Raise {
 };
 template <uint M, uint D> struct Raise<M, D, 0> { static void run(thread Reg<M>&) {} };
 
+// The first tap: samples times weight, added to what the sums start from.
 template <uint K, uint I> struct Scale {
-    static void run(thread Reg<K>& r, float w) {
-        Scale<K, I - 1>::run(r, w);
-        At<I - 1, K>::set(r, At<I - 1, K>::get(r) * w);
+    static void run(thread Reg<K>& r, float w, float start) {
+        Scale<K, I - 1>::run(r, w, start);
+        At<I - 1, K>::set(r, fma(At<I - 1, K>::get(r), w, start));
     }
 };
-template <uint K> struct Scale<K, 0> { static void run(thread Reg<K>&, float) {} };
+template <uint K> struct Scale<K, 0> { static void run(thread Reg<K>&, float, float) {} };
 
 inline float fold(uint kind, float below, float above) {
     return kind == SM_NDIMAGE_SYMMETRY_EVEN ? below + above : below - above;
@@ -315,7 +316,7 @@ void fir(constant SMNdimageFirParams& p, Buffers at, ulong line, int position, u
         from.inside = first >= 0 && first + int(K) + rounded <= n;
         device const float* s = from.start + long(first) * step;
         load<ROWS, 0, K>(sums, from, s + long(taps - 1) * step, first + taps - 1);
-        Scale<K, K>::run(sums, w[taps - 1]);
+        Scale<K, K>::run(sums, w[taps - 1], w[taps]);
         Reg<K + D - 1> window;
         load<ROWS, 0, K - 1>(window, from, s, first);
         s += long(K - 1) * step;
@@ -344,9 +345,9 @@ void fir(constant SMNdimageFirParams& p, Buffers at, ulong line, int position, u
     if (fir_two) {
         if (fir_two_sources) load<ROWS, 0, K>(sums2, from2, t, centre);
         else sums2 = sums;
-        Scale<K, K>::run(sums2, w2[radius]);
+        Scale<K, K>::run(sums2, w2[radius], w2[taps]);
     }
-    Scale<K, K>::run(sums, w[radius]);
+    Scale<K, K>::run(sums, w[radius], w[taps]);
     // below holds the samples from `reach` steps before the outputs upwards, above
     // those up to `reach` steps behind them; both close in on the outputs.
     int reach = rounded;

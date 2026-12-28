@@ -47,4 +47,8 @@ uint32_t kind_of(const Pass* pass) noexcept; // SM_NDIMAGE_SYMMETRY_*
 inline float weight(const Pass& pass, uint64_t tap) noexcept {
     return static_cast<float>(pass.kind == SM_NDIMAGE_UNIFORM ? 1.0 / static_cast<double>(pass.size) : pass.weights[tap]);
 }
+// What a sum starts from, kept behind the filter's weights. SciPy's uniform
+// filters add to a 0.0 and never return -0.0; a correlation begins with its
+// first product, which adding -0.0 leaves as it is.
+inline float sum_start(const Pass& pass) noexcept { return pass.kind == SM_NDIMAGE_UNIFORM ? 0.0f : -0.0f; }
 } // namespace sm::detail::ndimage::fir

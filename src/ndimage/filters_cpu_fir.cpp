@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <arm_neon.h>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -26,10 +27,11 @@ constexpr size_t down_block = 16;
 template <uint32_t KIND, class Out>
 inline void down_two(const float* const* in, const float* w, size_t taps, size_t x, Out* out0, Out* out1) {
     F4 s0[4], s1[4], below[2][4], above[2][4];
+    const F4 start = vdupq_n_f32(w[taps]);
     if constexpr (KIND == SM_NDIMAGE_SYMMETRY_NONE) {
         SM_UNROLL for (size_t i = 0; i < 4; ++i) {
-            s0[i] = vmulq_n_f32(vld1q_f32(in[taps - 1] + x + 4 * i), w[taps - 1]);
-            s1[i] = vmulq_n_f32(vld1q_f32(in[taps] + x + 4 * i), w[taps - 1]);
+            s0[i] = vfmaq_n_f32(start, vld1q_f32(in[taps - 1] + x + 4 * i), w[taps - 1]);
+            s1[i] = vfmaq_n_f32(start, vld1q_f32(in[taps] + x + 4 * i), w[taps - 1]);
             below[0][i] = vld1q_f32(in[0] + x + 4 * i);
         }
         const auto step = [&](size_t j, F4* b0, F4* b1) __attribute__((always_inline)) {
@@ -47,8 +49,8 @@ inline void down_two(const float* const* in, const float* w, size_t taps, size_t
     } else {
         const size_t radius = taps / 2, last = taps - 1;
         SM_UNROLL for (size_t i = 0; i < 4; ++i) {
-            s0[i] = vmulq_n_f32(vld1q_f32(in[radius] + x + 4 * i), w[radius]);
-            s1[i] = vmulq_n_f32(vld1q_f32(in[radius + 1] + x + 4 * i), w[radius]);
+            s0[i] = vfmaq_n_f32(start, vld1q_f32(in[radius] + x + 4 * i), w[radius]);
+            s1[i] = vfmaq_n_f32(start, vld1q_f32(in[radius + 1] + x + 4 * i), w[radius]);
             below[0][i] = vld1q_f32(in[0] + x + 4 * i);
             above[0][i] = vld1q_f32(in[taps] + x + 4 * i);
         }
@@ -87,15 +89,16 @@ void down(const float* const* in, const float* w, size_t taps, size_t first, siz
 constexpr size_t across_block = 32;
 template <uint32_t KIND, class Out> inline void across_one(const float* in, const float* w, size_t taps, Out* out) {
     F4 s[8];
+    const F4 start = vdupq_n_f32(w[taps]);
     if constexpr (KIND == SM_NDIMAGE_SYMMETRY_NONE) {
-        SM_UNROLL for (size_t i = 0; i < 8; ++i) s[i] = vmulq_n_f32(vld1q_f32(in + taps - 1 + 4 * i), w[taps - 1]);
+        SM_UNROLL for (size_t i = 0; i < 8; ++i) s[i] = vfmaq_n_f32(start, vld1q_f32(in + taps - 1 + 4 * i), w[taps - 1]);
         for (size_t j = 0; j + 1 < taps; ++j) {
             const F4 wj = vdupq_n_f32(w[j]);
             SM_UNROLL for (size_t i = 0; i < 8; ++i) s[i] = vfmaq_f32(s[i], vld1q_f32(in + j + 4 * i), wj);
         }
     } else {
         const size_t radius = taps / 2;
-        SM_UNROLL for (size_t i = 0; i < 8; ++i) s[i] = vmulq_n_f32(vld1q_f32(in + radius + 4 * i), w[radius]);
+        SM_UNROLL for (size_t i = 0; i < 8; ++i) s[i] = vfmaq_n_f32(start, vld1q_f32(in + radius + 4 * i), w[radius]);
         for (size_t j = 0; j < radius; ++j) {
             const float *const below = in + j, *const above = in + taps - 1 - j;
             const F4 wj = vdupq_n_f32(w[j]);
@@ -161,9 +164,9 @@ private:
 struct Filter {
     const Pass* pass = nullptr;
     uint32_t kind = SM_NDIMAGE_SYMMETRY_NONE;
-    std::vector<float> weights;
+    std::vector<float> weights; // and what the sums start from
     Filter() = default;
-    explicit Filter(const Pass* p) : pass(p), kind(kind_of(p)), weights(p->size) {
+    explicit Filter(const Pass* p) : pass(p), kind(kind_of(p)), weights(p->size + 1, sum_start(*p)) {
         for (uint64_t j = 0; j < p->size; ++j) weights[j] = weight(*p, j);
     }
     explicit operator bool() const noexcept { return pass; }
@@ -507,7 +510,7 @@ double LaneFilter::cost() const {
     const auto taps = [](const Filter& filter) { return static_cast<double>(filter.pass->size); };
     double cost = t.input->dtype == SM_FLOAT64 ? 27.0 : 12.0;
     if (t.mid) { // slabs that overlap, and too many of their rows for the L1 cache
-        cost = (cost + 38.0 + 2.6 * taps(t.down)) * static_cast<double>(t.lines) / static_cast<double>(t.group);
+        cost = (cost + 60.0 + 3.2 * taps(t.down)) * static_cast<double>(t.lines) / static_cast<double>(t.group);
         cost += 13.0 + 1.9 * taps(t.mid);
     } else {
         for (const Filter* filter : {&t.down, &t.down2})
@@ -531,7 +534,7 @@ bool LaneFilter::skip(uint64_t elements) {
 void LaneFilter::start(sm_context* context, void* result, unsigned lanes) {
     Tiles& t = *tiles_;
     t.out = static_cast<uint8_t*>(result);
-    t.scratch = array::allocate(context, t.scratch_bytes() * lanes);
+    t.scratch = array::allocate(context, std::bit_ceil(t.scratch_bytes() * lanes)); // few sizes: easily reused
     t.memory = mutable_data(t.scratch.get());
     shares_ = std::vector<Share>(lanes);
     const uint64_t count = t.count();
