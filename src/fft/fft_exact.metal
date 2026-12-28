@@ -14,7 +14,8 @@
 // Lengths are powers of two. For others the bits of a root would depend on the
 // compiler: get_twiddle divides by the length, and by a number that is known
 // when the pipeline is built it does so with a multiplication, which rounds
-// differently, except by a power of two.
+// differently, except by a power of two. The same goes for the tables: only
+// for a power of two is a root the same for every way to write k / p.
 #pragma METAL internals : enable
 #include "fft_layout.h"
 #include "fft_twiddle.h"
@@ -30,6 +31,7 @@ constant uint fc_g1 [[function_constant(0)]];
 constant uint fc_g2 [[function_constant(1)]];
 constant uint fc_g3 [[function_constant(2)]];
 constant uint fc_g4 [[function_constant(3)]];
+constant uint fc_prior [[function_constant(10)]];
 
 constant uint Q1 = SM_FFT_GROUP_POINTS(fc_g1);
 constant uint Q2 = SM_FFT_GROUP_POINTS(fc_g2);
@@ -39,13 +41,17 @@ constant uint S = Q1 * Q2 * Q3 * Q4;
 constant bool by_length = (fc_flags & SM_FFT_PASS_DIVIDE) != 0u;
 constant bool pair_spectrum = fc_out == SM_FFT_OUT_SPECTRUM_PAIR;
 
-// The points that whole older passes have transformed before groups 2, 3, 4.
+// Points are counted from the start of the older pass that is under way when
+// the pass begins. Those that whole older passes have transformed before
+// groups 2, 3, 4:
 #define SM_CUT_AFTER(before, cut, g)                                           \
-  (((g) >> 10 & 3u) != 0u ? (before) * SM_FFT_GROUP_POINTS(g)                   \
-                          : ((g) >> 8 & 3u) != 0u ? (before) * ((g) & 15u) : (cut))
-constant uint cut_2 = SM_CUT_AFTER(1u, 1u, fc_g1);
-constant uint cut_3 = SM_CUT_AFTER(Q1, cut_2, fc_g2);
-constant uint cut_4 = SM_CUT_AFTER(Q1 * Q2, cut_3, fc_g3);
+  (SM_FFT_CUT_SECOND(g) != 0u ? (before) * SM_FFT_GROUP_POINTS(g)               \
+                              : SM_FFT_CUT_FIRST(g) != 0u ? (before) * ((g) & 15u) : (cut))
+constant uint cut_2 = SM_CUT_AFTER(fc_prior, 1u, fc_g1);
+constant uint cut_3 = SM_CUT_AFTER(fc_prior * Q1, cut_2, fc_g2);
+constant uint cut_4 = SM_CUT_AFTER(fc_prior * Q1 * Q2, cut_3, fc_g3);
+
+typedef const device float2* Roots;
 
 template <uint Q> struct Radix { // Q = 1 is never called
   static inline void run(thread float2*, thread float2*) {}
@@ -58,13 +64,15 @@ SM_RADIX(2) SM_RADIX(4) SM_RADIX(8)
 // The twiddle factors of a stage that merges transforms of `length` points,
 // for frequency k: one root, and its powers by repeated multiplication.
 template <uint Q>
-static inline void stage_roots(thread float2* w, uint k, uint length) {
-  w[1] = get_twiddle(int(k), int(Q * length));
+static inline void stage_roots(thread float2* w, uint k, uint length, Roots roots) {
+  w[1] = roots[Q * length + k];
 #pragma clang loop unroll(full)
   for (uint r = 2; r < Q; ++r) w[r] = complex_mul(w[r - 1u], w[1]);
 }
-static inline float2 cut_root(uint kind, uint e, uint period, float inverse) {
-  return kind == SM_FFT_CUT_FOUR_STEP ? get_twiddle(int(e), int(period)) : sm_fft_twiddle(e, period, inverse);
+static inline float2 cut_root(uint kind, uint e, uint period, float inverse, Roots roots) {
+  const bool strided = (kind & SM_FFT_CUT_STRIDED) != 0u;
+  if ((kind & SM_FFT_CUT_TABLE) != 0u) return roots[(strided ? 2u * SM_FFT_ROOTS : 0u) + period + e];
+  return strided ? sm_fft_twiddle(e, period, inverse) : get_twiddle(int(e), int(period));
 }
 
 // Where a register group stands in the pass, and one of its butterflies in it.
@@ -80,15 +88,14 @@ struct Butterfly {
 
 // Point (i, j) of the group, v[i B + j], becomes frequency (t, s), v[t + A s].
 template <uint A, uint B>
-static inline void transform(thread float2* v, Stage stage, Butterfly at, constant MSFFTPassParams& p) {
+static inline void transform(thread float2* v, Stage stage, Butterfly at, constant MSFFTPassParams& p, Roots roots) {
   constexpr uint Q = A * B;
-  const uint cut_a = stage.group >> 8 & 3u, cut_b = stage.group >> 10 & 3u;
+  const uint cut_a = SM_FFT_CUT_FIRST(stage.group), cut_b = SM_FFT_CUT_SECOND(stage.group);
   uint cut = stage.cut;
   float2 u[Q], x[Q], y[Q], w[Q];
   {
-    // p.zero: a root the compiler evaluated itself would have other bits.
     const uint length = stage.before / cut;
-    if (length > 1u) stage_roots<A>(w, at.done / cut + p.zero, length);
+    if (length > 1u) stage_roots<A>(w, at.done / cut, length, roots);
 #pragma clang loop unroll(full)
     for (uint j = 0; j < B; ++j) {
 #pragma clang loop unroll(full)
@@ -110,8 +117,8 @@ static inline void transform(thread float2* v, Stage stage, Butterfly at, consta
       const uint m = (j * at.rest + at.place) * p.after + at.after;
 #pragma clang loop unroll(full)
       for (uint t = 0; t < A; ++t) {
-        const uint k = (at.done + stage.before * t) / cut + p.zero;
-        u[t + A * j] = complex_mul(u[t + A * j], cut_root(cut_a, k * m, period, inverse));
+        const uint k = (at.done + stage.before * t) / cut + p.zero; // a root the compiler evaluated would have other bits
+        u[t + A * j] = complex_mul(u[t + A * j], cut_root(cut_a, k * m, period, inverse, roots));
       }
     }
     cut = stage.before * A;
@@ -123,7 +130,7 @@ static inline void transform(thread float2* v, Stage stage, Butterfly at, consta
 #pragma clang loop unroll(full)
       for (uint j = 0; j < B; ++j) x[j] = u[t + A * j];
       if (length > 1u) {
-        stage_roots<B>(w, (at.done + stage.before * t) / cut + p.zero, length);
+        stage_roots<B>(w, (at.done + stage.before * t) / cut, length, roots);
 #pragma clang loop unroll(full)
         for (uint j = 1; j < B; ++j) x[j] = complex_mul(x[j], w[j]);
       }
@@ -138,7 +145,7 @@ static inline void transform(thread float2* v, Stage stage, Butterfly at, consta
 #pragma clang loop unroll(full)
     for (uint r = 0; r < Q; ++r) {
       const uint k = (at.done + stage.before * r) / cut + p.zero;
-      u[r] = complex_mul(u[r], cut_root(cut_b, k * m, period, inverse));
+      u[r] = complex_mul(u[r], cut_root(cut_b, k * m, period, inverse, roots));
     }
   }
 #pragma clang loop unroll(full)
@@ -150,14 +157,14 @@ static inline void transform(thread float2* v, Stage stage, Butterfly at, consta
 static inline float2 load_point(Source in, uint at, uint s, uint key, constant MSFFTPassParams& p) {
   const float2 conj = float2(1.0f, -1.0f), plus_i = float2(0.0f, 1.0f);
   const coherent(system) device float* reals = (const coherent(system) device float*)in;
-  if (fc_in == SM_FFT_IN_REAL) return float2(reals[2u * at + key + s * p.key_step], 0.0f);
+  if (fc_in == SM_FFT_IN_REAL) return float2(reals[2u * at + key + s * p.in_step], 0.0f);
   if (fc_in == SM_FFT_IN_REAL_PAIR) return float2(reals[2u * at + s], reals[2u * (at + p.pair_in) + s]);
   if (fc_in == SM_FFT_IN_SPECTRUM) {
     // The conjugate of a Hermitian spectrum, from its first half.
     const uint k = key + s * p.key_step;
     const bool stored = k <= p.half_points;
     const uint i = stored ? k : 2u * p.half_points - k;
-    float2 value = in[at + i];
+    float2 value = in[at + i + ((max(i, 1u) - 1u) >> ctz(p.key_step)) * p.in_gap];
     if (i == 0u || i == p.half_points) value.y = 0.0f;
     return stored ? value * conj : value;
   }
@@ -222,7 +229,7 @@ static inline uint reversed(uint k) {
 
 template <uint A, uint B>
 static inline void first_group(uint t, thread const Group& g, Source in, Target out, threadgroup float2* shared,
-                               constant MSFFTPassParams& p) {
+                               constant MSFFTPassParams& p, Roots roots) {
   constexpr uint Q = A * B;
   const uint rest = S / Q;
   for (uint u = t; u < W * rest; u += fc_threads) {
@@ -233,7 +240,7 @@ static inline void first_group(uint t, thread const Group& g, Source in, Target 
     float2 v[Q];
 #pragma clang loop unroll(full)
     for (uint r = 0; r < Q; ++r) v[r] = present ? load_point(in, at, place + r * rest, key, p) : float2(0.0f);
-    transform<A, B>(v, {fc_g1, 1u, 1u}, {0u, rest, place, key}, p);
+    transform<A, B>(v, {fc_g1, fc_prior, 1u}, {at_column(g.prior, p.prior, c), rest, place, key}, p, roots);
     if (S == Q && !pair_spectrum) {
       store_outputs<Q>(v, c, 0u, 1u, g, out, p);
     } else {
@@ -247,17 +254,19 @@ static inline void first_group(uint t, thread const Group& g, Source in, Target 
 // the second group for the third one, which finds [k1][k2] before it.
 template <uint A, uint B>
 static inline void middle_group(uint t, thread const Group& g, Stage stage, uint earlier, threadgroup float2* shared,
-                                constant MSFFTPassParams& p) {
+                                constant MSFFTPassParams& p, Roots roots) {
   constexpr uint Q = A * B;
-  const uint length = S / stage.before, rest = length / Q, per_column = S / Q;
+  const uint length = S * fc_prior / stage.before, rest = length / Q, per_column = S / Q;
   for (uint u = t; u < W * per_column; u += fc_threads) {
     const uint slot = by_rows ? u / per_column : u % W, i = by_rows ? u % per_column : u / W;
     const uint place = i % rest, block = i / rest, first = block * length + place;
     const uint done = block / earlier + Q1 * (block % earlier);
+    const Column c = column_of(slot, false);
     float2 v[Q];
 #pragma clang loop unroll(full)
     for (uint r = 0; r < Q; ++r) v[r] = shared[place_of(slot, first + r * rest, S)];
-    transform<A, B>(v, stage, {done, rest, place, at_column(g.point, p.point, column_of(slot, false))}, p);
+    transform<A, B>(v, stage, {at_column(g.prior, p.prior, c) + fc_prior * done, rest, place, at_column(g.point, p.point, c)}, p,
+                    roots);
 #pragma clang loop unroll(full)
     for (uint r = 0; r < Q; ++r) shared[place_of(slot, first + r * rest, S)] = v[r];
   }
@@ -266,7 +275,7 @@ static inline void middle_group(uint t, thread const Group& g, Stage stage, uint
 // The last group, stored to the device in natural order.
 template <uint A, uint B>
 static inline void last_group(uint t, thread const Group& g, Target out, threadgroup float2* shared,
-                              constant MSFFTPassParams& p) {
+                              constant MSFFTPassParams& p, Roots roots) {
   constexpr uint Q = A * B;
   const uint done = S / Q;
   for (uint u = t; u < W * done; u += fc_threads) {
@@ -276,7 +285,8 @@ static inline void last_group(uint t, thread const Group& g, Target out, threadg
     float2 v[Q];
 #pragma clang loop unroll(full)
     for (uint r = 0; r < Q; ++r) v[r] = shared[place_of(c.slot, first + r, S)];
-    transform<A, B>(v, {fc_g4, done, cut_4}, {k0, 1u, 0u, at_column(g.point, p.point, c)}, p);
+    transform<A, B>(v, {fc_g4, fc_prior * done, cut_4},
+                    {at_column(g.prior, p.prior, c) + fc_prior * k0, 1u, 0u, at_column(g.point, p.point, c)}, p, roots);
     if (pair_spectrum) {
 #pragma clang loop unroll(full)
       for (uint r = 0; r < Q; ++r) shared[place_of(c.slot, first + r, S)] = v[r];
@@ -321,21 +331,21 @@ static inline void split_pairs(uint t, thread const Group& g, Target out, thread
 
 template <uint Elements>
 [[kernel]] void sm_fft_exact(Source in [[buffer(0)]], Target out [[buffer(1)]],
-                             constant MSFFTPassParams& p [[buffer(2)]],
+                             constant MSFFTPassParams& p [[buffer(2)]], Roots roots [[buffer(3)]],
                              uint3 group [[threadgroup_position_in_grid]],
                              uint t [[thread_index_in_threadgroup]]) {
   threadgroup float2 shared[Elements];
   const Group g = group_of(group, p);
   switch (fc_g1 & 255u) {
-#define SM_FIRST(A, B) case A | B << 4: first_group<A, B>(t, g, in, out, shared, p); break;
+#define SM_FIRST(A, B) case A | B << 4: first_group<A, B>(t, g, in, out, shared, p, roots); break;
     SM_GROUPS(SM_FIRST)
 #undef SM_FIRST
     default: break;
   }
-#define SM_MIDDLE(A, B) case A | B << 4: middle_group<A, B>(t, g, stage, earlier, shared, p); break;
+#define SM_MIDDLE(A, B) case A | B << 4: middle_group<A, B>(t, g, stage, earlier, shared, p, roots); break;
   if (Q2 > 1u) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const Stage stage = {fc_g2, Q1, cut_2};
+    const Stage stage = {fc_g2, fc_prior * Q1, cut_2};
     const uint earlier = 1u;
     switch (fc_g2 & 255u) {
       SM_GROUPS(SM_MIDDLE)
@@ -344,7 +354,7 @@ template <uint Elements>
   }
   if (Q3 > 1u) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const Stage stage = {fc_g3, Q1 * Q2, cut_3};
+    const Stage stage = {fc_g3, fc_prior * Q1 * Q2, cut_3};
     const uint earlier = Q2;
     switch (fc_g3 & 255u) {
       SM_GROUPS(SM_MIDDLE)
@@ -355,7 +365,7 @@ template <uint Elements>
   if (Q4 > 1u) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     switch (fc_g4 & 255u) {
-#define SM_LAST(A, B) case A | B << 4: last_group<A, B>(t, g, out, shared, p); break;
+#define SM_LAST(A, B) case A | B << 4: last_group<A, B>(t, g, out, shared, p, roots); break;
       SM_GROUPS(SM_LAST)
 #undef SM_LAST
       default: break;
@@ -372,3 +382,10 @@ SM_FFT_EXACT(256)
 SM_FFT_EXACT(1024)
 SM_FFT_EXACT(2048)
 SM_FFT_EXACT(4096)
+
+[[kernel]] void sm_fft_exact_roots(device float2* roots [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+  if (i == 0u || i >= 2u * SM_FFT_ROOTS) return;
+  const uint period = 1u << (31u - clz(i)), k = i - period;
+  roots[i] = get_twiddle(int(k), int(period));
+  roots[2u * SM_FFT_ROOTS + i] = sm_fft_twiddle(k, period, 1.0f / float(period));
+}

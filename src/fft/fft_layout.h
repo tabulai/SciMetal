@@ -31,7 +31,7 @@ typedef coherent(system) device float2* Target;
 
 // The affine forms, evaluated for one threadgroup and one of its columns.
 struct Group {
-  uint in, out, point, mirror, column; // with a = b = 0
+  uint in, out, point, mirror, prior, column; // with a = b = 0
 };
 struct Column {
   uint slot; // in threadgroup memory
@@ -47,6 +47,7 @@ static inline Group group_of(uint3 g, constant MSFFTPassParams& p) {
   group.out = at_group(p.out, g, p.split_z);
   group.point = at_group(p.point, g, p.split_z);
   group.mirror = at_group(p.mirror, g, p.split_z);
+  group.prior = at_group(p.prior, g, p.split_z);
   group.column = g.x * p.limit_x;
   return group;
 }

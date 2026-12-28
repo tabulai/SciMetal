@@ -22,8 +22,8 @@ namespace {
 // ---- Pipelines ---------------------------------------------------------------
 gpu::Specialization specialization(const Pass& pass) {
     gpu::Specialization result;
-    const uint32_t values[] = {pass.radix[0], pass.radix[1], pass.radix[2], pass.radix[3], pass.a,    pass.b,
-                               pass.threads,  pass.in_kind,  pass.out_kind, pass.flags};
+    const uint32_t values[] = {pass.radix[0], pass.radix[1], pass.radix[2],  pass.radix[3], pass.a,    pass.b,
+                               pass.threads,  pass.in_kind,  pass.out_kind, pass.flags,    pass.prior};
     for (uint32_t i = 0; i < std::size(values); ++i) {
         result.key += std::to_string(values[i]);
         result.key += ' ';
@@ -326,7 +326,29 @@ float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, F
     }
     return peak;
 }
-} // namespace
+
+// ---- Exact plans -------------------------------------------------------------
+// The roots of unity that exact passes read (sm_fft_exact_roots), computed on
+// first use.
+MTL::Buffer* exact_roots(sm_context* context) {
+    static std::mutex mutex;
+    static MTL::Buffer* roots = nullptr;
+    std::lock_guard lock(mutex);
+    if (roots) return roots;
+    constexpr uint32_t entries = 2 * SM_FFT_ROOTS, threads = 256;
+    MTL::Buffer* made = shared_device()->device->newBuffer(NS::UInteger{2} * entries * 8, MTL::ResourceStorageModeShared);
+    if (!made) throw Error(SM_EOOM, "the table of FFT twiddle factors does not fit in memory");
+    try {
+        gpu::Batch batch(context);
+        const gpu::IndexedBuffer bound[] = {{0, {made, 0, nullptr}}};
+        batch.dispatch_indexed(gpu::resolve_pipeline("sm_fft_exact_roots"), bound, 1, nullptr, 0, {{entries / threads, 1, 1}, {threads, 1, 1}});
+        batch.commit_and_wait();
+    } catch (...) {
+        made->release();
+        throw;
+    }
+    return roots = made;
+}
 
 // The factor an exact plan's passes multiply by, and the axis whose last pass
 // does (-1: the call's last pass), as the older engine has them (encode in
@@ -355,6 +377,7 @@ ExactScale exact_scale(const Exact& axes, double scale) {
     }
     return result;
 }
+} // namespace
 
 BufferPtr run(sm_context* context, const Program& program, const Source& source, double scale, double floor,
               double ceiling, Profile* profile) {
@@ -390,6 +413,7 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
         --exponent;
     }
     const ExactScale exact = program.request.exact ? exact_scale(plan.axes, scale) : ExactScale{};
+    const gpu::Binding roots{program.request.exact ? exact_roots(context) : nullptr, 0, nullptr};
     const auto encode = [&](gpu::Batch& batch, const std::vector<Pass>& passes, const std::vector<Pipeline>& pipelines) {
         for (size_t i = 0; i < passes.size(); ++i) {
             const Pass& pass = passes[i];
@@ -401,12 +425,13 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
                 params.exponent = exponent;
             }
             const gpu::IndexedBuffer bound[] = {{0, bindings[static_cast<size_t>(pass.source)]},
-                                                {1, bindings[static_cast<size_t>(pass.target)]}};
+                                                {1, bindings[static_cast<size_t>(pass.target)]},
+                                                {3, roots}};
             const gpu::IndexedBytes bytes[] = {{2, &params, sizeof(params)}};
             gpu::Grid grid;
             std::copy(std::begin(pass.groups), std::end(pass.groups), std::begin(grid.groups));
             grid.threads[0] = pipelines[i].threads;
-            batch.dispatch_indexed(pipelines[i].state, bound, 2, bytes, 1, grid);
+            batch.dispatch_indexed(pipelines[i].state, bound, pass.exact ? 3 : 2, bytes, 1, grid);
         }
     };
     const Loader loader(plan.load, source, reinterpret_cast<float*>(mutable_data(buffers[0].get())));

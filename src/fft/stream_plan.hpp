@@ -28,10 +28,10 @@
 // even ones from 4. Everything else is left to the older engine (plan.hpp).
 //
 // Strict precision keeps the older engine's results to the last bit. An exact
-// request comes with the passes of that engine's plans; their digits, order
-// and arithmetic stay (fft_exact.metal), but neighbouring passes of an axis
-// are fused, and bands, padding and in-place passes are chosen as above. Only
-// for powers of two are the bits safe from the compiler.
+// request comes with the passes of that engine's plans. Their radix stages and
+// arithmetic stay (fft_exact.metal), and so does the order of the axes, but
+// the stages are dealt out anew to digits, bands and in-place passes as above.
+// Only for powers of two are the bits safe from the compiler.
 #include "plan.hpp"
 #include "fft_pass.h"
 
@@ -57,9 +57,8 @@ struct Request {
 
 // What the older engine computes along one axis.
 struct ExactPass {
-    uint32_t points = 1;
     std::vector<uint32_t> radices; // of its stages, in order: 2, 4 or 8
-    uint32_t cut = 0;              // the twiddle factors after it, SM_FFT_CUT_*; of no meaning for an axis' last pass
+    uint32_t cut = 0;              // the twiddle factors after it, unless it is the last: SM_FFT_CUT_STRIDED or _FOUR_STEP
 };
 struct ExactAxis {
     uint32_t axis = 0;             // index into Request::outer, or its size for the last axis
@@ -80,6 +79,7 @@ struct Pass {
     uint32_t threads = 1;
     uint32_t in_kind = SM_FFT_IN_COMPLEX, out_kind = SM_FFT_OUT_C64, flags = 0;
     uint32_t elements = 0;         // float2 of threadgroup memory: which instance of the kernel
+    uint32_t prior = 1;            // exact: the points of its first older pass that are transformed already
     Slot source = Slot::staging, target = Slot::staging;
     uint32_t groups[3] = {1, 1, 1};
     MSFFTPassParams params{};
