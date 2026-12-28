@@ -385,8 +385,9 @@ def test_ndimage_gradient_magnitude_1e20_sqsum_guard(gpu):
     ("irfftn", False, {}),
 ])
 def test_fft_1e39_declines_to_scipy(name, complex_input, kwargs):
-    # Use GPU-eligible sizes for every route (1D fft/ifft/rfft need >= 2^18 real points to cross over).
-    shape = (262144,) if name in ("fft", "ifft", "rfft") else (256, 1024)
+    # Use GPU-eligible sizes for every route (1D fft/ifft/rfft need >= 2^18 real points to cross over,
+    # batches some 2^21 to beat SciPy on all cores).
+    shape = (262144,) if name in ("fft", "ifft", "rfft") else (2048, 1025 if name.startswith("ir") else 1024)
     ours_fn = getattr(mfft, name)
     theirs_fn = getattr(scipy.fft, name)
 
@@ -492,10 +493,10 @@ import scipy.fft
 import scimetal
 import scimetal.fft as mfft
 
-z = np.ones((256, 1024), dtype=np.complex128)
+z = np.ones((2048, 1024), dtype=np.complex128)
 with warnings.catch_warnings(record=True) as caught:
     with scimetal.device("auto"), scimetal.precision("fast"):
-        mfft.fft(z)
+        mfft.fftn(z)
         with scipy.fft.set_backend(mfft.backend):
             scipy.fft.fft2(z)
 assert len(caught) == 1, f"expected 1 warning, got {len(caught)}"
