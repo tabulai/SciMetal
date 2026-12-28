@@ -8,7 +8,7 @@
 // Two axes: rows of both inputs to spectra (rows of zeros are never computed),
 // one pass over the columns that transforms, multiplies and transforms back,
 // and the rows that are kept back to samples. Overlap-save along either axis if
-// that is cheaper.
+// that is cheaper; up to 8192 points per row and 16384 per column without it.
 #include "fused_conv.hpp"
 #include "fused_conv_kernels.h"
 #include "runtime/metal_compute.hpp"
@@ -55,9 +55,10 @@ struct Cut {
     uint32_t log_w = 0;  // of 4096 >> log_w points
     int64_t blocks = 1;
     int64_t step = 0;    // overlap-save: samples from block to block; 0 for a single block
-    bool halves = false; // a single block of 8192 points, as its even and its odd bins
+    int64_t fold = 1;    // a single block of `fold` times 4096 points, as so many interleaved transforms
     bool overlap() const { return step != 0; }
-    int64_t points() const { return group_points >> log_w; }
+    int64_t points() const { return group_points >> log_w; } // of a transform
+    int64_t length() const { return points() * fold; }       // of a block
 };
 struct Plan {
     enum Kind { Line, Long, Plane } kind = Line;
@@ -66,7 +67,7 @@ struct Plan {
 };
 
 // The ways to cut an axis into blocks of `scalars` samples per point.
-std::vector<Cut> cuts(const Axis& axis, int64_t scalars, bool allow_halves) {
+std::vector<Cut> cuts(const Axis& axis, int64_t scalars, int64_t max_fold) {
     std::vector<Cut> found;
     for (int32_t log_w = SM_FCONV_MAX_LOG_W; log_w >= 0; --log_w) {
         Cut cut;
@@ -81,17 +82,19 @@ std::vector<Cut> cuts(const Axis& axis, int64_t scalars, bool allow_halves) {
         cut.blocks = ceil_div(axis.out, cut.step);
         found.push_back(cut);
     }
-    if (allow_halves && axis.single_block() <= 2 * group_points && axis.n1 <= group_points && axis.n2 <= group_points) {
+    for (int64_t fold = 2; fold <= max_fold; fold *= 2) {
+        if (axis.single_block() > fold * group_points * scalars) continue;
         Cut cut;
-        cut.halves = true;
+        cut.fold = fold;
         found.push_back(cut);
+        break;
     }
     return found;
 }
 
 Plan plan_line(const Problem& p) {
     Plan best;
-    for (const Cut& cut : cuts(p.cols, p.scalars(), false)) {
+    for (const Cut& cut : cuts(p.cols, p.scalars(), 1)) {
         const double groups = static_cast<double>(ceil_div(cut.blocks, int64_t{1} << cut.log_w));
         const double cost = 2 * pass_ns + groups * line_ns[p.wide][cut.log_w];
         if (cost < best.cost) best = {Plan::Line, cut, {}, cost};
@@ -118,17 +121,18 @@ Plan plan_line(const Problem& p) {
 }
 
 // Whether the second spectrum is transformed along its columns once, for all
-// blocks. The two halves of 8192 points are always transformed on the spot.
-bool stores_kernel(const Cut& x, const Cut& y) { return !y.halves && (y.overlap() || x.blocks > 1); }
+// blocks. Interleaved transforms are always done on the spot.
+bool stores_kernel(const Cut& x, const Cut& y) { return y.fold == 1 && (y.overlap() || x.blocks > 1); }
 
 Plan plan_plane(const Problem& p) {
     Plan best;
-    const std::vector<Cut> ys = cuts(p.rows, 1, true);
-    for (const Cut& x : cuts(p.cols, p.scalars(), false)) {
+    // The kernels read at most 8192 rows of an input into interleaved transforms.
+    const std::vector<Cut> ys = cuts(p.rows, 1, std::max(p.rows.n1, p.rows.n2) <= 2 * group_points ? 4 : 1);
+    for (const Cut& x : cuts(p.cols, p.scalars(), 2)) {
         for (const Cut& y : ys) {
-            const auto row_groups = [&](int64_t rows) { return static_cast<double>(ceil_div(rows, int64_t{1} << x.log_w)); };
-            const double col_groups = static_cast<double>(x.points() >> y.log_w), x_blocks = static_cast<double>(x.blocks);
-            const double y_blocks = y.halves ? 2.0 : static_cast<double>(y.blocks);
+            const auto row_groups = [&](int64_t rows) { return static_cast<double>(ceil_div(rows, int64_t{1} << x.log_w) * x.fold); };
+            const double col_groups = static_cast<double>(x.length() >> y.log_w), x_blocks = static_cast<double>(x.blocks);
+            const double y_blocks = static_cast<double>(y.fold * y.blocks);
             const bool stored = stores_kernel(x, y);
             double cost = 4 * pass_ns + (x_blocks * row_groups(p.rows.n1) + row_groups(p.rows.n2)) * rows_ns[x.log_w] +
                           x_blocks * row_groups(p.rows.out) * rows_inverse_ns[p.wide][x.log_w];
@@ -166,6 +170,9 @@ const Tables& tables() {
         fill(SM_FCONV_TABLE_REAL, SM_FCONV_POINTS, -0.25);
         fill(SM_FCONV_TABLE_ODD, SM_FCONV_POINTS, 0.5);
         fill(SM_FCONV_TABLE_INNER, SM_FCONV_POINTS / 16, 0.0);
+        fill(SM_FCONV_TABLE_QUARTER, SM_FCONV_POINTS, 0.25);
+        fill(SM_FCONV_TABLE_REAL_EVEN, SM_FCONV_POINTS, -0.125);
+        fill(SM_FCONV_TABLE_REAL_ODD, SM_FCONV_POINTS, 0.375);
         constexpr uint32_t half = SM_FCONV_ROOT_VALUES / 2;
         for (uint32_t e = 0; e < half; ++e) {
             store(t->roots.data() + 2 * e, e * 0x1p-24);
@@ -192,27 +199,30 @@ struct Variant {
     bool wide = false;
     uint32_t tile_rows = 0, tile_cols = 0;
     uint32_t kernel = SM_FCONV_KERNEL_TRANSFORM;
-    bool halves = false, short_in = false, inside = false;
+    uint32_t fold = 1; // of the columns
+    bool short_in = false, inside = false, pieces = false, long_rows = false;
 };
 MTL::ComputePipelineState* pipeline_for(const char* kernel, const Variant& v, bool complex) {
     char key[48];
-    std::snprintf(key, sizeof(key), "%u%d%d%u%u%u%d%d%d", v.log_w, complex, v.wide, v.tile_rows, v.tile_cols, v.kernel,
-                  v.halves, v.short_in, v.inside);
+    std::snprintf(key, sizeof(key), "%u%d%d%u%u%u%u%d%d%d%d", v.log_w, complex, v.wide, v.tile_rows, v.tile_cols, v.kernel,
+                  v.fold, v.short_in, v.inside, v.pieces, v.long_rows);
     using gpu::Constant;
     const gpu::Specialization specialization{
         key,
         {Constant::of(SM_FCONV_FC_LOG_W, v.log_w), Constant::of(SM_FCONV_FC_COMPLEX, complex),
          Constant::of(SM_FCONV_FC_WIDEN, v.wide), Constant::of(SM_FCONV_FC_TILE_ROWS, v.tile_rows),
          Constant::of(SM_FCONV_FC_TILE_COLS, v.tile_cols), Constant::of(SM_FCONV_FC_KERNEL, v.kernel),
-         Constant::of(SM_FCONV_FC_HALVES, v.halves), Constant::of(SM_FCONV_FC_SHORT_IN, v.short_in),
-         Constant::of(SM_FCONV_FC_INSIDE, v.inside)}};
+         Constant::of(SM_FCONV_FC_FOLD, v.fold), Constant::of(SM_FCONV_FC_SHORT_IN, v.short_in),
+         Constant::of(SM_FCONV_FC_INSIDE, v.inside), Constant::of(SM_FCONV_FC_PIECES, v.pieces),
+         Constant::of(SM_FCONV_FC_LONG_ROWS, v.long_rows)}};
     return gpu::resolve_pipeline(kernel, &specialization);
 }
 
 class Run {
 public:
     Run(sm_context* context, const Problem& problem, const Plan& plan) : context_(context), p_(problem), plan_(plan) {
-        twiddles_ = table(tables().twiddles.data(), sizeof(Tables::twiddles));
+        const bool longer = plan.kind == Plan::Plane && (plan.x.fold > 1 || plan.y.fold > 1);
+        twiddles_ = table(tables().twiddles.data(), (longer ? SM_FCONV_TABLE_VALUES : SM_FCONV_TABLE_BASIC_VALUES) * 2 * sizeof(float));
     }
     // The result, or null if the values do not allow it.
     BufferPtr run() {
@@ -462,11 +472,13 @@ private:
         Variant variant{.log_w = x.log_w};
         variant.tile_rows = tile_rows_;
         variant.tile_cols = tile_cols_;
-        variant.short_in = !p_.complex && blocks == 1 && first == 0 && cols <= x.points();
-        const int64_t reach = variant.short_in ? x.points() : x.points() * p_.scalars();
+        variant.long_rows = x.fold > 1;
+        variant.short_in = !p_.complex && blocks == 1 && first == 0 && cols <= x.length();
+        const int64_t reach = variant.short_in ? x.length() : x.length() * p_.scalars();
         variant.inside = !reverse && first >= 0 && first + (blocks - 1) * step + reach <= cols && end % lanes == 0;
         SMFusedRowsParams params{};
-        fill_edge(params.edge, shift(), 1.0);
+        fill_edge(params.edge, variant.long_rows ? shift() / 2 : shift(), 1.0);
+        fill_edge(params.edge_odd, (1.0 + shift()) / 2, 1.0);
         params.first = static_cast<int32_t>(first);
         params.step = static_cast<int32_t>(step);
         params.rows = static_cast<int32_t>(rows);
@@ -474,27 +486,28 @@ private:
         params.first_group = static_cast<uint32_t>(begin / lanes);
         params.tile_stride = static_cast<uint32_t>(stride);
         params.reverse = reverse ? SM_FCONV_REVERSE_ROWS | SM_FCONV_REVERSE_COLS : 0u;
-        dispatch(batch, "sm_fconv_rows", variant, params, {source, bind(target), bind(twiddles_)}, blocks,
+        dispatch(batch, "sm_fconv_rows", variant, params, {source, bind(target), bind(twiddles_)}, blocks * x.fold,
                  ceil_div(end - begin, lanes));
     }
     void plane() {
         const Cut &x = plan_.x, &y = plan_.y;
         const Axis &rows = p_.rows, &cols = p_.cols;
-        const int64_t lanes_x = int64_t{1} << x.log_w, points_x = x.points(), points_y = y.points();
+        const int64_t lanes_x = int64_t{1} << x.log_w, points_x = x.length(), points_y = y.length();
         tile_cols_ = std::min(y.log_w, 4u);
         tile_rows_ = 5 - tile_cols_;
         const bool stored = stores_kernel(x, y);
         const int64_t width = x.blocks * points_x, stride1 = tile_stride(width), stride2 = tile_stride(points_x);
         const auto plane_values = [&](int64_t count, int64_t stride) { return ceil_div(count, int64_t{1} << tile_rows_) * stride; };
-        const int64_t half_offset = plane_values(y.halves ? group_points : rows.out, stride1) + 1024;
-        product_ = spectrum(y.halves ? 2 * half_offset : half_offset);
+        const int64_t fold_offset = plane_values(y.fold > 1 ? group_points : rows.out, stride1) + 1024;
+        product_ = spectrum(y.fold * fold_offset);
         spectrum1_ = spectrum(plane_values(rows.n1, stride1));
         spectrum2_ = spectrum(plane_values(rows.n2, stride2));
         if (stored) kernel_ = spectrum(points_x * points_y);
         allocate_result();
 
         SMFusedColsParams columns{};
-        fill_edge(columns.edge_odd, 0.5, 1.0);
+        const double shifts[3] = {0.25, 0.5, -0.25};
+        for (int k = 0; k < 3; ++k) fill_edge(columns.edge_fold[k], shifts[k], 1.0);
         const int64_t lead_y = y.overlap() ? rows.n2 - 1 : rows.crop, first_y = y.overlap() ? rows.crop - lead_y : 0;
         columns.first = static_cast<int32_t>(first_y);
         columns.step = static_cast<int32_t>(y.step);
@@ -504,7 +517,7 @@ private:
         columns.out_rows = static_cast<int32_t>(rows.out);
         columns.tile_stride1 = columns.tile_stride_out = static_cast<uint32_t>(stride1);
         columns.tile_stride2 = static_cast<uint32_t>(stride2);
-        columns.half_offset = static_cast<uint32_t>(half_offset);
+        columns.fold_offset = static_cast<uint32_t>(fold_offset);
         columns.kernel_groups = static_cast<uint32_t>(points_x >> y.log_w);
         Variant column_variant{.log_w = y.log_w};
         column_variant.tile_rows = tile_rows_;
@@ -521,16 +534,23 @@ private:
             params.first_block = static_cast<uint32_t>(begin);
             Variant variant = column_variant;
             variant.kernel = stored ? SM_FCONV_KERNEL_STORED : SM_FCONV_KERNEL_TRANSFORM;
-            variant.halves = y.halves;
-            variant.inside = !y.overlap() && rows.n1 >= points_y && rows.n2 >= points_y;
+            variant.fold = static_cast<uint32_t>(y.fold);
+            variant.pieces = y.fold > 1 && std::max(rows.n1, rows.n2) > group_points;
+            const int64_t reach = variant.pieces ? 2 * group_points : y.points();
+            variant.inside = !y.overlap() && rows.n1 >= reach && rows.n2 >= reach;
             dispatch(batch, "sm_fconv_cols", variant, params,
                      {bind(spectrum1_), bind(stored ? kernel_ : spectrum2_), bind(product_), bind(twiddles_)},
-                     width >> y.log_w, y.halves ? 2 : end - begin);
+                     width >> y.log_w, y.fold > 1 ? y.fold : end - begin);
         };
         const auto encode_inverse = [&](gpu::Batch& batch, int64_t begin, int64_t end) {
             if (begin >= end) return;
             SMFusedRowsParams params{};
-            fill_edge(params.edge, shift(), 1.0 / static_cast<double>(points_x * points_y * (y.halves ? 2 : 1)));
+            fill_edge(params.edge, shift(), 1.0 / static_cast<double>(points_x * points_y));
+            for (int q = 0; q < 16; ++q) {
+                const double angle = -2.0 * std::numbers::pi * (256.0 * q + shift()) / static_cast<double>(2 * group_points);
+                params.edge_odd[2 * q] = static_cast<float>(std::cos(angle));
+                params.edge_odd[2 * q + 1] = static_cast<float>(std::sin(angle));
+            }
             const int64_t lead = x.overlap() ? cols.n2 - 1 : 0;
             params.first = static_cast<int32_t>(x.overlap() ? -lead : -cols.crop);
             params.step = static_cast<int32_t>(x.step);
@@ -540,14 +560,15 @@ private:
             params.first_row = static_cast<int32_t>(rows.crop);
             params.first_group = static_cast<uint32_t>(begin / lanes_x);
             params.tile_stride = static_cast<uint32_t>(stride1);
-            params.half_offset = static_cast<uint32_t>(half_offset);
+            params.fold_offset = static_cast<uint32_t>(fold_offset);
             params.reverse = p_.reverse_out ? SM_FCONV_REVERSE_ROWS | SM_FCONV_REVERSE_COLS : 0u;
             Variant variant{.log_w = x.log_w, .wide = p_.wide};
             variant.tile_rows = tile_rows_;
             variant.tile_cols = tile_cols_;
-            variant.halves = y.halves;
-            dispatch(batch, "sm_fconv_rows_inverse", variant, params, {bind(product_), bind(result_), bind(twiddles_)},
-                     x.blocks, ceil_div(end - begin, lanes_x));
+            variant.fold = static_cast<uint32_t>(y.fold);
+            const std::initializer_list<gpu::Binding> buffers = {bind(product_), bind(result_), bind(twiddles_)};
+            if (x.fold > 1) dispatch(batch, "sm_fconv_long_rows_inverse", variant, params, buffers, end - begin);
+            else dispatch(batch, "sm_fconv_rows_inverse", variant, params, buffers, x.blocks, ceil_div(end - begin, lanes_x));
         };
 
         // Rows, blocks of columns and rows of the result follow the input as it loads.
@@ -611,8 +632,8 @@ namespace {
 Plan make_plan(const Problem& problem) {
     Plan best = problem.plane ? plan_plane(problem) : plan_line(problem);
     if (problem.plane) { // indices into the spectra are 32-bit too
-        const int64_t width = best.x.blocks * best.x.points() + 4096;
-        const int64_t rows = std::max({problem.rows.n1, problem.rows.n2, problem.rows.out, int64_t{8192}}) + 64;
+        const int64_t width = best.x.blocks * best.x.length() + 4096;
+        const int64_t rows = std::max({problem.rows.n1, problem.rows.n2, problem.rows.out, best.y.length()}) + 64;
         if (width > (int64_t{1} << 31) / rows) best.cost = INFINITY;
     }
     return best;

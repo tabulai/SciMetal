@@ -116,17 +116,22 @@ def test_random_calls_forced(engine):
     assert done.returncode == 0, done.stderr[-2000:]
 
 
+@pytest.mark.parametrize("device", ["auto", "gpu"])
 @pytest.mark.parametrize("dtype", ["f4", "f8", "c8", "c16"])
 @pytest.mark.parametrize("shape1,shape2", [
     ((2, 5000), (2, 5000)), ((5000, 2), (4500, 2)), ((3, 4200), (4200, 3)),  # no block length fits one engine
+    ((40, 6000), (30, 1900)), ((9, 8000), (8, 8100)), ((9, 4090), (8, 4100)),  # rows of 8192 points
+    ((6000, 40), (1900, 30)), ((8000, 9), (8100, 8)), ((4090, 9), (4100, 8)),  # columns of 8192 and 16384
+    ((4100, 300), (4000, 30)), ((9000, 9), (8200, 8)),
     ((300000,), (5000,)), ((70000,), (60000,)), ((600, 500), (31, 40)), ((5000, 40), (3, 20)),
 ])
-def test_long_axes(shape1, shape2, dtype):
+def test_long_axes(shape1, shape2, dtype, device):
     rng = np.random.default_rng(3)
-    with warnings.catch_warnings(), scimetal.precision("fast"):
+    with warnings.catch_warnings(), scimetal.precision("fast"), scimetal.device(device):
         warnings.simplefilter("ignore", scimetal.PrecisionWarning)
-        for mode in ("full", "same"):
-            check("fftconvolve", draw_array(rng, shape1, dtype), draw_array(rng, shape2, dtype), {"mode": mode})
+        for name, mode in (("fftconvolve", "full"), ("correlate", "same")):
+            keywords = {"mode": mode, **({"method": "fft"} if name == "correlate" else {})}
+            check(name, draw_array(rng, shape1, dtype), draw_array(rng, shape2, dtype), keywords)
 
 
 @pytest.fixture
