@@ -8,6 +8,7 @@
 // caller repeats it with the exact passes of filters_cpu.cpp.
 #include "combine_rows.hpp"
 #include "minmax_rows.hpp"
+#include "core/worker_team.hpp"
 #include "shares.hpp"
 
 #include <atomic>
@@ -205,7 +206,7 @@ bool run_chains(const std::vector<Chain<T>>& chains, Combine combine, const View
     // A range that a lane takes over costs `warmup` rows to get going.
     parallel::Shares shares(static_cast<uint64_t>(items), used, static_cast<uint64_t>(4 + 2 * warmup));
     std::atomic<bool> exact{false};
-    parallel::run_lanes(used, [&](unsigned lane) {
+    parallel::run_team(used, [&](unsigned lane) {
         std::unique_ptr<Pipeline<T>> pipeline;
         int64_t current = -1;
         uint64_t begin = 0, end = 0;

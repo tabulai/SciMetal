@@ -106,6 +106,10 @@ BufferPtr run_cpu_composite(sm_context*, const CompositePlan&, const void* input
 // false, with `output` undefined, for plans and data they leave to the passes above.
 bool run_cpu_minmax(sm_context*, const Plan&, const void* input, void* output);
 bool run_cpu_minmax_composite(sm_context*, const CompositePlan&, const void* input, void* output);
+// One such pass over floating-point data with NaNs or zeros of both signs, in SciPy's order
+// (minmax_exact.cpp). Its result replaces the output (sign 0), or is added to it (1) or
+// subtracted from it (-1). False, with the output untouched if sign is not 0, for what it leaves.
+bool run_cpu_minmax_exact(const Pass&, uint32_t dtype, const void* input, void* output, int sign);
 
 // GPU engine: single precision, one command buffer. gpu_supports says whether
 // the plan fits the kernels' 32-bit indexing and the single-buffer time budget.

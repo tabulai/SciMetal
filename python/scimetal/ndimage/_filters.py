@@ -99,8 +99,12 @@ def _has_self_overlap(arr: np.ndarray) -> bool:
     return False
 
 
-def _input(input, *, axis_ns=0.0, window_ns=0.0, overhead_us=_LINE_OVERHEAD_US):
-    """The array when a native filter takes it. SciPy's cost: ``window_ns`` plus ``axis_ns`` for every axis."""
+def _input(input, *, axis_ns=0.0, window_ns=0.0, overhead_us=_LINE_OVERHEAD_US, shortest_line=_BREAK_EVEN_ELEMENTS):
+    """The array when a native filter takes it.
+
+    SciPy's cost: ``window_ns`` plus ``axis_ns`` for every axis; or, as most
+    engines share a single line out badly, ``shortest_line`` elements for 1-D.
+    """
     if type(input) is not np.ndarray:
         _decline("input is not a plain NumPy array")
     if input.dtype.char not in _REAL_CHARS or not input.dtype.isnative:
@@ -109,8 +113,7 @@ def _input(input, *, axis_ns=0.0, window_ns=0.0, overhead_us=_LINE_OVERHEAD_US):
         _decline("0-d, empty and more than 8-dimensional arrays go to SciPy")
     if not input.flags.aligned:
         _decline("input data is not aligned")
-    # A single line keeps one core busy however long its window is.
-    if input.size < _BREAK_EVEN_ELEMENTS and (
+    if input.size < (shortest_line if input.ndim == 1 else _BREAK_EVEN_ELEMENTS) and (
             input.ndim == 1 or input.size * (window_ns + axis_ns * input.ndim) < overhead_us * 1000):
         _native.decline_small(input.size, _BREAK_EVEN_ELEMENTS)
     return input

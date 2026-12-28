@@ -3,6 +3,7 @@
 #include "morphology.hpp"
 #include "morphology_kernels.h"
 #include "core/router.hpp"
+#include "sm/detail/parallel.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,14 +14,19 @@
 namespace sm::detail::ndimage {
 namespace {
 
-// Calibrated AUTO crossovers on applegpu_g13d (M1 Ultra, 16 P-cores;
-// bench/ndimage_morphology.py --calibrate):
-// - Dense min/max: 10M element-taps (disk 5x5 crosses between 724^2 [6.5M] and
-//   1024^2 [13M]; disk 7x7 crosses between 512^2 [7.25M] and 724^2 [14.5M]).
-// - Rank/median: 0.25M element-taps (median 3x3 128^2 [0.14M] stays on CPU;
-//   median 5x5 128^2 [0.39M], 3x3 256^2 [0.56M], 3x3x3 32^3 [0.84M] win 1.5-3x on GPU).
-constexpr router::Family dense_minmax_family{"ndimage.minmax_filter", uint64_t{10} << 20};
-constexpr router::Family rank_family{"ndimage.rank_filter", uint64_t{1} << 18};
+// AUTO crossovers in element-taps, calibrated on applegpu_g13d (M1 Ultra, 16
+// P-cores). The CPU engines take many pixels to an instruction in the array's own
+// type, and win at every size up to 8192^2 but for two kinds of float filters:
+// - medians of 3x3, 5x5 and 7x7, for which the GPU has kernels of their own: it wins
+//   for float64 from 2800^2, 1700^2 and 1200^2, and for float32 only from 4000^2 to 7000^2;
+// - structuring elements: 7x7 breaks even around 3000^2.
+constexpr router::Family dense_minmax_family{"ndimage.minmax_filter", uint64_t{440} << 20};
+constexpr router::Family rank_family{"ndimage.rank_filter", uint64_t{72} << 20};
+constexpr uint64_t single_rank_advantage = 8;  // of the CPU for float32 over float64
+// Many windows with NaNs, or with zeros of both signs, hold the CPU up. From this size on the GPU,
+// which pays no regard to them, takes over once they have cost every lane about 0.3 ms.
+constexpr router::Family special_rank_family{"ndimage.rank_filter", uint64_t{1} << 20};
+constexpr uint64_t special_rank_samples = 20000;  // per lane
 
 constexpr uint64_t gpu_max_morph_work = uint64_t{1} << 37;
 constexpr double float32_overflow_threshold = 0x1.ffffffp127;
@@ -193,6 +199,23 @@ bool gpu_supports_rank(const RankPlan& plan) noexcept {
     return work <= gpu_max_morph_work;
 }
 
+// The router's work figures: element-taps, or 0 where the CPU wins at any size.
+static uint64_t routing_work(const array::Shape& shape, const MorphTapTable& taps) {
+    uint64_t work = 0;
+    return sm_checked_mul(shape.elements, taps.taps.size(), &work) == SM_OK ? work : UINT64_MAX;
+}
+static uint64_t routing_work(const DenseMinMaxPlan& plan) {
+    const bool floats = plan.in_dtype == SM_FLOAT64 || plan.in_dtype == SM_FLOAT32;
+    return floats && plan.taps.has_structure ? routing_work(plan.shape, plan.taps) : 0;
+}
+static uint64_t routing_work(const RankPlan& plan) {
+    const uint32_t side = plan.fshape[0];
+    if (plan.shape.ndim != 2 || !plan.all_true_footprint || plan.fshape[1] != side || side > 7 || side % 2 == 0 ||
+        plan.rank != side * side / 2) return 0;
+    const uint64_t work = routing_work(plan.shape, plan.taps);
+    return plan.in_dtype == SM_FLOAT64 ? work : plan.in_dtype == SM_FLOAT32 ? work / single_rank_advantage : 0;
+}
+
 } // namespace sm::detail::ndimage
 
 using sm::detail::Error;
@@ -224,10 +247,8 @@ sm_status sm_ndimage_minmax_filter(sm_context* context, const sm_array* input,
             out_dtype != SM_FLOAT32)
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
 
-        uint64_t work = 0;
-        if (sm_checked_mul(shape.elements, plan.taps.taps.size(), &work) != SM_OK) work = UINT64_MAX;
         const router::Decision decision =
-            router::decide(context, ndimage::dense_minmax_family, route, input->dtype, work);
+            router::decide(context, ndimage::dense_minmax_family, route, input->dtype, ndimage::routing_work(plan));
 
         sm::detail::BufferPtr result;
         uint32_t engine = shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU};
@@ -289,8 +310,7 @@ sm_status sm_ndimage_dense_composite_filter(sm_context* context, const sm_array*
             route.execution = SM_EXECUTION_CPU;
         if (route.precision == SM_PRECISION_STRICT && route.execution == SM_EXECUTION_GPU && dtype != SM_FLOAT32)
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
-        uint64_t work = 0;
-        if (sm_checked_mul(shape.elements, std::max(first.taps.taps.size(), second.taps.taps.size()), &work) != SM_OK) work = UINT64_MAX;
+        const uint64_t work = std::max(ndimage::routing_work(first), ndimage::routing_work(second));
         const router::Decision decision = router::decide(context, ndimage::dense_minmax_family, route, dtype, work);
         const uint64_t bytes = shape.elements * array::dtype_size(dtype);
         const bool chained = op != ndimage::DenseComposite::gradient && op != ndimage::DenseComposite::laplace;
@@ -413,10 +433,8 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
                 out_dtype != SM_FLOAT32)
                 throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
 
-            uint64_t work = 0;
-            if (sm_checked_mul(shape.elements, mm.taps.taps.size(), &work) != SM_OK) work = UINT64_MAX;
             const router::Decision decision =
-                router::decide(context, ndimage::dense_minmax_family, route, input->dtype, work);
+                router::decide(context, ndimage::dense_minmax_family, route, input->dtype, ndimage::routing_work(mm));
 
             sm::detail::BufferPtr result;
             uint32_t engine = shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU};
@@ -446,11 +464,6 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
         }
 
         sm_route_options route = *options;
-        // Wide 1-D windows reuse their overlapping samples on the CPU. The
-        // generic Metal kernel revisits every tap for every output.
-        if (route.execution == SM_EXECUTION_AUTO && ndimage::use_sliding_rank(plan) &&
-            (shape.elements < 65536 || k > 64))
-            route.execution = SM_EXECUTION_CPU;
         if (route.execution != SM_EXECUTION_CPU && !ndimage::gpu_supports_rank(plan)) {
             if (route.execution == SM_EXECUTION_GPU)
                 throw Error(SM_ENOTSUP, "the array or rank window exceeds GPU rank filter limits");
@@ -462,10 +475,8 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
             out_dtype != SM_FLOAT32)
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
 
-        uint64_t work = 0;
-        if (sm_checked_mul(shape.elements, k, &work) != SM_OK) work = UINT64_MAX;
         const router::Decision decision =
-            router::decide(context, ndimage::rank_family, route, input->dtype, work);
+            router::decide(context, ndimage::rank_family, route, input->dtype, ndimage::routing_work(plan));
 
         sm::detail::BufferPtr result;
         uint32_t engine = shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU};
@@ -473,21 +484,25 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
         std::string reason;
         if (!shape.elements) {
             result = array::allocate(context, 0);
-        } else if (decision.engine == SM_EXECUTION_GPU) {
+        } else {
 #if defined(SM_ENABLE_METAL)
-            const bool allow_fallback = options->execution == SM_EXECUTION_AUTO;
-            result = ndimage::run_gpu_rank(context, plan, *input, allow_fallback, reason);
-            if (result) {
-                compute_dtype = SM_FLOAT32;
-            } else {
-                engine = SM_EXECUTION_CPU;
-                result = ndimage::run_cpu_rank(context, plan, input->data);
+            if (engine == SM_EXECUTION_CPU && sm::detail::array::is_float(input->dtype) &&
+                router::decide(context, ndimage::special_rank_family, route, input->dtype,
+                               ndimage::routing_work(shape, plan.taps)).engine == SM_EXECUTION_GPU) {
+                result = ndimage::run_cpu_rank(context, plan, input->data,
+                                               ndimage::special_rank_samples * sm::detail::parallel::hardware_lanes());
+                if (!result) engine = SM_EXECUTION_GPU;
+            }
+            if (engine == SM_EXECUTION_GPU) {
+                const bool allow_fallback = options->execution == SM_EXECUTION_AUTO;
+                result = ndimage::run_gpu_rank(context, plan, *input, allow_fallback, reason);
+                if (result) compute_dtype = SM_FLOAT32;
+                else engine = SM_EXECUTION_CPU;
             }
 #else
-            throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
+            if (engine == SM_EXECUTION_GPU) throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
 #endif
-        } else {
-            result = ndimage::run_cpu_rank(context, plan, input->data);
+            if (!result) result = ndimage::run_cpu_rank(context, plan, input->data);
         }
         array::publish(out, std::move(result), out_dtype, shape);
         array::report(info, engine, compute_dtype, reason.c_str());

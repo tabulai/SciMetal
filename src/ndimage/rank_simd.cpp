@@ -2,16 +2,20 @@
 // once in the input's own type. Rows are extended by the boundary mode and
 // split into the program's phases once, then shared by all windows they meet.
 // The channels of a pixel are filtered one after the other.
-// NaNs and mixed signed zeros, whose results depend on SciPy's order of
-// comparisons, are recomputed one window at a time.
+// Results of windows with NaNs or zeros of both signs depend on SciPy's order of
+// comparisons: these are recomputed, in bulk where all samples of a window compare
+// alike, as in masked images, and else one window at a time.
 #include "morphology.hpp"
 #include "rank_machine.hpp"
 #include "rank_select.hpp"
 #include "row_layout.hpp"
+#include "core/worker_team.hpp"
 #include "shares.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <list>
 #include <mutex>
 #include <type_traits>
@@ -76,6 +80,28 @@ std::shared_ptr<const Program> find_program(const Layout& layout, int rank, bool
     return program;
 }
 
+// How many samples lanes may select from in windows that are done one at a time.
+class Budget {
+public:
+    Budget(uint64_t patience, uint64_t items) noexcept : patience_(patience), items_(items) {}
+    void progress(uint64_t items) noexcept { done_.fetch_add(items, std::memory_order_relaxed); }
+    // False if more than that was needed, and as much again is to be expected.
+    bool pay(uint64_t samples) noexcept {
+        const uint64_t spent = spent_.fetch_add(samples, std::memory_order_relaxed) + samples;
+        if (spent <= patience_) return true;
+        const double done = static_cast<double>(done_.load(std::memory_order_relaxed)) / static_cast<double>(items_);
+        if (static_cast<double>(spent) * (1 - done) <= static_cast<double>(patience_) * done) return true;
+        exceeded_.store(true, std::memory_order_relaxed);
+        return false;
+    }
+    bool exceeded() const noexcept { return exceeded_.load(std::memory_order_relaxed); }
+
+private:
+    uint64_t patience_, items_;
+    std::atomic<uint64_t> spent_{0}, done_{0};
+    std::atomic<bool> exceeded_{false};
+};
+
 // One lane: its machine and the source rows it has prepared.
 template<class In> class Lane {
     using T = typename Samples<In>::T;
@@ -83,11 +109,11 @@ template<class In> class Lane {
 
 public:
     // `segment` is the most pixels a run gets.
-    Lane(const RankPlan& plan, const Layout& layout, const Program& program, const In* input, In cval, size_t segment)
-        : plan_(plan), rows_(layout.rows), taps_(layout.taps), program_(program), machine_(program), input_(input), cval_(cval),
+    Lane(const RankPlan& plan, const Layout& layout, const Program& program, const In* input, In cval, size_t segment, Budget& budget)
+        : plan_(plan), budget_(budget), rows_(layout.rows), taps_(layout.taps), program_(program), machine_(program), input_(input), cval_(cval),
           phases_(static_cast<size_t>(program.phases)), channels_(static_cast<size_t>(layout.rows.channels)),
           sources_(layout.rows.sources.size()), slots_(2 * sources_ * channels_), at_(sources_ * channels_), wanted_(sources_),
-          pointers_(sources_ * phases_), window_(plan.taps.taps.size()) {
+          pointers_(sources_ * phases_), window_(plan.taps.taps.size()), samples_of_(window_.size()), alike_(machine_.tiles()) {
         const size_t tiles = segment / phases_ + 1 + static_cast<size_t>(program.reach) + 2 * vector;
         stride_ = (tiles * sizeof(T) + 127) / 128 * 128 / sizeof(T);
         samples_.reset(new T[stride_ * phases_ * slots_.size() + 128 / sizeof(T)]);
@@ -100,13 +126,14 @@ public:
     }
 
     // Output rows r .. r + program.rows - 1, which lie in one plane if they exist, pixels x .. x + n - 1.
+    // Incomplete if the budget is exceeded.
     void run(int64_t r, int64_t x, size_t n, void* output) {
         const RowLayout::Offsets at = rows_.position(r);
         for (size_t s = 0; s < sources_; ++s) wanted_[s] = rows_.row_of(at, rows_.sources[s], plan_.mode);
         for (size_t c = 0; c < channels_; ++c) prepare(c, x, n);
         const int rows = rows_.axes ? static_cast<int>(std::min<int64_t>(program_.rows, rows_.height - at[rows_.axes - 1])) : 1;
         const size_t tiles = (n + phases_ - 1) / phases_, step = machine_.tiles();
-        for (size_t t = 0; t < tiles; t += step) {
+        for (size_t t = 0; t < tiles && !budget_.exceeded(); t += step) {
             const size_t count = std::min(step, tiles - t), pixels = std::min(count * phases_, n - t * phases_);
             for (size_t c = 0; c < channels_; ++c) {
                 for (size_t s = 0; s < sources_; ++s)
@@ -251,21 +278,92 @@ private:
     // A network gives NaN for a window that holds any NaN, and a zero of
     // unspecified sign for one with both. The latter needs a -0.0 in some source row.
     void repair(size_t c, size_t k, size_t x, T* values, size_t pixels) {
+        bool nans = false, zeros = false;
+        for (size_t i = 0; i < pixels; ++i) nans |= values[i] != values[i], zeros |= values[i] == 0;
+        // Zeros first: windows with NaNs may turn out to give one.
+        if (zeros && any_negative_zero(c)) repair(c, k, x, values, pixels, false);
+        if (nans) repair(c, k, x, values, pixels, true);
+    }
+    void repair(size_t c, size_t k, size_t x, T* values, size_t pixels, bool nan) {
         const std::vector<network::Tap>& taps = taps_[k];
-        int8_t signed_zeros = -1;
-        for (size_t i = 0; i < pixels; ++i) {
-            const bool nan = std::isnan(values[i]);
-            if (!nan) {
-                if (values[i] != 0) continue;
-                if (signed_zeros < 0) signed_zeros = any_negative_zero(c);
-                if (!signed_zeros) continue;
+        const auto wrong = [&](T value) { return nan ? value != value : value == 0; };
+        const auto samples_of = [&](size_t tap, size_t phase) {
+            const size_t at = x + phase + static_cast<size_t>(program_.lead + taps[tap].column);
+            return row(at_[c * sources_ + static_cast<size_t>(taps[tap].row)]) + at % phases_ * stride_ + at / phases_;
+        };
+        const bool uniform = all_alike(c, x / phases_, (pixels + phases_ - 1) / phases_, nan);
+        for (size_t phase = 0; phase < std::min(phases_, pixels); ++phase) {
+            const size_t count = (pixels - phase + phases_ - 1) / phases_;
+            if (uniform) {
+                const T* const chosen = samples_of(tap_among_alike(nan), phase);
+                for (size_t i = 0; i < count; ++i) values[phase + i * phases_] = nan ? quiet(chosen[i]) : chosen[i];
+                continue;
             }
-            for (size_t t = 0; t < taps.size(); ++t) {
-                const size_t at = x + i + static_cast<size_t>(program_.lead + taps[t].column);
-                window_[t] = static_cast<double>(row(at_[c * sources_ + static_cast<size_t>(taps[t].row)])[at % phases_ * stride_ + at / phases_]);
+            size_t left = 0;
+            for (size_t i = 0; i < count; ++i) left += wrong(values[phase + i * phases_]);
+            if (!left) continue;
+            for (size_t t = 0; t < taps.size(); ++t) samples_of_[t] = samples_of(t, phase);
+            const T* const chosen = left > 1 && find_alike(count, nan) ? samples_of_[tap_among_alike(nan)] : nullptr;
+            for (size_t i = 0; i < count; ++i) {
+                T& value = values[phase + i * phases_];
+                if (!wrong(value)) continue;
+                if (chosen && alike_[i]) {
+                    value = nan ? quiet(chosen[i]) : chosen[i];
+                    continue;
+                }
+                for (size_t t = 0; t < taps.size(); ++t) window_[t] = static_cast<double>(samples_of_[t][i]);
+                value = static_cast<T>(select_rank(window_.data(), window_.size(), plan_.rank, nan));
+                spent_ += taps.size();
+                if (spent_ >= 4096 && !budget_.pay(std::exchange(spent_, 0))) return;
             }
-            values[i] = static_cast<T>(select_rank(window_.data(), window_.size(), plan_.rank, nan));
         }
+    }
+    static T quiet(T value) noexcept {  // as float32 becomes on the way through double
+        if constexpr (std::is_same_v<T, float>) return std::bit_cast<float>(std::bit_cast<uint32_t>(value) | 0x00400000u);
+        else return value;
+    }
+    // Whether tiles t .. t + count - 1 see nothing but zeros, or nothing but NaNs.
+    bool all_alike(size_t c, size_t t, size_t count, bool nan) const noexcept {
+        for (size_t s = 0; s < sources_; ++s)
+            for (size_t phase = 0; phase < phases_; ++phase) {
+                const T* const from = row(at_[c * sources_ + s]) + phase * stride_ + t;
+                bool alike = true;
+                if (nan) for (size_t i = 0; i < count + static_cast<size_t>(program_.reach); ++i) alike &= from[i] != from[i];
+                else for (size_t i = 0; i < count + static_cast<size_t>(program_.reach); ++i) alike &= from[i] == 0;
+                if (!alike) return false;
+            }
+        return true;
+    }
+    // Marks the windows of nothing but zeros, or nothing but NaNs. False if there are none.
+    bool find_alike(size_t count, bool nan) noexcept {
+        Mark* const __restrict alike = alike_.data();
+        std::fill_n(alike, count, ~Mark{0});
+        for (size_t t = 0; t < window_.size(); ++t) {
+            const T* const __restrict from = samples_of_[t];
+            Mark any = 0;
+            if (nan) for (size_t i = 0; i < count; ++i) any |= alike[i] &= from[i] != from[i] ? ~Mark{0} : Mark{0};
+            else for (size_t i = 0; i < count; ++i) any |= alike[i] &= from[i] == 0 ? ~Mark{0} : Mark{0};
+            if (!any) return false;
+        }
+        return true;
+    }
+    // The tap whose sample the scalar selection returns if all compare alike: its
+    // comparisons then have the same outcomes whatever the samples are.
+    size_t tap_among_alike(bool nan) {
+        size_t& tap = among_alike_[nan];
+        if (tap != SIZE_MAX) return tap;
+        const size_t n = window_.size();
+        if (nan) {  // the payload tells
+            constexpr uint64_t pattern = uint64_t{0x7ff8} << 48;
+            for (size_t t = 0; t < n; ++t) window_[t] = std::bit_cast<double>(pattern | t);
+            return tap = static_cast<size_t>(std::bit_cast<uint64_t>(select_rank(window_.data(), n, plan_.rank, true)) & ~pattern);
+        }
+        size_t found = 0;  // bit by bit from the sign
+        for (size_t bit = 1; bit < n; bit *= 2) {
+            for (size_t t = 0; t < n; ++t) window_[t] = t & bit ? -0.0 : 0.0;
+            if (std::signbit(select_rank(window_.data(), n, plan_.rank, false))) found |= bit;
+        }
+        return tap = found;
     }
     bool any_negative_zero(size_t c) {
         for (size_t s = 0; s < sources_; ++s) {
@@ -300,6 +398,7 @@ private:
         template<class V> void operator()(V* p) const noexcept { delete[] p; }
     };
     const RankPlan& plan_;
+    Budget& budget_;
     const RowLayout& rows_;
     const std::vector<std::vector<network::Tap>>& taps_;
     const Program& program_;
@@ -312,12 +411,18 @@ private:
     std::vector<int64_t> wanted_;       // row number of each source, or -1 for the constant
     std::vector<const T*> pointers_;
     std::vector<double> window_;
+    using Mark = std::conditional_t<sizeof(T) == 8, uint64_t, std::conditional_t<sizeof(T) == 4, uint32_t, T>>;
+    std::vector<const T*> samples_of_;  // of a repair: per tap
+    std::vector<Mark> alike_;           // per window
+    size_t among_alike_[2] = {SIZE_MAX, SIZE_MAX};
+    uint64_t spent_ = 0;
     std::unique_ptr<T[], Release> samples_, buffer_;
     std::unique_ptr<In[], Release> gathered_, pixels_;
     uint64_t clock_ = 0;
 };
 
-template<class In> void filter(const RankPlan& plan, const Layout& layout, const Program& program, const void* input, void* output) {
+// False if far more than `patience` samples would have to be selected from one window at a time.
+template<class In> bool filter(const RankPlan& plan, const Layout& layout, const Program& program, const void* input, void* output, uint64_t patience) {
     using T = typename Samples<In>::T;
     const RowLayout& all = layout.rows;
     const In cval = array::cast_double_ndimage<In>(plan.cval);
@@ -338,11 +443,12 @@ template<class In> void filter(const RankPlan& plan, const Layout& layout, const
     const uint64_t most = 1 + static_cast<uint64_t>(15000.0 / unit);
 
     parallel::Shares shares(items, lanes, 2 * most);
-    parallel::run_lanes(lanes, [&](unsigned index) {
+    Budget budget(patience, items);
+    parallel::run_team(lanes, [&](unsigned index) {
         uint64_t begin, end;
         bool fresh;
         if (!shares.next(index, most, begin, end, fresh)) return;
-        Lane<In> lane(plan, layout, program, static_cast<const In*>(input), cval, std::min(segment, width));
+        Lane<In> lane(plan, layout, program, static_cast<const In*>(input), cval, std::min(segment, width), budget);
         do {
             for (uint64_t i = begin; i < end; ++i) {
                 const uint64_t group = i % static_cast<uint64_t>(groups), strip = i / static_cast<uint64_t>(groups);
@@ -350,37 +456,41 @@ template<class In> void filter(const RankPlan& plan, const Layout& layout, const
                 const int64_t plane = static_cast<int64_t>(strip / segments);
                 lane.run(plane * all.height + static_cast<int64_t>(group) * rows, static_cast<int64_t>(x), std::min(segment, width - x), output);
             }
-        } while (shares.next(index, most, begin, end, fresh));
+            budget.progress(end - begin);
+        } while (!budget.exceeded() && shares.next(index, most, begin, end, fresh));
     });
+    return !budget.exceeded();
 }
 
 } // namespace
 
-bool run_cpu_rank_network(const RankPlan& plan, const void* input, void* output) {
+RankOutcome run_cpu_rank_network(const RankPlan& plan, const void* input, void* output, uint64_t patience) {
     const size_t count = plan.taps.taps.size();
-    if (count < 3 || count > 4096) return false;
+    if (count < 3 || count > 4096) return RankOutcome::declined;
     const Layout layout(plan);
     // Half of a register at least must be left for the chunk itself, beside
     // the entries that windows reach to the right (network::Program::reach).
     const int64_t most = static_cast<int64_t>(network::register_bytes / array::dtype_size(plan.in_dtype)) / 2 - 4;
-    if ((layout.rows.right - layout.rows.left) / 4 + 2 > most) return false;
+    if ((layout.rows.right - layout.rows.left) / 4 + 2 > most) return RankOutcome::declined;
     const std::shared_ptr<const Program> program = find_program(layout, static_cast<int>(plan.rank), plan.shape.elements < 8192);
-    if (!program || program->reach > most) return false;
+    if (!program || program->reach > most) return RankOutcome::declined;
+    const auto run = [&]<class In>(In) {
+        return filter<In>(plan, layout, *program, input, output, patience) ? RankOutcome::done : RankOutcome::gave_up;
+    };
     switch (plan.in_dtype) {
-    case SM_FLOAT64: filter<double>(plan, layout, *program, input, output); break;
-    case SM_FLOAT32: filter<float>(plan, layout, *program, input, output); break;
+    case SM_FLOAT64: return run(double{});
+    case SM_FLOAT32: return run(float{});
     case SM_BOOL:
-    case SM_UINT8: filter<uint8_t>(plan, layout, *program, input, output); break;
-    case SM_UINT16: filter<uint16_t>(plan, layout, *program, input, output); break;
-    case SM_UINT32: filter<uint32_t>(plan, layout, *program, input, output); break;
-    case SM_UINT64: filter<uint64_t>(plan, layout, *program, input, output); break;
-    case SM_INT8: filter<int8_t>(plan, layout, *program, input, output); break;
-    case SM_INT16: filter<int16_t>(plan, layout, *program, input, output); break;
-    case SM_INT32: filter<int32_t>(plan, layout, *program, input, output); break;
-    case SM_INT64: filter<int64_t>(plan, layout, *program, input, output); break;
-    default: return false;
+    case SM_UINT8: return run(uint8_t{});
+    case SM_UINT16: return run(uint16_t{});
+    case SM_UINT32: return run(uint32_t{});
+    case SM_UINT64: return run(uint64_t{});
+    case SM_INT8: return run(int8_t{});
+    case SM_INT16: return run(int16_t{});
+    case SM_INT32: return run(int32_t{});
+    case SM_INT64: return run(int64_t{});
+    default: return RankOutcome::declined;
     }
-    return true;
 }
 
 } // namespace sm::detail::ndimage

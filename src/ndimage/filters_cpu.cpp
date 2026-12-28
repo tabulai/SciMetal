@@ -1716,6 +1716,8 @@ void dispatch_pass(const Pass& pass, uint32_t src_dtype, uint32_t dst_dtype, con
             minmax_copy(pass, src_dtype, dst_dtype, src, dst, op);
             return;
         }
+        if (src_dtype == dst_dtype && (op == StoreOp::write || op == StoreOp::add || op == StoreOp::sub) &&
+            run_cpu_minmax_exact(pass, src_dtype, src, dst, op == StoreOp::write ? 0 : op == StoreOp::add ? 1 : -1)) return;
         const bool tiles = pass.inner >= min_tile_columns && pass.size <= max_ring_taps;
         if (pass.kind == SM_NDIMAGE_MAXIMUM) {
             if (tiles) minmax_tiles_impl<true>(pass, src_dtype, dst_dtype, src, dst, op);
