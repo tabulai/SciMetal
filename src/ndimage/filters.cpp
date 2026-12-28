@@ -1,5 +1,6 @@
 // scipy.ndimage separable, dense, and composite filters: argument validation, routing and the C ABI.
 #include "filters.hpp"
+#include "filters_cpu_fir.hpp"
 #include "core/dense_correlate.hpp"
 #include "core/router.hpp"
 #include "ndimage_kernels.h"
@@ -26,6 +27,13 @@ namespace {
 // above it sometimes 0.8 times as fast (few taps along the innermost axis):
 // in between, the engines are within half a millisecond of each other.
 constexpr router::Family family{"ndimage.separable_filter", uint64_t{80} << 20};
+// Where the performance cores can filter in single precision (filters_cpu_fir.hpp),
+// that wins long before the GPU's fixed cost pays off. From about here on they
+// take half the double-precision engine's time or less (0.1 to 0.2 ms against 0.2
+// to 0.5): 0.2 M elements for a 2-D Gaussian of sigma 3, 0.5 M for a 3-tap sobel,
+// 0.9 M for 9 taps along the innermost axis. A uniform pass along another axis is
+// a tie until 2 M. Below, a call keeps its double precision.
+constexpr router::Family lane_family{"ndimage.separable_filter", uint64_t{8} << 20};
 // Dense N-D correlation crossover (elements x non-zero taps), calibrated on
 // applegpu_g13d with bench/ndimage_filters.py --calibrate:
 //   5x5 2048^2 (100 Mi): CPU 1.04 ms vs GPU 1.42 ms (cpu wins)
@@ -261,6 +269,13 @@ uint64_t composite_routing_work(const CompositePlan& plan) {
     return work;
 }
 
+// The crossover that applies to a plan. Whether the cores cover it only
+// matters between the two.
+router::Family family_for(const auto& plan, const sm_route_options& route, uint64_t work) {
+    const bool between = work >= lane_family.gpu_min_work && work < family.gpu_min_work;
+    return between && route.execution == SM_EXECUTION_AUTO && fir::lanes_cover(plan) ? lane_family : family;
+}
+
 struct SeparableDecomposition {
     bool ok = false;
     std::vector<uint32_t> axes;
@@ -444,8 +459,9 @@ sm_status sm_ndimage_separable_filter_to(sm_context* context, const sm_array* in
         if (route.precision == SM_PRECISION_STRICT && route.execution == SM_EXECUTION_GPU &&
             plan.out_dtype != SM_FLOAT32)
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
+        const uint64_t work = ndimage::routing_work(plan);
         const router::Decision decision =
-            router::decide(context, ndimage::family, route, plan.dtype, ndimage::routing_work(plan));
+            router::decide(context, ndimage::family_for(plan, route, work), route, plan.dtype, work);
 
         sm::detail::BufferPtr result;
         // The CPU engine accumulates in double whatever the array's dtype.
@@ -457,7 +473,8 @@ sm_status sm_ndimage_separable_filter_to(sm_context* context, const sm_array* in
         } else if (decision.engine == SM_EXECUTION_GPU) {
 #if defined(SM_ENABLE_METAL)
             const bool allow_fallback = options->execution == SM_EXECUTION_AUTO;
-            result = ndimage::run_gpu(context, plan, *input, allow_fallback, reason);
+            result = ndimage::run_gpu(context, plan, *input, allow_fallback, reason, /*dense_safe=*/false,
+                                      allow_fallback ? &engine : nullptr);
             if (result) {
                 compute_dtype = SM_FLOAT32;
             } else {
@@ -578,15 +595,17 @@ sm_status sm_ndimage_dense_filter(sm_context* context, const sm_array* input,
                     if (decision.engine == SM_EXECUTION_GPU) {
 #if defined(SM_ENABLE_METAL)
                         std::string reason;
+                        uint32_t engine = SM_EXECUTION_GPU;
                         // Allow the optional rank-1 separable attempt to decline
                         // cleanly into the dense GPU/CPU path if its split factors
                         // or symmetric pair sums overflow float32.
                         sm::detail::BufferPtr result =
                             ndimage::run_gpu(context, sep_plan, *input, /*allow_cpu_fallback=*/true, reason,
-                                             /*dense_safe=*/true);
+                                             /*dense_safe=*/true,
+                                             options->execution == SM_EXECUTION_AUTO ? &engine : nullptr);
                         if (result) {
                             array::publish(out, std::move(result), out_dtype, shape);
-                            array::report(info, SM_EXECUTION_GPU, SM_FLOAT32, reason.c_str());
+                            array::report(info, engine, SM_FLOAT32, reason.c_str());
                             return;
                         }
 #else
@@ -669,8 +688,9 @@ sm_status sm_ndimage_composite_filter(sm_context* context, const sm_array* input
         if (route.precision == SM_PRECISION_STRICT && route.execution == SM_EXECUTION_GPU &&
             plan.out_dtype != SM_FLOAT32)
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
+        const uint64_t work = ndimage::composite_routing_work(plan);
         const router::Decision decision =
-            router::decide(context, ndimage::family, route, plan.in_dtype, ndimage::composite_routing_work(plan));
+            router::decide(context, ndimage::family_for(plan, route, work), route, plan.in_dtype, work);
 
         sm::detail::BufferPtr result;
         uint32_t engine = plan.shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU};
@@ -681,7 +701,8 @@ sm_status sm_ndimage_composite_filter(sm_context* context, const sm_array* input
         } else if (decision.engine == SM_EXECUTION_GPU) {
 #if defined(SM_ENABLE_METAL)
             const bool allow_fallback = options->execution == SM_EXECUTION_AUTO;
-            result = ndimage::run_gpu_composite(context, plan, *input, allow_fallback, reason);
+            result = ndimage::run_gpu_composite(context, plan, *input, allow_fallback, reason,
+                                                allow_fallback ? &engine : nullptr);
             if (result) {
                 compute_dtype = SM_FLOAT32;
             } else {

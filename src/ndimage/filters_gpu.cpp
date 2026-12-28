@@ -7,6 +7,7 @@
 // the widened result directly, so no pass ever reads a float64 and no separate
 // conversion pass runs (probes/README.md, rules 1 and 2).
 #include "filters.hpp"
+#include "filters_gpu_fir.hpp"
 #include "ndimage_kernels.h"
 #include "runtime/metal_compute.hpp"
 #include "sm/detail/trace.hpp"
@@ -184,6 +185,15 @@ uint32_t symmetry_index(Symmetry symmetry) {
 }
 constexpr double float32_overflow_threshold = 0x1.ffffffp127;
 
+// The end of a run_gpu_fir call: true when it settled the call, one way or the other.
+bool settled_by_fir(const BufferPtr& result, const std::string& refusal, bool bad_input, bool allow_cpu_fallback) {
+    if (!result && !refusal.empty() && !allow_cpu_fallback) {
+        throw Error(SM_ENOTSUP, bad_input ? refusal
+                                          : "values exceed single-precision range; forced GPU cannot fall back to CPU");
+    }
+    return result || !refusal.empty();
+}
+
 bool overflows_float32(double value) noexcept {
     return std::isfinite(value) && std::fabs(value) >= float32_overflow_threshold;
 }
@@ -320,7 +330,7 @@ std::string check_composite_gain_range(const CompositePlan& plan, const array::C
 } // namespace
 
 BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, bool allow_cpu_fallback,
-                  std::string& overflow_reason, bool dense_safe) {
+                  std::string& overflow_reason, bool dense_safe, uint32_t* engine) {
     static std::atomic<uint32_t> capacities[2][3] = {};
     trace_mark("enter");
     overflow_reason = check_parameters_range(plan);
@@ -334,6 +344,16 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
     const size_t count = plan.passes.size();
     const uint64_t elements = plan.shape.elements;
     const bool input_is_double = plan.dtype == SM_FLOAT64;
+    {
+        bool bad_input = false;
+        const auto check = [&](const array::ConvertReport& report) -> std::string {
+            const char* error = report.filter_input_range_error();
+            bad_input = error != nullptr;
+            return error ? error : check_gain_range(plan, report, input_is_double);
+        };
+        BufferPtr result = run_gpu_fir(context, plan, input, check, overflow_reason, dense_safe, engine);
+        if (settled_by_fir(result, overflow_reason, bad_input, allow_cpu_fallback)) return result;
+    }
     const uint32_t out_dtype = plan.out_dtype ? plan.out_dtype : plan.dtype;
     const bool direct_f64_store = out_dtype == SM_FLOAT64;
     const bool needs_post_cast = array::is_int_or_bool(out_dtype);
@@ -476,7 +496,7 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
 }
 
 BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, const sm_array& input,
-                            bool allow_cpu_fallback, std::string& overflow_reason) {
+                            bool allow_cpu_fallback, std::string& overflow_reason, uint32_t* engine) {
     static std::atomic<uint32_t> capacities[2][3] = {};
     for (const auto& chain : plan.chains) {
         overflow_reason = check_passes_parameters_range(chain);
@@ -490,6 +510,16 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
 
     const uint64_t elements = plan.shape.elements;
     const bool input_is_double = plan.in_dtype == SM_FLOAT64;
+    {
+        bool bad_input = false;
+        const auto check = [&](const array::ConvertReport& report) -> std::string {
+            const char* error = report.filter_input_range_error();
+            bad_input = error != nullptr;
+            return error ? error : check_composite_gain_range(plan, report, input_is_double);
+        };
+        BufferPtr result = run_gpu_fir(context, plan, input, check, overflow_reason, engine);
+        if (settled_by_fir(result, overflow_reason, bad_input, allow_cpu_fallback)) return result;
+    }
     const bool direct_f64_store = plan.out_dtype == SM_FLOAT64;
     const bool needs_post_cast = array::is_int_or_bool(plan.out_dtype);
 
