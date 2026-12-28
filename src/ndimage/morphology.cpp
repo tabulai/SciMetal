@@ -1,6 +1,7 @@
 // scipy.ndimage dense min/max morphology and rank/median/percentile filters:
 // argument validation, routing, and C ABI entrypoints.
 #include "morphology.hpp"
+#include "order_times.hpp"
 #include "morphology_kernels.h"
 #include "core/router.hpp"
 #include "sm/detail/parallel.hpp"
@@ -14,15 +15,6 @@
 namespace sm::detail::ndimage {
 namespace {
 
-// AUTO crossovers in element-taps, calibrated on applegpu_g13d (M1 Ultra, 16
-// P-cores). The CPU engines take many pixels to an instruction in the array's own
-// type, and win at every size up to 8192^2 but for two kinds of float filters:
-// - medians of 3x3, 5x5 and 7x7, for which the GPU has kernels of their own: it wins
-//   for float64 from 2800^2, 1700^2 and 1200^2, and for float32 only from 4000^2 to 7000^2;
-// - structuring elements: 7x7 breaks even around 3000^2.
-constexpr router::Family dense_minmax_family{"ndimage.minmax_filter", uint64_t{440} << 20};
-constexpr router::Family rank_family{"ndimage.rank_filter", uint64_t{72} << 20};
-constexpr uint64_t single_rank_advantage = 8;  // of the CPU for float32 over float64
 // Many windows with NaNs, or with zeros of both signs, hold the CPU up. From this size on the GPU,
 // which pays no regard to them, takes over once they have cost every lane about 0.3 ms.
 constexpr router::Family special_rank_family{"ndimage.rank_filter", uint64_t{1} << 20};
@@ -199,21 +191,19 @@ bool gpu_supports_rank(const RankPlan& plan) noexcept {
     return work <= gpu_max_morph_work;
 }
 
-// The router's work figures: element-taps, or 0 where the CPU wins at any size.
 static uint64_t routing_work(const array::Shape& shape, const MorphTapTable& taps) {
     uint64_t work = 0;
     return sm_checked_mul(shape.elements, taps.taps.size(), &work) == SM_OK ? work : UINT64_MAX;
 }
-static uint64_t routing_work(const DenseMinMaxPlan& plan) {
-    const bool floats = plan.in_dtype == SM_FLOAT64 || plan.in_dtype == SM_FLOAT32;
-    return floats && plan.taps.has_structure ? routing_work(plan.shape, plan.taps) : 0;
-}
-static uint64_t routing_work(const RankPlan& plan) {
-    const uint32_t side = plan.fshape[0];
-    if (plan.shape.ndim != 2 || !plan.all_true_footprint || plan.fshape[1] != side || side > 7 || side % 2 == 0 ||
-        plan.rank != side * side / 2) return 0;
-    const uint64_t work = routing_work(plan.shape, plan.taps);
-    return plan.in_dtype == SM_FLOAT64 ? work : plan.in_dtype == SM_FLOAT32 ? work / single_rank_advantage : 0;
+
+// The engine for a call by what `times` expects of both, if there is a choice.
+static router::Decision decide(sm_context* context, const sm_route_options& route, uint32_t dtype, auto&& times) {
+#if defined(SM_ENABLE_METAL)
+    if (route.execution == SM_EXECUTION_AUTO) return router::decide(context, times(), route, dtype);
+#else
+    (void)times;
+#endif
+    return router::decide(context, router::Times{}, route, dtype);
 }
 
 } // namespace sm::detail::ndimage
@@ -248,7 +238,7 @@ sm_status sm_ndimage_minmax_filter(sm_context* context, const sm_array* input,
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
 
         const router::Decision decision =
-            router::decide(context, ndimage::dense_minmax_family, route, input->dtype, ndimage::routing_work(plan));
+            ndimage::decide(context, route, input->dtype, [&] { return ndimage::footprint_times(context, *input, plan); });
 
         sm::detail::BufferPtr result;
         uint32_t engine = shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU};
@@ -310,8 +300,8 @@ sm_status sm_ndimage_dense_composite_filter(sm_context* context, const sm_array*
             route.execution = SM_EXECUTION_CPU;
         if (route.precision == SM_PRECISION_STRICT && route.execution == SM_EXECUTION_GPU && dtype != SM_FLOAT32)
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
-        const uint64_t work = std::max(ndimage::routing_work(first), ndimage::routing_work(second));
-        const router::Decision decision = router::decide(context, ndimage::dense_minmax_family, route, dtype, work);
+        const router::Decision decision =
+            ndimage::decide(context, route, dtype, [&] { return ndimage::footprint_times(context, *input, first, &second); });
         const uint64_t bytes = shape.elements * array::dtype_size(dtype);
         const bool chained = op != ndimage::DenseComposite::gradient && op != ndimage::DenseComposite::laplace;
 
@@ -434,7 +424,7 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
                 throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
 
             const router::Decision decision =
-                router::decide(context, ndimage::dense_minmax_family, route, input->dtype, ndimage::routing_work(mm));
+                ndimage::decide(context, route, input->dtype, [&] { return ndimage::footprint_times(context, *input, mm); });
 
             sm::detail::BufferPtr result;
             uint32_t engine = shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU};
@@ -476,7 +466,7 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
 
         const router::Decision decision =
-            router::decide(context, ndimage::rank_family, route, input->dtype, ndimage::routing_work(plan));
+            ndimage::decide(context, route, input->dtype, [&] { return ndimage::rank_times(context, *input, plan); });
 
         sm::detail::BufferPtr result;
         uint32_t engine = shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU};

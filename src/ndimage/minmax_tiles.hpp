@@ -48,11 +48,6 @@ struct TileProgram {
 std::optional<TileProgram> plan_minmax_tiles(const Plan&);
 std::optional<TileProgram> plan_minmax_tiles(const CompositePlan&);
 
-// The router's work figure (filters.cpp, routing_work) for a plan the tiles
-// take, 0 for any other. Their cost hardly depends on the windows or on the
-// number of passes, so they pay off much earlier than the general kernels.
-uint64_t minmax_tiles_work(const Plan&);
-uint64_t minmax_tiles_work(const CompositePlan&);
 // Whether integers of this plan stay integers on the GPU (unsigned 32 and
 // 64-bit differences must wrap around, which float32 does not).
 bool minmax_tiles_keep_integers(const CompositePlan&) noexcept;

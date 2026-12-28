@@ -3,6 +3,7 @@
 #include "filters_cpu_fir.hpp"
 #if defined(SM_ENABLE_METAL)
 #include "minmax_tiles.hpp"
+#include "order_times.hpp"
 #endif
 #include "core/dense_correlate.hpp"
 #include "core/router.hpp"
@@ -260,17 +261,27 @@ uint64_t minmax_operations(const std::vector<Pass>& passes) {
     return operations;
 }
 
+// Uniform filters keep a running sum in double precision on the CPU. It takes the same
+// for any window, and less than single precision, on either engine, from about 16 taps on.
+constexpr uint64_t uniform_single_taps = 16;
+bool running_sum_wins(const std::vector<Pass>& passes) {
+    uint64_t taps = 0;
+    for (const Pass& pass : passes) {
+        if (pass.kind != SM_NDIMAGE_UNIFORM) return false;
+        taps += pass.size;
+    }
+    return taps > uniform_single_taps * passes.size();
+}
+
 // The router's work figure: elements x CPU operations over all passes, or 0
 // (never worth the GPU) when the GPU would have to do disproportionately more.
 uint64_t routing_work(const Plan& plan) {
-#if defined(SM_ENABLE_METAL)
-    if (const uint64_t work = minmax_tiles_work(plan)) return work;
-#endif
     if (native_minmax(plan.passes, plan.dtype, plan.out_dtype))
         return plan.dtype == SM_FLOAT64 ? saturating_mul(plan.shape.elements, minmax_operations(plan.passes)) : 0;
     uint64_t operations = 0;
     for (const Pass& pass : plan.passes) operations = saturating_add(operations, cpu_operations(pass));
     const uint64_t work = saturating_mul(plan.shape.elements, operations);
+    if (running_sum_wins(plan.passes)) return 0;
     if (gpu_tap_elements(plan) / gpu_taps_per_cpu_operation > work) return 0;
     return work;
 }
@@ -283,9 +294,6 @@ uint64_t composite_tap_elements(const CompositePlan& plan) {
 }
 
 uint64_t composite_routing_work(const CompositePlan& plan) {
-#if defined(SM_ENABLE_METAL)
-    if (const uint64_t work = minmax_tiles_work(plan)) return work;
-#endif
     uint64_t operations = 0;
     if (plan.chains.size() == 2 && native_minmax(plan.chains[0], plan.in_dtype, plan.out_dtype) &&
         native_minmax(plan.chains[1], plan.in_dtype, plan.out_dtype)) {
@@ -318,6 +326,23 @@ uint64_t lanes_min_work(const CompositePlan& plan) {
 router::Family family_for(const auto& plan, const sm_route_options& route, uint64_t work) {
     const bool between = work >= lanes_min_work(plan) && work < family.gpu_min_work;
     return between && route.execution == SM_EXECUTION_AUTO && fir::lanes_cover(plan) ? lane_family : family;
+}
+
+// The engine for a plan. Minimum and maximum filters on the tiled kernels go by
+// the engines' times, all others by the work.
+const std::vector<std::vector<Pass>>& chains_of(const CompositePlan& plan) { return plan.chains; }
+std::vector<std::vector<Pass>> chains_of(const Plan& plan) { return {plan.passes}; }
+router::Decision decide(sm_context* context, const auto& plan, const sm_array& input, const sm_route_options& route, uint64_t work) {
+#if defined(SM_ENABLE_METAL)
+    if (route.execution == SM_EXECUTION_AUTO && plan_minmax_tiles(plan)) {
+        const auto& chains = chains_of(plan);
+        router::Times times = rectangle_times(plan.shape.elements, input.dtype, chains, is_resident(context, input, plan.shape));
+        for (const auto& chain : chains)
+            if (!native_minmax(chain, input.dtype, plan.out_dtype)) times.cpu *= 2; // the engine in double precision
+        return router::decide(context, times, route, input.dtype);
+    }
+#endif
+    return router::decide(context, family_for(plan, route, work), route, input.dtype, work);
 }
 
 // Whether NaN and infinities come out in other places than from the double-
@@ -521,7 +546,7 @@ sm_status sm_ndimage_separable_filter_to(sm_context* context, const sm_array* in
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
         const uint64_t work = ndimage::routing_work(plan);
         const router::Decision decision =
-            router::decide(context, ndimage::family_for(plan, route, work), route, plan.dtype, work);
+            ndimage::decide(context, plan, *input, route, work);
 
         sm::detail::BufferPtr result;
         // The CPU engine accumulates in double whatever the array's dtype.
@@ -753,7 +778,7 @@ sm_status sm_ndimage_composite_filter(sm_context* context, const sm_array* input
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
         const uint64_t work = ndimage::composite_routing_work(plan);
         const router::Decision decision =
-            router::decide(context, ndimage::family_for(plan, route, work), route, plan.in_dtype, work);
+            ndimage::decide(context, plan, *input, route, work);
 
         sm::detail::BufferPtr result;
         uint32_t engine = plan.shape.elements ? decision.engine : uint32_t{SM_EXECUTION_CPU};

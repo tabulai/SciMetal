@@ -80,6 +80,11 @@ std::shared_ptr<const Program> find_program(const Layout& layout, int rank, bool
     return program;
 }
 
+// Estimated cycles for each pixel of the output rows computed together.
+double cycles_per_group(const Program& program, size_t simd_lanes) noexcept {
+    return program.cycles / (program.phases * static_cast<double>(simd_lanes)) + 2.0 * program.rows;
+}
+
 // How many samples lanes may select from in windows that are done one at a time.
 class Budget {
 public:
@@ -427,7 +432,7 @@ template<class In> bool filter(const RankPlan& plan, const Layout& layout, const
     const RowLayout& all = layout.rows;
     const In cval = array::cast_double_ndimage<In>(plan.cval);
     const int64_t rows = program.rows, groups = (all.height + rows - 1) / rows, planes = all.rows / all.height;
-    const double cycles = program.cycles / (program.phases * static_cast<double>(simd::Lanes<T>::count)) + 2.0 * static_cast<double>(rows);
+    const double cycles = cycles_per_group(program, simd::Lanes<T>::count);
 
     // Rows are cut where the prepared samples would outgrow the L2 cache, and
     // finer where there are too few of them for all lanes.
@@ -463,6 +468,17 @@ template<class In> bool filter(const RankPlan& plan, const Layout& layout, const
 }
 
 } // namespace
+
+double cpu_rank_time(const RankPlan& plan) {
+    const double elements = static_cast<double>(plan.shape.elements), taps = static_cast<double>(plan.taps.taps.size());
+    double picoseconds = 300.0 * taps;
+    if (elements * taps < 0x1p21) return 0; // no matter for the router, and planning would cost more than it could save
+    if (const Layout layout(plan); taps <= 4096) {
+        if (const auto program = find_program(layout, static_cast<int>(plan.rank), false))
+            picoseconds = 19.5 * cycles_per_group(*program, 16 / array::dtype_size(plan.in_dtype)) / program->rows;
+    }
+    return 60e3 + elements * picoseconds * 1e-3;
+}
 
 RankOutcome run_cpu_rank_network(const RankPlan& plan, const void* input, void* output, uint64_t patience) {
     const size_t count = plan.taps.taps.size();

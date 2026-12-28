@@ -358,8 +358,7 @@ private:
 // performance cores, 64 GPU cores).
 struct Balance {
     static constexpr double lead_ns = 700e3;   // what the GPU loses over the cores on starting and reporting
-    static constexpr double round_trip_ns = 350e3; // the same if it has nothing to wait for
-    static constexpr double narrowing = 30.0;      // of float64 that the GPU reads where it lies
+    static constexpr double round_trip_ns = 350e3; // the same if its input is there from the start
     static constexpr double margin_ns = 50e3;  // a division has to gain more than this
 
     // The GPU's clock follows its load, and other machines have other GPUs:
@@ -384,18 +383,21 @@ struct Balance {
         }
         return cost;
     }
-    // Whether the GPU alone is quicker than the cores alone with input it need not wait for.
-    static bool gpu_alone(double elements, bool narrows, double lanes, double gpu) {
-        gpu = gpu * static_cast<double>(pace().load(std::memory_order_relaxed)) + (narrows ? narrowing : 0.0);
-        return round_trip_ns + elements * 1e-3 * gpu < elements * 1e-3 * lanes;
-    }
-    // The part of the elements that is best left to the GPU, 0 to 1.
-    static double gpu_part(double elements, double load, double lanes, double gpu) {
+    // The part of the elements that is best left to the GPU, 0 to 1, and what the call then takes.
+    struct Division { double part, nanoseconds; };
+    static Division divide(double elements, double load, double lanes, double gpu) {
         gpu *= static_cast<double>(pace().load(std::memory_order_relaxed));
         const double n = elements * 1e-3; // cost to nanoseconds
         const double part = std::clamp((lanes - lead_ns / n) / (gpu + lanes - load), 0.0, 1.0);
         const double alone = n * lanes, divided = std::max(lead_ns + n * gpu * part, n * (load * part + lanes * (1.0 - part)));
-        return divided + margin_ns < alone ? part : 0.0;
+        return divided + margin_ns < alone ? Division{part, divided} : Division{0.0, alone};
+    }
+    // What the GPU alone takes with an input it reads where it lies. Rows that need
+    // not wait for the cores go through at more than twice the pace.
+    static double in_place(double elements, uint32_t dtype, double gpu) {
+        const double typed = dtype == SM_FLOAT32 ? 0.0 : dtype == SM_FLOAT64 ? 60.0 : 28.0;
+        gpu *= 0.35 * static_cast<double>(pace().load(std::memory_order_relaxed));
+        return round_trip_ns + elements * 1e-3 * (8.0 + gpu + typed);
     }
 };
 
@@ -464,20 +466,17 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
     const double load_cost = call.input.dtype == SM_FLOAT64 ? 48.0 : 31.0; // copying for the GPU
     const unsigned lanes = lanes_for(static_cast<double>(elements) * 16e-3 * (filter ? filter->cost() : load_cost));
     const double slower = 16.0 / static_cast<double>(lanes);
-    // An earlier result is in the GPU's reach already. The cores then gain
-    // nothing by leaving it some rows: either all of them or none.
+    Balance::Division division{1.0, 0.0};
+    if (filter)
+        division = Balance::divide(static_cast<double>(elements), load_cost * slower, filter->cost() * slower, Balance::gpu_cost(program));
+    // An earlier result is in the GPU's reach already.
     if (separable && !Runner::wants_gap(program, rows) &&
-        find_owned(context, call.input.data, elements * array::dtype_size(call.input.dtype))) {
-        if (!filter || Balance::gpu_alone(static_cast<double>(elements), call.input.dtype == SM_FLOAT64, filter->cost() * slower,
-                                          Balance::gpu_cost(program)))
-            return run_resident(call, program, rows);
-        limit = 0;
-    } else if (filter) {
-        const double load = load_cost * slower;
-        const double part = Balance::gpu_part(static_cast<double>(elements), load, filter->cost() * slower,
-                                              Balance::gpu_cost(program));
-        if (part < 1.0) {
-            const auto blocks = static_cast<uint64_t>(part * static_cast<double>(rows.count) / block_rows + 0.5);
+        (!filter || Balance::in_place(static_cast<double>(elements), call.input.dtype, Balance::gpu_cost(program)) < division.nanoseconds) &&
+        find_owned(context, call.input.data, elements * array::dtype_size(call.input.dtype)))
+        return run_resident(call, program, rows);
+    if (filter) {
+        if (division.part < 1.0) {
+            const auto blocks = static_cast<uint64_t>(division.part * static_cast<double>(rows.count) / block_rows + 0.5);
             limit = separable ? std::min(rows.count, blocks * block_rows) : 0;
         }
         if (limit && limit < rows.count && !filter->skip(limit * rows.elements)) limit = 0;

@@ -26,6 +26,16 @@ struct Decision {
     uint32_t compute_dtype;  // sm_dtype the arithmetic runs in
 };
 
+// What a call is expected to take on either engine, in nanoseconds, for the
+// families whose crossover is not a matter of one work figure.
+struct Times {
+    double cpu = 0;
+    double gpu = 0;
+};
+// Close calls stay on the CPU, which computes in the input's own precision.
+constexpr double gpu_advantage = 1.1;
+
 // Throws SM_ENOTSUP when a forced GPU route cannot run (see sm_route_options).
 Decision decide(sm_context*, const Family&, const sm_route_options&, uint32_t input_dtype, uint64_t work);
+Decision decide(sm_context*, const Times&, const sm_route_options&, uint32_t input_dtype);
 } // namespace sm::detail::router

@@ -199,6 +199,15 @@ bool describe(const NetworkFilter& filter, Job& job, ExtendedLayout& layout, std
     return true;
 }
 
+bool has_network(const NetworkFilter& filter, Job& job, ExtendedLayout& layout, std::string& key) {
+    const int setting = network_setting();
+    const uint64_t elements = filter.shape.elements;
+    if (setting == 0 || (setting == 1 && elements < (uint64_t{1} << 14)) || std::isnan(filter.cval)) return false;
+    // Kernels index with 32 bits, and the margins of a thin array can be many times its size.
+    return describe(filter, job, layout, key) && layout.elements() <= INT32_MAX &&
+           static_cast<uint64_t>(layout.elements()) <= 2 * elements + (1 << 16);
+}
+
 void encode(sm_context* context, gpu::Batch& batch, const Kernel& kernel, const Params& params, const sm_buffer* source,
             const sm_buffer* output, const sm_buffer* mixed) {
     const uint32_t capacity = static_cast<uint32_t>(kernel.pipeline->maxTotalThreadsPerThreadgroup());
@@ -296,18 +305,24 @@ std::optional<bool> run_in_place(sm_context* context, const NetworkFilter& filte
 
 } // namespace
 
+bool gpu_network_ready(const NetworkFilter& filter, std::chrono::microseconds patience) {
+    Job job;
+    ExtendedLayout layout;
+    std::string key;
+    if (!has_network(filter, job, layout, key)) return false;
+    if (network_setting() == 2) patience = std::chrono::minutes(1);
+    const auto kernel = Compiler::instance().find(key, std::move(job), patience);
+    return kernel && kernel->refusals.load(std::memory_order_relaxed) < 2;
+}
+
 BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, const sm_array& input) {
     trace_mark("enter");
     const int setting = network_setting();
     const uint64_t elements = filter.shape.elements;
-    if (setting == 0 || (setting == 1 && elements < (uint64_t{1} << 14)) || std::isnan(filter.cval)) return {};
     Job job;
     ExtendedLayout layout;
     std::string key;
-    // Kernels index with 32 bits, and the margins of a thin array can be many times its size.
-    if (!describe(filter, job, layout, key) || layout.elements() > INT32_MAX ||
-        static_cast<uint64_t>(layout.elements()) > 2 * elements + (1 << 16))
-        return {};
+    if (!has_network(filter, job, layout, key)) return {};
     const Value value = job.value;
     const Store store = job.store;
     // The general kernels need about 0.04 ns for each element and tap. Only a

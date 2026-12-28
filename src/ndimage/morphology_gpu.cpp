@@ -112,6 +112,21 @@ gpu::Grid grid_for_nd(const array::Shape& shape) {
 
 } // namespace
 
+namespace {
+bool network_ready(const auto& plan, uint32_t rank, std::chrono::microseconds patience) {
+    float cval = 0.0f;
+    double magnitude = 0.0;
+    std::string reason;
+    if (plan.mode == SM_NDIMAGE_CONSTANT && !effective_cval_f32(plan.in_dtype, plan.cval, cval, magnitude, reason)) return false;
+    return gpu_network_ready(NetworkFilter{plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, rank, plan.mode, cval}, patience);
+}
+} // namespace
+
+bool gpu_network_ready(const DenseMinMaxPlan& plan, std::chrono::microseconds patience) {
+    return network_ready(plan, plan.is_max ? static_cast<uint32_t>(plan.taps.taps.size()) - 1u : 0u, patience);
+}
+bool gpu_network_ready(const RankPlan& plan, std::chrono::microseconds patience) { return network_ready(plan, plan.rank, patience); }
+
 BufferPtr run_gpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan, const sm_array& input,
                                bool allow_cpu_fallback, std::string& overflow_reason) {
     float cval_f32 = 0.0f;
@@ -237,14 +252,11 @@ BufferPtr run_gpu_rank(sm_context* context, const RankPlan& plan, const sm_array
 
     // Check dedicated tiled register-only 2-D median fast paths (3x3, 5x5, 7x7).
     const char* fast_median_kernel = nullptr;
-    if (plan.shape.ndim == 2 && plan.all_true_footprint) {
-        if (plan.fshape[0] == 3 && plan.fshape[1] == 3 && plan.rank == 4) {
-            fast_median_kernel = direct_f64 ? "sm_ndimage_median_3x3_f64" : "sm_ndimage_median_3x3_f32";
-        } else if (plan.fshape[0] == 5 && plan.fshape[1] == 5 && plan.rank == 12) {
-            fast_median_kernel = direct_f64 ? "sm_ndimage_median_5x5_f64" : "sm_ndimage_median_5x5_f32";
-        } else if (plan.fshape[0] == 7 && plan.fshape[1] == 7 && plan.rank == 24) {
-            fast_median_kernel = direct_f64 ? "sm_ndimage_median_7x7_f64" : "sm_ndimage_median_7x7_f32";
-        }
+    switch (gpu_median_side(plan)) {
+    case 3: fast_median_kernel = direct_f64 ? "sm_ndimage_median_3x3_f64" : "sm_ndimage_median_3x3_f32"; break;
+    case 5: fast_median_kernel = direct_f64 ? "sm_ndimage_median_5x5_f64" : "sm_ndimage_median_5x5_f32"; break;
+    case 7: fast_median_kernel = direct_f64 ? "sm_ndimage_median_7x7_f64" : "sm_ndimage_median_7x7_f32"; break;
+    default: break;
     }
 
     BufferPtr tap_buf, typed_out;

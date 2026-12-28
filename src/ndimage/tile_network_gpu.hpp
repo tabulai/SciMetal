@@ -3,6 +3,8 @@
 // networks (tile_network.hpp) compiled for the call's footprint and rank.
 #include "morphology.hpp"
 
+#include <chrono>
+
 namespace sm::detail::ndimage {
 
 struct NetworkFilter {
@@ -22,6 +24,9 @@ struct NetworkFilter {
 // serve the calls until it is done, unless one would take them so long that
 // waiting pays.
 BufferPtr run_gpu_network(sm_context*, const NetworkFilter&, const sm_array& input);
+// Whether run_gpu_network() has a kernel for the filter; waits up to `patience`
+// for the compilation, which it starts if need be.
+bool gpu_network_ready(const NetworkFilter&, std::chrono::microseconds patience);
 // How many calls networks have served in this process, for tests.
 uint64_t network_calls_served() noexcept;
 

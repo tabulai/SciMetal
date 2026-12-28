@@ -3,6 +3,7 @@
 #include "sm_ndimage.h"
 #include "core/array.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -65,6 +66,9 @@ BufferPtr run_cpu_rank(sm_context*, const RankPlan&, const void* input, uint64_t
 enum class RankOutcome { declined, done, gave_up /* the output is incomplete */ };
 RankOutcome run_cpu_rank_network(const RankPlan&, const void* input, void* output, uint64_t patience);
 bool run_cpu_rank_sliding(const RankPlan&, const void* input, void* output);
+// Roughly what a call takes, in nanoseconds: of the network's program, or about that of the scalar
+// engine where there is none.
+double cpu_rank_time(const RankPlan&);
 
 // Vectorized dense min/max engine (dense_simd.cpp). Returns false for footprints it leaves to the scalar one.
 bool run_cpu_dense_rows(const DenseMinMaxPlan&, const void* input, void* output);
@@ -88,9 +92,19 @@ void store_dense_row(uint32_t out_dtype, void* output, uint64_t at, const double
 bool gpu_supports_dense_minmax(const DenseMinMaxPlan&) noexcept;
 bool gpu_supports_rank(const RankPlan&) noexcept;
 
+// 3, 5 or 7 for the square medians that have kernels of their own, otherwise 0.
+inline int gpu_median_side(const RankPlan& plan) noexcept {
+    const uint32_t side = plan.fshape[0];
+    const bool square = plan.shape.ndim == 2 && plan.all_true_footprint && plan.fshape[1] == side;
+    return square && (side == 3 || side == 5 || side == 7) && plan.rank == side * side / 2 ? static_cast<int>(side) : 0;
+}
+
 BufferPtr run_gpu_dense_minmax(sm_context*, const DenseMinMaxPlan&, const sm_array& input,
                                bool allow_cpu_fallback, std::string& overflow_reason);
 BufferPtr run_gpu_rank(sm_context*, const RankPlan&, const sm_array& input,
                        bool allow_cpu_fallback, std::string& overflow_reason);
+// Whether they have a kernel compiled for the footprint and rank; `patience`: see tile_network_gpu.hpp.
+bool gpu_network_ready(const DenseMinMaxPlan&, std::chrono::microseconds patience);
+bool gpu_network_ready(const RankPlan&, std::chrono::microseconds patience);
 
 } // namespace sm::detail::ndimage
