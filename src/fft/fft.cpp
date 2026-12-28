@@ -41,9 +41,10 @@ namespace {
 //           between them. Eight or more hold each other up at the memory, most
 //           of all along the inner axes, and starting them costs 80 us. Within
 //           one transform they help only a complex one, by about log2(n) - 15.
+//           Lengths with large prime factors take up to four times as long.
 //   device  0.4 ms per call, and a tenth of a nanosecond per point. The older
 //           engine, for the lengths that the streamed one does not cover, takes
-//           0.35 ns, or 1 ns where the input is narrowed and the result widened.
+//           two to four times that per point.
 //
 // Strict precision has its rule from before the streamed engine: the time that
 // the GPU saves over the older engine's cost must come to its fixed cost.
@@ -195,15 +196,29 @@ stream::Request streamed_request(const Call& call, bool strict = false) {
     return request;
 }
 
-// What a call takes SciPy and the streamed engine (see above).
+// Pocketfft's work for a length against a smooth one's, by its own count: a factor
+// takes as many operations per point, or the whole length goes by a convolution.
+double roughness(uint64_t length) {
+    const double log2n = std::log2(static_cast<double>(std::max<uint64_t>(length, 2)));
+    double work = 0.0;
+    const auto count = [&](uint64_t factor) { work += (factor > 5 ? 1.1 : 1.0) * static_cast<double>(factor); };
+    for (uint64_t factor = 2; factor * factor <= length; ++factor) {
+        for (; length % factor == 0; length /= factor) count(factor);
+    }
+    if (length > 1) count(length);
+    return std::max(1.0, std::min(work, 12.0 * (log2n + 1.0)) / (2.0 * log2n));
+}
+
+// What a call takes SciPy and the GPU (see above).
 router::Times expected_times(const Call& call, double threads) {
     const bool wide = array::is_double(call.in_dtype), complex = call.transform == Transform::c2c;
     const double points = call.points;
     const double start = points < host_start_points ? 0.0 : host_start_ns;
     const auto scipy = [&](uint64_t length, bool last) {
+        const bool real = last && !(complex && array::is_complex(call.in_dtype));
         double alone = points * host_ns_per_point(length) * (wide ? host_double_factor : 1.0);
-        if (last && !(complex && array::is_complex(call.in_dtype)))
-            alone *= call.transform == Transform::r2c ? host_r2c_factor : host_c2r_factor;
+        alone *= 1.0 + (real ? 0.55 : 0.35) * (roughness(length) - 1.0);
+        if (real) alone *= call.transform == Transform::r2c ? host_r2c_factor : host_c2r_factor;
         if (!last && !complex) alone *= 0.5; // half a spectrum
         if (call.in_shape.ndim == 1) {
             const double lanes = complex ? std::log2(static_cast<double>(length)) - 15.0 : 1.0;
@@ -225,7 +240,7 @@ router::Times expected_times(const Call& call, double threads) {
     times.gpu = streamed_fixed_ns + (wide ? 30e3 : 0.0) + points * each;
     // Whether the engine covers a call takes a while to tell.
     if (times.gpu * router::gpu_advantage < times.cpu && !stream::covers(streamed_request(call)))
-        times.gpu = required_advantage * (device_fixed_ns + points * (wide ? device_ns_per_point_double : device_ns_per_point));
+        times.gpu = streamed_fixed_ns + points * ((complex ? (wide ? 0.42 : 0.2) : (wide ? 0.28 : 0.16)) + 0.04 * more);
     return times;
 }
 
