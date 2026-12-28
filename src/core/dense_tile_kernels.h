@@ -59,13 +59,15 @@ struct SMDenseTileParams {
     sm_u32 chunks;
     sm_u32 first_plane;  // of this dispatch
     sm_u32 first_row;    // of this dispatch
+    sm_u32 channels;     // a pixel is this many columns wide
     float cval;
+    sm_u32 reserved;
 };
 
 #ifndef __METAL_VERSION__
 static_assert(sizeof(SMDenseTileChunk) == 16, "SMDenseTileChunk layout changed: update dense_tile.metal with it");
 static_assert(sizeof(SMDenseTileTap) == 8, "SMDenseTileTap layout changed: update dense_tile.metal with it");
-static_assert(sizeof(SMDenseTileParams) == 72, "SMDenseTileParams layout changed: update dense_tile.metal with it");
+static_assert(sizeof(SMDenseTileParams) == 80, "SMDenseTileParams layout changed: update dense_tile.metal with it");
 #endif
 
 #endif // SM_DENSE_TILE_KERNELS_H

@@ -43,6 +43,14 @@ constexpr router::Family family{"ndimage.separable_filter", uint64_t{80} << 20};
 // (core/dense_correlate_blocks.cpp), at 6 to 11 ps for each tap of an element.
 router::Times dense_times(sm_context* context, const sm_array& input, const array::Shape& shape, uint64_t tap_count,
                           const uint32_t* window) {
+    // The GPU filters an image with its colours like one without (join_axes of core/dense_tile.hpp).
+    uint32_t axes = 0;
+    uint64_t last = 1;
+    for (uint32_t d = 0; d < shape.ndim; ++d) {
+        if (d == 0 || window[d] > 1 || window[d - 1] > 1) ++axes, last = 1;
+        last *= shape.dims[d];
+    }
+    if (axes > 1 && window[shape.ndim - 1] == 1 && last <= 16) --axes;
     const uint32_t width = array::dtype_size(input.dtype);
     const double taps = static_cast<double>(std::max<uint64_t>(1, tap_count)), volume = shape.ndim > 2 ? 1 : 0;
 #if defined(SM_ENABLE_METAL)
@@ -56,7 +64,7 @@ router::Times dense_times(sm_context* context, const sm_array& input, const arra
     for (uint32_t d = 0; d + 2 < shape.ndim; ++d) images *= window[d]; // no more than 2^20
     const bool scattered = images >= 7 && window[shape.ndim - 1] == 1 && array::is_float(input.dtype);
     const double cpu = scattered ? 30 + 8.5 * taps : (width == 8 ? 45 + 3.3 * taps : 22 + 3.6 * taps) + 30 * volume; // picoseconds per element
-    const double gpu = load + 0.45 * taps + 40 * volume;
+    const double gpu = load + 0.45 * taps + (axes > 2 ? 40 : 0);
     const double thousands = static_cast<double>(shape.elements) * 1e-3;
     if (const router::Sums setting = router::sums_setting(); setting != router::Sums::by_time)
         return setting == router::Sums::single ? router::Times{1, 0} : router::Times{0, 1};

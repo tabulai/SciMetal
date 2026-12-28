@@ -381,10 +381,14 @@ BufferPtr run_gpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps
         const bool raw = own_type != SM_TILE_TYPES && own_type != SM_TILE_F32 &&
                          check_gain_range(spec, taps, small_integer_report(spec.in_dtype)).empty();
         const uint32_t target = tile_target_type(spec.out_dtype);
-        const TilePlan plan(ctx, spec, taps, raw ? own_type : SM_TILE_F32,
+        StencilSpec joined = spec;
+        TapTable joined_taps;
+        uint32_t channels = 1;
+        if (spec.in_shape.ndim > 2) joined_taps = taps, channels = join_axes(joined, joined_taps);
+        const TilePlan plan(ctx, joined, spec.in_shape.ndim > 2 ? joined_taps : taps, channels, raw ? own_type : SM_TILE_F32,
                             target == SM_TILE_TYPES ? SM_TILE_F32 : target);
         if (plan.valid()) {
-            BufferPtr output = run_tiled(ctx, spec, plan, input, raw, target == SM_TILE_TYPES,
+            BufferPtr output = run_tiled(ctx, joined, plan, input, raw, target == SM_TILE_TYPES,
                                          target == SM_TILE_TYPES ? gpu_out_bytes : final_out_bytes, need_gain_check, check,
                                          overflow_reason);
             if (!overflow_reason.empty()) return refused();

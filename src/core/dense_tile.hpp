@@ -8,12 +8,18 @@
 #include "runtime/metal_compute.hpp"
 
 namespace sm::detail::dense_correlate {
+// Describes a call on fewer axes, if its window is one sample wide along some: neighbours of that
+// kind become one axis, and a short last one, as the colours of an image are, joins the columns.
+// Returns how many columns a pixel has then; the taps along them lie that far apart.
+uint32_t join_axes(StencilSpec&, TapTable&);
+
 class TilePlan {
 public:
     // `source` and `target` are the SM_TILE_* element types of the buffers that
-    // encode() will get. valid() is false where the tiled kernels do not apply
-    // (complex values, more than three axes, no taps); the per-pixel kernels do.
-    TilePlan(sm_context*, const StencilSpec&, const TapTable&, uint32_t source, uint32_t target);
+    // encode() will get, `channels` what join_axes() returned. valid() is false
+    // where the tiled kernels do not apply (complex values, more than three
+    // axes, no taps); the per-pixel kernels do.
+    TilePlan(sm_context*, const StencilSpec&, const TapTable&, uint32_t channels, uint32_t source, uint32_t target);
     bool valid() const noexcept { return state_ != nullptr; }
 
     // Along axis 0, output row r reads the input rows r + first_row_read() to

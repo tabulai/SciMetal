@@ -139,6 +139,14 @@ static inline int tile_extend(int at, int length, uint mode) {
     return -1;
 }
 
+// The same for a column of an array whose pixels are `channels` columns wide.
+static inline int tile_extend_column(int at, int width, uint mode, int channels) {
+    if (channels == 1 || (at >= 0 && at < width)) return tile_extend(at, width, mode);
+    const int pixel = at >= 0 ? at / channels : -((channels - 1 - at) / channels);
+    const int found = tile_extend(pixel, width / channels, mode);
+    return found < 0 ? -1 : (found - pixel) * channels + at;
+}
+
 // Copies the input under one chunk into the tile: tile_rows + chunk.rows - 1
 // rows of p.pitch vectors, shared out over the threads.
 static inline void tile_fill(constant SMDenseTileParams& p, SMDenseTileChunk chunk, device const uchar* src,
@@ -164,7 +172,7 @@ static inline void tile_fill(constant SMDenseTileParams& p, SMDenseTileChunk chu
                     value = tile_load4(src, line + x);
                 } else {
                     for (int c = 0; c < 4; ++c) {
-                        const int q = tile_extend(x + c, width, p.mode[2]);
+                        const int q = tile_extend_column(x + c, width, p.mode[2], int(p.channels));
                         if (q >= 0) value[c] = tile_load(src, line + q);
                     }
                 }
@@ -257,7 +265,8 @@ kernel void sm_dense_block(constant SMDenseTileParams& p [[buffer(0)]], device c
                         left + int(4u * vectors) <= width;
     int across[SM_BLOCK_MAX + 5] = {}; // input columns of a block at an edge
     if (!inside) {
-        for (uint c = 0u; c < columns; ++c) across[c] = tile_extend(left + int(c), width, p.mode[2]);
+        for (uint c = 0u; c < columns; ++c)
+            across[c] = tile_extend_column(left + int(c), width, p.mode[2], int(p.channels));
     }
     float4 sum[4] = {-0.0f, -0.0f, -0.0f, -0.0f}; // as in sm_dense_tile
     for (uint r = 0u; r < rows; ++r) {

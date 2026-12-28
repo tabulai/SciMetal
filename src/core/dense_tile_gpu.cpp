@@ -105,7 +105,45 @@ uint32_t tile_source_type(uint32_t dtype) noexcept {
     }
 }
 
-TilePlan::TilePlan(sm_context* context, const StencilSpec& spec, const TapTable& table, uint32_t source,
+uint32_t join_axes(StencilSpec& spec, TapTable& table) {
+    constexpr uint64_t most_channels = 16;
+    const uint32_t ndim = spec.in_shape.ndim;
+    if (ndim < 3) return 1;
+    bool still[SM_MAX_NDIM];
+    for (uint32_t d = 0; d < ndim; ++d) still[d] = spec.in_shape.dims[d] == spec.out_shape.dims[d];
+    for (const Tap& tap : table.taps)
+        for (uint32_t d = 0; d < ndim; ++d) still[d] &= tap.coord[d] == 0;
+
+    uint32_t place[SM_MAX_NDIM], axes = 0; // the new axis of each
+    for (uint32_t d = 0; d < ndim; ++d) place[d] = d && still[d] && still[d - 1] ? axes - 1 : axes++;
+    uint32_t channels = 1;
+    if (axes > 1 && still[ndim - 1]) {
+        uint64_t last = 1;
+        for (uint32_t d = 0; d < ndim; ++d) last *= place[d] == axes - 1 ? spec.in_shape.dims[d] : 1;
+        if (last <= most_channels) {
+            channels = static_cast<uint32_t>(last), --axes;
+            for (uint32_t d = 0; d < ndim; ++d) place[d] = std::min(place[d], axes - 1);
+        }
+    }
+    if (axes == ndim) return 1;
+
+    const StencilSpec old = spec;
+    for (uint32_t d = 0; d < SM_MAX_NDIM; ++d) spec.in_shape.dims[d] = spec.out_shape.dims[d] = 1;
+    spec.in_shape.ndim = spec.out_shape.ndim = axes;
+    for (uint32_t d = 0; d < ndim; ++d) {
+        spec.in_shape.dims[place[d]] *= old.in_shape.dims[d];
+        spec.out_shape.dims[place[d]] *= old.out_shape.dims[d];
+        if (!still[d]) spec.mode[place[d]] = old.mode[d];
+    }
+    for (Tap& tap : table.taps) {
+        const Tap from = tap;
+        std::fill(std::begin(tap.coord), std::end(tap.coord), 0);
+        for (uint32_t d = 0; d < ndim; ++d) tap.coord[place[d]] += from.coord[d] * (place[d] == axes - 1 ? channels : 1);
+    }
+    return channels;
+}
+
+TilePlan::TilePlan(sm_context* context, const StencilSpec& spec, const TapTable& table, uint32_t channels, uint32_t source,
                    uint32_t target)
     : context_(context) {
     const uint32_t ndim = spec.in_shape.ndim;
@@ -186,6 +224,7 @@ TilePlan::TilePlan(sm_context* context, const StencilSpec& spec, const TapTable&
     params_.tile_rows = tile.rows;
     params_.tile_vectors = tile.vectors;
     params_.pitch = tile.pitch;
+    params_.channels = channels;
     params_.cval = static_cast<float>(spec.cval_real);
     planar_ = ndim == 2;
     const uint32_t leading = ndim == 1 ? 0 : pad;
