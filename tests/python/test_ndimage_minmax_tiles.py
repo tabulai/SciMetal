@@ -112,6 +112,84 @@ def test_nans_and_signed_zeros_follow_the_window_order(name, maximum):
         np.testing.assert_array_equal(np.signbit(got)[numbers], np.signbit(expected)[numbers])
 
 
+# Windows whose opening runs in one dispatch, and arrays for them: images, one
+# axis, interleaved channels, a stack of slices, a line.
+SMALL = [((90, 131), (3, 3)), ((90, 131), (5, 5)), ((90, 131), (7, 1)), ((90, 131), (1, 11)), ((90, 131), (3, 7)),
+         ((61, 70, 3), (3, 3, 1)), ((5, 60, 71), (1, 5, 3)), ((4001,), (7,)), ((4001,), (31,))]
+
+
+@pytest.mark.parametrize("dtype", ["f4", "f8", "u1", "i2", "i4", "u8"])
+@pytest.mark.parametrize("shape, size", SMALL)
+def test_small_openings(shape, size, dtype):
+    rng = np.random.default_rng(5)
+    for case in range(15):
+        a = rng.random(shape) * 200
+        a = a.astype(np.float32).astype(dtype) if dtype[0] == "f" else (a - 100 * (dtype[0] == "i")).astype(dtype)
+        origin = [int(rng.integers(-(k // 2), (k - 1) // 2 + 1)) if case > 9 else 0 for k in size]
+        options = dict(size=size, mode=MODES[case % 5], cval=17, origin=origin)
+        for name in ("grey_opening", "grey_closing", "white_tophat", "black_tophat"):
+            got, expected = getattr(mn, name)(a, **options), getattr(sn, name)(a, **options)
+            # A difference of two float32 numbers rounds once.
+            atol = 100 * np.finfo(np.float32).eps if dtype[0] == "f" and name.endswith("tophat") else 0
+            np.testing.assert_allclose(got, expected, rtol=0, atol=atol, err_msg=f"{name} {options}")
+
+
+def opening(a, size, mode, cval):
+    for maximum in (False, True):
+        for axis, k in enumerate(size):
+            a = fold(a, k, axis, mode, cval, maximum)
+    return a
+
+
+@pytest.mark.parametrize("shape", [(140, 170), (760, 700)])  # The larger one is filtered while it loads.
+@pytest.mark.parametrize("size", [(3, 3), (5, 5), (1, 5), (15, 15)])
+def test_openings_meet_nans_anywhere(shape, size):
+    rng = np.random.default_rng(6)
+    for case in range(12):
+        a = np.round(rng.standard_normal(shape) * 2) / 2
+        a[rng.random(shape) < 0.2] = -0.0
+        rows = [slice(0, 1), slice(shape[0] // 2, None), slice(-1, None), slice(None), slice(0, 0)][case % 5]
+        a[rows] = np.where(rng.random(a[rows].shape) < 0.02, rng.choice([np.nan, np.inf, -np.inf], a[rows].shape), a[rows])
+        mode, cval = MODES[(case * 2) % 5], float(rng.choice([-0.0, 0.5, np.nan]))
+        expected = opening(a, size, mode, cval)
+        got = mn.grey_opening(a, size=size, mode=mode, cval=cval)
+        np.testing.assert_array_equal(got, expected, err_msg=f"{case} {mode} {cval}")
+        numbers = ~np.isnan(expected)
+        np.testing.assert_array_equal(np.signbit(got)[numbers], np.signbit(expected)[numbers])
+
+
+@pytest.mark.parametrize("dtype", ["f4", "f8", "u1", "i1", "u2", "i4", "i8"])
+def test_tall_windows(dtype):
+    """Windows of many rows share the extrema of blocks of rows; the largest go back to the general kernels."""
+    rng = np.random.default_rng(8)
+    for case in range(40):
+        rows = int(rng.choice([25, 33, 37, 48, 49, 63, 64, 65, 100, 127, 128, 200, 383, 512, 639, 640, 641, 700]))
+        size = (rows, int(rng.choice([1, 1, 2, 9, 40, 101])))
+        shape = (int(rng.integers(rows, 1500)), int(rng.integers(size[1], 260)))
+        a = rng.random(shape) * 200
+        a = a.astype(np.float32).astype(dtype) if dtype[0] == "f" else (a - 100 * (dtype[0] == "i")).astype(dtype)
+        origin = [int(rng.integers(-(k // 2), (k - 1) // 2 + 1)) if case % 3 == 0 else 0 for k in size]
+        options = dict(size=size, mode=MODES[case % 5], cval=60, origin=origin)
+        name = str(rng.choice(FILTERS))
+        np.testing.assert_array_equal(getattr(mn, name)(a, **options), getattr(sn, name)(a, **options),
+                                      err_msg=f"{name} {shape} {options}")
+
+
+@pytest.mark.parametrize("dtype", ["f4", "u1", "i2"])
+def test_every_window_height(dtype):
+    """Each number of rows from 1 to 40, alone and with columns, for one extremum and for both."""
+    rng = np.random.default_rng(9)
+    a = rng.random((97, 111)) * 200
+    a = a.astype(np.float32) if dtype[0] == "f" else (a - 100 * (dtype[0] == "i")).astype(dtype)
+    for rows in range(1, 41):
+        for columns in (1, 2, 8, 23):
+            options = dict(size=(rows, columns), mode=MODES[(rows + columns) % 5], cval=60)
+            for name in ("minimum_filter", "maximum_filter", "grey_closing", "morphological_gradient"):
+                np.testing.assert_allclose(getattr(mn, name)(a, **options), getattr(sn, name)(a, **options), rtol=0,
+                                           atol=0 if dtype[0] != "f" or "gradient" not in name else 2.5e-5,
+                                           err_msg=f"{name} {options}")
+
+
 @pytest.mark.parametrize("name, mode", [("minimum_filter", mode) for mode in MODES] + [("grey_opening", "reflect")])
 def test_images_filtered_while_they_load(name, mode):
     a = np.random.default_rng(3).random((2600, 2500), np.float32).astype(np.float64)
