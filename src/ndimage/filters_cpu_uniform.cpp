@@ -819,7 +819,7 @@ bool cut_across(Stage& st, int64_t count) {
 }
 
 // Sets up the stage of one pass, or of one down and one across. False when it is not covered.
-bool plan(Stage& st, const Pass& first, const Pass* second, bool converts, unsigned lanes) {
+bool cut(Stage& st, const Pass& first, const Pass* second, bool converts, unsigned lanes) {
     const Pass* down = across_pass(first) ? nullptr : &first;
     const Pass* across = down ? second : &first;
     st.lanes = lanes;
@@ -870,6 +870,20 @@ bool plan(Stage& st, const Pass& first, const Pass* second, bool converts, unsig
     return static_cast<uint64_t>(strips) >= busy && rows >= 6 * busy && cut_across(st, strips);
 }
 
+// The stage of the passes from `first` on; how many it takes, 0 when the pass by pass engine is to do the first.
+size_t plan(Stage& st, const array::Shape& shape, const std::vector<Pass>& passes, size_t first, uint32_t in_dtype,
+            uint32_t out_dtype) {
+    // That engine is as good for small images, unless it has to convert: it takes integers one by one.
+    const bool converts = !array::is_float(in_dtype) || !array::is_float(out_dtype);
+    if (shape.elements < uint64_t{1} << (converts ? 14 : 16) || !covers(passes[first], converts)) return 0;
+    const unsigned lanes = parallel::hardware_lanes();
+    if (first + 1 < passes.size() && !across_pass(passes[first]) && across_pass(passes[first + 1]) &&
+        covers(passes[first + 1], converts) && cut(st, passes[first], &passes[first + 1], converts, lanes))
+        return 2;
+    st = Stage();
+    return cut(st, passes[first], nullptr, converts, lanes) ? 1 : 0;
+}
+
 void run_stage(Stage& st, uint32_t in_dtype, uint32_t out_dtype, const void* input, void* output) {
     st.source = static_cast<const uint8_t*>(input);
     st.target = static_cast<uint8_t*>(output);
@@ -898,52 +912,19 @@ void run_stage(Stage& st, uint32_t in_dtype, uint32_t out_dtype, const void* inp
 }
 } // namespace
 
-size_t uniform_stages(const array::Shape& shape, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype) {
-    // The pass by pass engine is as good for small images, unless it has to
-    // convert: it takes integers one by one.
-    const bool converts = !array::is_float(in_dtype) || !array::is_float(out_dtype);
-    if (shape.elements < uint64_t{1} << (converts ? 14 : 16) || passes.empty()) return 0;
-    const unsigned lanes = parallel::hardware_lanes();
-    size_t stages = 0;
-    for (size_t i = 0; i < passes.size(); ++stages) {
-        if (!covers(passes[i], converts)) return 0;
-        Stage pair, single;
-        if (i + 1 < passes.size() && !across_pass(passes[i]) && covers(passes[i + 1], converts) && across_pass(passes[i + 1]) &&
-            plan(pair, passes[i], &passes[i + 1], converts, lanes)) {
-            i += 2;
-        } else if (plan(single, passes[i], nullptr, converts, lanes)) {
-            ++i;
-        } else {
-            return 0;
-        }
-    }
-    return stages;
+size_t uniform_trip(const array::Shape& shape, const std::vector<Pass>& passes, size_t first, uint32_t in_dtype,
+                    uint32_t out_dtype) {
+    Stage st;
+    return plan(st, shape, passes, first, in_dtype, out_dtype);
 }
 
-void run_uniform(const array::Shape& shape, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype,
-                 const void* input, void* output, void* scratch) {
-    const unsigned lanes = parallel::hardware_lanes();
-    const size_t stages = uniform_stages(shape, passes, in_dtype, out_dtype);
-    size_t i = 0;
-    for (size_t stage = 0; stage < stages; ++stage) {
-        const bool converts = !array::is_float(in_dtype) || !array::is_float(out_dtype);
-        Stage st;
-        if (i + 1 < passes.size() && !across_pass(passes[i]) && across_pass(passes[i + 1]) &&
-            plan(st, passes[i], &passes[i + 1], converts, lanes)) {
-            i += 2;
-        } else {
-            st = Stage();
-            plan(st, passes[i], nullptr, converts, lanes);
-            ++i;
-        }
-        void* target = (stages - 1 - stage) % 2 == 0 ? output : scratch;
-        run_stage(st, in_dtype, out_dtype, input, target);
-        input = target;
-        in_dtype = out_dtype;
-    }
+void run_uniform(const array::Shape& shape, const std::vector<Pass>& passes, size_t first, uint32_t in_dtype,
+                 uint32_t out_dtype, const void* input, void* output) {
+    Stage st;
+    if (plan(st, shape, passes, first, in_dtype, out_dtype)) run_stage(st, in_dtype, out_dtype, input, output);
 }
 #else
-size_t uniform_stages(const array::Shape&, const std::vector<Pass>&, uint32_t, uint32_t) { return 0; }
-void run_uniform(const array::Shape&, const std::vector<Pass>&, uint32_t, uint32_t, const void*, void*, void*) {}
+size_t uniform_trip(const array::Shape&, const std::vector<Pass>&, size_t, uint32_t, uint32_t) { return 0; }
+void run_uniform(const array::Shape&, const std::vector<Pass>&, size_t, uint32_t, uint32_t, const void*, void*) {}
 #endif
 } // namespace sm::detail::ndimage

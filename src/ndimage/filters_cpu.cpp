@@ -1779,21 +1779,28 @@ BufferPtr run_cpu(sm_context* context, const Plan& plan, const void* input) {
         }
         return result;
     }
-    const size_t correlations = fused_stages(plan.shape, plan.passes);
-    if (const size_t trips = correlations ? correlations : uniform_stages(plan.shape, plan.passes, plan.dtype, out_dtype)) {
-        const BufferPtr between = trips > 1 ? array::allocate(context, bytes) : BufferPtr();
-        (correlations ? run_fused : run_uniform)(plan.shape, plan.passes, plan.dtype, out_dtype, input,
-                                                 mutable_data(result.get()),
-                                                 between ? mutable_data(between.get()) : nullptr);
+    if (const size_t stages = fused_stages(plan.shape, plan.passes)) {
+        const BufferPtr between = stages > 1 ? array::allocate(context, bytes) : BufferPtr();
+        run_fused(plan.shape, plan.passes, plan.dtype, out_dtype, input, mutable_data(result.get()),
+                  between ? mutable_data(between.get()) : nullptr);
         return result;
     }
-    BufferPtr scratch = count > 1 ? array::allocate(context, bytes) : BufferPtr();
+    // Trips over the array: up to two passes by the engine of the uniform filters, or one by itself.
+    struct Trip {
+        size_t first = 0, uniform = 0;
+    };
+    std::vector<Trip> trips;
+    for (size_t i = 0; i < count; i += std::max<size_t>(1, trips.back().uniform))
+        trips.push_back({i, uniform_trip(plan.shape, plan.passes, i, i ? out_dtype : plan.dtype, out_dtype)});
+    BufferPtr scratch = trips.size() > 1 ? array::allocate(context, bytes) : BufferPtr();
     const void* src = input;
     uint32_t src_dtype = plan.dtype;
-    for (size_t i = 0; i < count; ++i) {
-        // Passes alternate between the two buffers so that the last one writes the result.
-        void* dst = mutable_data((count - 1 - i) % 2 == 0 ? result.get() : scratch.get());
-        dispatch_pass(plan.passes[i], src_dtype, out_dtype, src, dst, StoreOp::write);
+    for (size_t t = 0; t < trips.size(); ++t) {
+        // Trips alternate between the two buffers so that the last one writes the result.
+        void* dst = mutable_data((trips.size() - 1 - t) % 2 == 0 ? result.get() : scratch.get());
+        const auto [first, uniform] = trips[t];
+        if (uniform) run_uniform(plan.shape, plan.passes, first, src_dtype, out_dtype, src, dst);
+        else dispatch_pass(plan.passes[first], src_dtype, out_dtype, src, dst, StoreOp::write);
         src = dst;
         src_dtype = out_dtype;
     }

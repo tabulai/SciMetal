@@ -30,10 +30,12 @@ bool run_fused_composite(const array::Shape&, const std::vector<std::vector<Pass
                          const std::vector<Combine>& combine, uint32_t in_dtype, uint32_t out_dtype, const void* input,
                          void* output, const std::function<void*(size_t)>& scratch);
 
-// The same for uniform passes (filters_cpu_uniform.cpp).
-size_t uniform_stages(const array::Shape&, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype);
-void run_uniform(const array::Shape&, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype,
-                 const void* input, void* output, void* scratch);
+// The engine of the uniform filters (filters_cpu_uniform.cpp): how many of the
+// passes from `first` on it makes in one trip, 0 to 2. run_uniform() makes them.
+size_t uniform_trip(const array::Shape&, const std::vector<Pass>& passes, size_t first, uint32_t in_dtype,
+                    uint32_t out_dtype);
+void run_uniform(const array::Shape&, const std::vector<Pass>& passes, size_t first, uint32_t in_dtype,
+                 uint32_t out_dtype, const void* input, void* output);
 
 // filters_cpu.cpp: target[i] = combine(target[i], cast(values[i])) in any dtype.
 void store_combined(uint32_t dtype, Combine combine, const double* values, void* target, size_t count);
