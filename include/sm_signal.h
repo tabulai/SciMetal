@@ -142,6 +142,32 @@ sm_status sm_signal_sos_sweep(sm_context* context, const sm_array* sos, const sm
                               const sm_route_options* options, sm_array_result* frequencies,
                               sm_array_result* response, sm_route_info* info);
 
+/* A Savitzky-Golay filter: out[i] is the sum of weights[j] * x[i - (window - 1)
+ * / 2 + j]. left and right, both or neither, give the first and last window / 2
+ * outputs of a line as linear maps of its first and last `window` samples: rows
+ * of `window` weights. Without them `mode` (an sm_ndimage_mode) and `cval`
+ * extend the line. */
+typedef struct sm_savgol_plan {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint64_t window;
+    const double* weights;
+    const double* left;
+    const double* right;
+    uint32_t mode;
+    uint32_t reserved0;
+    double cval;
+    uint64_t reserved[2];
+} sm_savgol_plan;
+
+/* Filters a float32 or float64 array along its last axis on the CPU. Results
+ * away from fitted ends carry the bits of scipy.ndimage.convolve1d, except that
+ * SM_EXECUTION_AUTO computes large inputs in single precision, unless their
+ * values make that inaccurate; the route info reports it as the compute dtype.
+ * SM_ENOTSUP for short lines, non-finite fitted ends and SM_EXECUTION_GPU. */
+sm_status sm_signal_savgol_filter(sm_context* context, const sm_array* in, const sm_savgol_plan* plan,
+                                  const sm_route_options* options, sm_array_result* out, sm_route_info* info);
+
 sm_status sm_signal_choose_conv_method(sm_context* context, uint32_t dtype1, uint32_t ndim1, const uint64_t* shape1,
                                        uint32_t dtype2, uint32_t ndim2, const uint64_t* shape2, uint32_t mode,
                                        uint32_t host_threads, const sm_route_options* route_options,

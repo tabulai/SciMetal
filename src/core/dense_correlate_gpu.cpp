@@ -277,8 +277,7 @@ BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TilePlan& pl
     const uint64_t below = static_cast<uint64_t>(std::max<int64_t>(0, plan.last_row_read()));
     const uint64_t reach = std::max(above, below);
     const uint64_t head = spec.mode[0] == Wrap ? std::min(rows, (above + step - 1) / step * step) : 0;
-    static const int band_setting = [] { const char* v = std::getenv("SM_DENSE_BANDS"); return v ? std::atoi(v) : 4; }();
-    const uint32_t bands = static_cast<uint32_t>(band_setting);
+    constexpr uint32_t bands = 4; // the best count found for banded loads
     const bool in_place = source || direct;
     const bool banded = !in_place && bands > 1 && spec.in_shape.ndim >= 2 && spec.in_shape.elements >= (uint64_t{1} << 20) &&
                         in_rows >= 8 * bands && in_rows > 2 * uint64_t{bands} * reach;

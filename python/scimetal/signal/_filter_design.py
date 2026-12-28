@@ -19,20 +19,23 @@ def _ordinary_real(value):
     return isinstance(value, (float, np.float16, np.float32, np.float64)) and math.isfinite(value)
 
 
-@functools.lru_cache(maxsize=128)
+@functools.lru_cache(maxsize=128, typed=True)
 def _savgol_weights(window_length, polyorder, deriv, delta):
-    weights = savgol_coeffs(window_length, polyorder, deriv=deriv, delta=delta)
+    """The filter's weights in correlation order."""
+    weights = savgol_coeffs(window_length, polyorder, deriv=deriv, delta=delta)[::-1].copy()
     weights.setflags(write=False)
     return weights
 
 
-@functools.lru_cache(maxsize=128)
+@functools.lru_cache(maxsize=128, typed=True)
 def _savgol_edge_weights(window_length, polyorder, deriv, delta, dtype):
     """What SciPy's edge fits do to a window, as two (window // 2, window) matrices.
 
     The fitted values are linear in the samples, so fitting the unit vectors
-    once gives the weights of every later fit. None where SciPy's fit finds the
-    polynomial basis rank deficient in ``dtype``: it then warns on every call.
+    once gives the weights of every later fit. They are exact to double
+    precision, where SciPy fits float32 data in float32. None where SciPy's fit
+    finds the polynomial basis rank deficient in ``dtype``: it then warns on
+    every call.
     """
     basis = np.vander(np.arange(window_length, dtype=dtype), polyorder + 1)
     basis = basis / np.sqrt((basis * basis).sum(axis=0))
@@ -46,27 +49,33 @@ def _savgol_edge_weights(window_length, polyorder, deriv, delta, dtype):
 
 
 def _fit_savgol_edges(x, out, axis, edges):
-    """Write both fitted edges into ``out``; False, with ``out`` incomplete, if a value is not finite."""
-    window = edges[0].shape[1]
-    x, out = np.moveaxis(x, axis, -1), np.moveaxis(out, axis, -1)
-    for weights, taken, put in ((edges[0], slice(None, window), slice(None, len(edges[0]))),
-                                (edges[1], slice(-window, None), slice(-len(edges[1]), None))):
+    """Write both fitted edges into ``out``.
+
+    False, with ``out`` incomplete, if a value is not finite or SciPy's fit in
+    the precision of ``x`` could overflow on the way to it.
+    """
+    half, window = edges[0].shape
+    lines = axis == x.ndim - 1
+    limit = 2.0**100 if x.dtype == np.float32 else 2.0**1000
+    if not lines:
+        x, out = np.moveaxis(x, axis, -2), np.moveaxis(out, axis, -2)
+    for weights, taken, put in ((edges[0], slice(None, window), slice(None, half)),
+                                (edges[1], slice(-window, None), slice(-half, None))):
+        samples = x[..., taken] if lines else x[..., taken, :]
         with np.errstate(all="ignore"):
-            values = np.matmul(x[..., taken], weights.T)
-        if not np.isfinite(values).all():
+            values = np.matmul(samples, weights.T) if lines else np.matmul(weights, samples)
+        if not (np.abs(samples).max() <= limit and np.isfinite(values).all()):
             return False
-        out[..., put] = values
+        out[(..., put) if lines else (..., put, slice(None))] = values
     return True
 
 
 @accelerated("signal.savgol_filter")
 def savgol_filter(x, window_length, polyorder, deriv=0, delta=1.0, axis=-1,
                   mode="interp", cval=0.0):
-    if _config.get_precision() == "strict":
-        raise NotAccelerated("strict Savitzky–Golay filtering uses SciPy's accumulation and edge fits")
     if type(x) is not np.ndarray or x.dtype not in (np.float32, np.float64):
         raise NotAccelerated("native Savitzky–Golay filtering takes a float32 or float64 NumPy array")
-    x = _nd._input(x)
+    _native.decline_small(x.size, 256)
     if (not all(isinstance(i, (int, np.integer)) for i in (window_length, polyorder, deriv, axis))
             or not -x.ndim <= axis < x.ndim or not 0 <= deriv <= polyorder < window_length
             or type(mode) is not str or mode not in ("mirror", "constant", "nearest", "interp", "wrap")
@@ -77,17 +86,29 @@ def savgol_filter(x, window_length, polyorder, deriv=0, delta=1.0, axis=-1,
     # For short traces, fitting both edges accounts for most of the work.
     if mode == "interp" and x.shape[axis] < 4 * int(window_length):
         raise NotAccelerated("trace is short relative to the interpolation window")
-    window_length, polyorder, deriv, delta = int(window_length), int(polyorder), int(deriv), float(delta)
-    coeffs = _savgol_weights(window_length, polyorder, deriv, delta)
-    interpolation = mode == "interp"
-    fir = _nd._correlate_pass(x.ndim, coeffs[::-1], axis, "constant" if interpolation else mode,
-                              0.0 if interpolation else cval, -1 if window_length % 2 == 0 else 0)
-    out = _nd._run("signal.savgol_filter", x, [fir], None)
+    window_length, polyorder, deriv, axis = int(window_length), int(polyorder), int(deriv), int(axis) % x.ndim
+    weights = _savgol_weights(window_length, polyorder, deriv, delta)
     half = window_length // 2
-    if interpolation and half:
-        edges = _savgol_edge_weights(window_length, polyorder, deriv, delta, x.dtype.char)
-        if edges is not None and _fit_savgol_edges(x, out, axis, edges):
-            return out
+    interpolation = mode == "interp"
+    if interpolation:
+        mode, cval = "constant", 0.0
+    interpolation = interpolation and half > 0
+    # Strict results take the ends from SciPy's own fit, whose rounding no matrix repeats.
+    edges = (_savgol_edge_weights(window_length, polyorder, deriv, delta, x.dtype.char)
+             if interpolation and _config.get_precision() != "strict" else None)
+    fir = _nd._correlate_pass(x.ndim, weights, axis, mode, cval, -1 if window_length % 2 == 0 else 0)
+    out = None
+    if _config.get_device() != "gpu" and math.prod(x.shape[axis + 1:]) == 1:
+        try:
+            out = _native_signal.savgol_filter(x, axis, weights, edges, fir[2], fir[6])
+            interpolation = interpolation and edges is None
+        except NotAccelerated:
+            pass
+    if out is None:
+        x = _nd._input(x)
+        out = _nd._run("signal.savgol_filter", x, [fir], None)
+        interpolation = interpolation and not (edges is not None and _fit_savgol_edges(x, out, axis, edges))
+    if interpolation:
         # Joining the two windows preserves both polynomial fits (and their
         # warnings) using the public SciPy API without filtering the full trace.
         selection = [slice(None)] * x.ndim
@@ -155,9 +176,17 @@ def freqz_sos(sos, worN=512, whole=False, fs=2*np.pi):
         raise NotAccelerated("the native response accepts 1–128 real float32 or float64 biquads")
     if type(whole) not in (bool, np.bool_) or not _ordinary_real(fs):
         raise NotAccelerated("unsupported frequency grid options")
+    if worN is None:
+        worN = 512
+    elif type(worN) in (list, tuple):
+        try:
+            worN = np.asarray(worN, dtype=sos.dtype)
+        except (TypeError, ValueError, OverflowError):
+            raise NotAccelerated("SciPy converts or refuses this frequency grid") from None
     if isinstance(worN, (int, np.integer)) and not isinstance(worN, (bool, np.bool_)):
         frequencies = int(worN)
-    elif type(worN) is np.ndarray and worN.ndim == 1 and worN.dtype in (np.float32, np.float64):
+    elif (type(worN) is np.ndarray and worN.ndim == 1 and
+          (worN.dtype in (np.float32, np.float64) or worN.dtype.kind in "iu")):
         frequencies = worN.size
     else:
         raise NotAccelerated("the native response requires an integer or one-dimensional real frequency grid")
