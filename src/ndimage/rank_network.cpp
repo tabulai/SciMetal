@@ -528,7 +528,7 @@ Program plan(const std::vector<std::vector<Tap>>& taps, int sources, int rank) {
     const auto shuffle = [&](int phases) { return phases == 1 ? 0.0 : 0.5 * phases * (phases == 2 ? 1 : 2) * static_cast<double>(taps.size()); };
     // Which tiles are best is a question of the window's width. A lead of one
     // column suits odd widths: the pairs of columns then lie inside all windows of a tile.
-    const bool small = taps[0].size() <= 49;
+    const bool small = taps[0].size() <= 49 && width <= 64;
     std::vector<Planner> candidates;
     size_t best = 0;
     double least = 0;

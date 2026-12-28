@@ -6,7 +6,6 @@
 #include "sm/detail/parallel.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <type_traits>
@@ -196,77 +195,10 @@ void dispatch_dense_minmax_in(const DenseMinMaxPlan& plan, const void* input_raw
     }
 }
 
-// Each chunk sorts its samples (including the halo) once. A Fenwick tree
-// counts the samples currently in the window by sorted position. Sliding
-// changes two counts, and a prefix-count search locates any requested rank.
-template<class T>
-bool try_sliding_rank(const RankPlan& plan, const T* src, T* dst, T cval) {
-    if (!use_sliding_rank(plan)) return false;
-    const int64_t length = static_cast<int64_t>(plan.shape.elements);
-    if constexpr (std::is_floating_point_v<T>) {
-        // NaNs require SciPy's comparison order. Preserve its zero tie
-        // handling too when equal values can have different representations.
-        const auto special = [](T v) { return std::isnan(v) || (v == 0 && std::signbit(v)); };
-        if ((plan.mode == SM_NDIMAGE_CONSTANT && special(cval)) || std::any_of(src, src + length, special))
-            return false;
-    }
-
-    struct Sample {
-        double value;
-        int position;
-    };
-    const int width = static_cast<int>(plan.fshape[0]);
-    const int chunk_size = std::max(1024, width);
-    const int64_t chunks = (length - 1) / chunk_size + 1;
-    parallel::parallel_for(chunks, 1, [&](unsigned, uint64_t first, uint64_t last) {
-        std::vector<Sample> samples(chunk_size + width - 1);
-        std::vector<int> index(samples.size()), counts(samples.size() + 1);
-        for (uint64_t chunk = first; chunk < last; ++chunk) {
-            const int64_t start = static_cast<int64_t>(chunk) * chunk_size;
-            const int outputs = static_cast<int>(std::min<int64_t>(chunk_size, length - start));
-            const int size = outputs + width - 1;
-            for (int i = 0; i < size; ++i) {
-                int64_t pos = start + plan.start[0] + i;
-                if (pos < 0 || pos >= length) pos = extend(pos, length, plan.mode);
-                samples[i] = {static_cast<double>(pos < 0 ? cval : src[pos]), i};
-            }
-            std::sort(samples.begin(), samples.begin() + size,
-                      [](const Sample& a, const Sample& b) { return a.value < b.value; });
-            for (int i = 0; i < size; ++i) index[samples[i].position] = i + 1;
-
-            std::fill_n(counts.begin(), size + 1, 0);
-            const auto update = [&](int position, int delta) {
-                for (int j = index[position]; j <= size; j += j & -j) counts[j] += delta;
-            };
-            for (int i = 0; i < width; ++i) update(i, 1);
-            const int top_bit = static_cast<int>(std::bit_floor(static_cast<unsigned>(size)));
-            for (int i = 0; i < outputs; ++i) {
-                int below = 0, remaining = static_cast<int>(plan.rank);
-                for (int bit = top_bit; bit; bit >>= 1) {
-                    const int next = below + bit;
-                    if (next <= size && counts[next] <= remaining) {
-                        remaining -= counts[next];
-                        below = next;
-                    }
-                }
-                dst[start + i] = static_cast<T>(samples[below].value);
-                if (i + 1 < outputs) {
-                    update(i, -1);
-                    update(i + width, 1);
-                }
-            }
-        }
-    });
-    return true;
-}
-
 template<class InT>
 void rank_typed(const RankPlan& plan, const void* input_raw, void* output_raw) {
     using MemT = std::conditional_t<std::is_same_v<InT, BoolTag>, uint8_t, InT>;
     const MemT* src = static_cast<const MemT*>(input_raw);
-    if constexpr (!std::is_same_v<InT, BoolTag> && !std::is_same_v<InT, int64_t> && !std::is_same_v<InT, uint64_t>) {
-        if (try_sliding_rank(plan, src, static_cast<InT*>(output_raw), cast_cval_to_in<InT>(plan.cval))) return;
-    }
     const uint32_t ndim = plan.shape.ndim;
     const uint64_t last_len = plan.shape.dims[ndim - 1];
     const size_t num_taps = plan.taps.taps.size();
@@ -394,7 +326,7 @@ BufferPtr run_cpu_rank(sm_context* context, const RankPlan& plan, const void* in
     BufferPtr result = array::allocate(context, bytes);
     if (!plan.shape.elements) return result;
     void* out_ptr = mutable_data(result.get());
-    if (run_cpu_rank_network(plan, input, out_ptr)) return result;
+    if (run_cpu_rank_sliding(plan, input, out_ptr) || run_cpu_rank_network(plan, input, out_ptr)) return result;
     switch (plan.in_dtype) {
     case SM_FLOAT64: rank_typed<double>(plan, input, out_ptr); break;
     case SM_FLOAT32: rank_typed<float>(plan, input, out_ptr); break;

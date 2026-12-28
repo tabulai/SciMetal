@@ -8,10 +8,10 @@
 #include "rank_machine.hpp"
 #include "rank_select.hpp"
 #include "row_layout.hpp"
-#include "sm/detail/parallel.hpp"
+#include "shares.hpp"
 
+#include <algorithm>
 #include <array>
-#include <bit>
 #include <list>
 #include <mutex>
 #include <type_traits>
@@ -21,23 +21,6 @@ namespace {
 
 using network::Machine;
 using network::Program;
-
-// The type in which samples are compared: unsigned integers after flipping the
-// sign bit, and double for 64-bit integers, as SciPy compares them.
-template<class In> struct Samples {
-    using T = std::conditional_t<sizeof(In) == 8, double,
-              std::conditional_t<std::is_floating_point_v<In>, In, std::make_unsigned_t<std::conditional_t<std::is_integral_v<In>, In, int>>>>;
-    static SM_SIMD_INLINE T load(In x) noexcept {
-        if constexpr (std::is_signed_v<In> && std::is_integral_v<In> && sizeof(In) < 8)
-            return static_cast<T>(static_cast<T>(x) ^ (T{1} << (8 * sizeof(In) - 1)));
-        else return static_cast<T>(x);
-    }
-    static SM_SIMD_INLINE In value(T x) noexcept {
-        if constexpr (std::is_same_v<In, T>) return x;
-        else if constexpr (sizeof(In) == 8) return array::cast_double_ndimage<In>(x);
-        else return static_cast<In>(static_cast<T>(x ^ (T{1} << (8 * sizeof(In) - 1))));
-    }
-};
 
 // Everything the lanes share about one call.
 struct Layout {
@@ -64,8 +47,10 @@ struct Layout {
     }
 };
 
-// Planning takes longer than filtering a small image: keep the last programs.
-std::shared_ptr<const Program> find_program(const Layout& layout, int rank) {
+// Planning takes longer than filtering a small array: the last programs are
+// kept, and one that is not worth its planning for a single call (`once`) is
+// only planned when it is asked for again. Null if there is none yet.
+std::shared_ptr<const Program> find_program(const Layout& layout, int rank, bool once) {
     std::vector<int32_t> key{rank, static_cast<int32_t>(layout.taps.size())};
     for (const auto& taps : layout.taps)
         for (const network::Tap& tap : taps) key.push_back(tap.row), key.push_back(tap.column);
@@ -74,16 +59,20 @@ std::shared_ptr<const Program> find_program(const Layout& layout, int rank) {
     static std::list<Entry> recent;
     {
         std::lock_guard lock(mutex);
-        for (auto entry = recent.begin(); entry != recent.end(); ++entry) {
-            if (entry->first != key) continue;
+        const auto entry = std::find_if(recent.begin(), recent.end(), [&](const Entry& e) { return e.first == key; });
+        if (entry != recent.end()) {
             recent.splice(recent.begin(), recent, entry);
-            return entry->second;
+            if (entry->second) return entry->second;
+        } else {
+            recent.emplace_front(key, nullptr);
+            if (recent.size() > 32) recent.pop_back();
+            if (once) return nullptr;
         }
     }
     auto program = std::make_shared<const Program>(network::plan(layout.taps, static_cast<int>(layout.rows.sources.size()), rank));
     std::lock_guard lock(mutex);
-    recent.emplace_front(std::move(key), program);
-    if (recent.size() > 32) recent.pop_back();
+    const auto entry = std::find_if(recent.begin(), recent.end(), [&](const Entry& e) { return e.first == key; });
+    if (entry != recent.end()) entry->second = program;
     return program;
 }
 
@@ -344,17 +333,24 @@ template<class In> void filter(const RankPlan& plan, const Layout& layout, const
     segment = (segment + 63) / 64 * 64;
     const uint64_t segments = (width + segment - 1) / segment;
     const double unit = cycles * static_cast<double>(std::min(segment, width) * channels) + 300.0;
-    const uint64_t grain = 1 + static_cast<uint64_t>(40000.0 / unit);
+    const uint64_t items = static_cast<uint64_t>(planes) * segments * static_cast<uint64_t>(groups);
+    const unsigned lanes = parallel::choose_lanes(items, 1 + static_cast<uint64_t>(40000.0 / unit));
+    const uint64_t most = 1 + static_cast<uint64_t>(15000.0 / unit);
 
-    parallel::parallel_for(static_cast<uint64_t>(planes) * segments * static_cast<uint64_t>(groups), grain,
-                           [&](unsigned, uint64_t begin, uint64_t end) {
+    parallel::Shares shares(items, lanes, 2 * most);
+    parallel::run_lanes(lanes, [&](unsigned index) {
+        uint64_t begin, end;
+        bool fresh;
+        if (!shares.next(index, most, begin, end, fresh)) return;
         Lane<In> lane(plan, layout, program, static_cast<const In*>(input), cval, std::min(segment, width));
-        for (uint64_t i = begin; i < end; ++i) {
-            const uint64_t group = i % static_cast<uint64_t>(groups), strip = i / static_cast<uint64_t>(groups);
-            const uint64_t x = strip % segments * segment;
-            const int64_t plane = static_cast<int64_t>(strip / segments);
-            lane.run(plane * all.height + static_cast<int64_t>(group) * rows, static_cast<int64_t>(x), std::min(segment, width - x), output);
-        }
+        do {
+            for (uint64_t i = begin; i < end; ++i) {
+                const uint64_t group = i % static_cast<uint64_t>(groups), strip = i / static_cast<uint64_t>(groups);
+                const uint64_t x = strip % segments * segment;
+                const int64_t plane = static_cast<int64_t>(strip / segments);
+                lane.run(plane * all.height + static_cast<int64_t>(group) * rows, static_cast<int64_t>(x), std::min(segment, width - x), output);
+            }
+        } while (shares.next(index, most, begin, end, fresh));
     });
 }
 
@@ -362,10 +358,14 @@ template<class In> void filter(const RankPlan& plan, const Layout& layout, const
 
 bool run_cpu_rank_network(const RankPlan& plan, const void* input, void* output) {
     const size_t count = plan.taps.taps.size();
-    if (count < 3 || count > 1024) return false;
+    if (count < 3 || count > 4096) return false;
     const Layout layout(plan);
-    const std::shared_ptr<const Program> program = find_program(layout, static_cast<int>(plan.rank));
-    if (program->reach > 64) return false;
+    // Half of a register at least must be left for the chunk itself, beside
+    // the entries that windows reach to the right (network::Program::reach).
+    const int64_t most = static_cast<int64_t>(network::register_bytes / array::dtype_size(plan.in_dtype)) / 2 - 4;
+    if ((layout.rows.right - layout.rows.left) / 4 + 2 > most) return false;
+    const std::shared_ptr<const Program> program = find_program(layout, static_cast<int>(plan.rank), plan.shape.elements < 8192);
+    if (!program || program->reach > most) return false;
     switch (plan.in_dtype) {
     case SM_FLOAT64: filter<double>(plan, layout, *program, input, output); break;
     case SM_FLOAT32: filter<float>(plan, layout, *program, input, output); break;
