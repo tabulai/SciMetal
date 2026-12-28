@@ -8,6 +8,9 @@ constant uint tiles_combine [[function_constant(1)]];
 constant bool tiles_wide [[function_constant(2)]];
 constant bool tiles_cval [[function_constant(3)]];
 constant bool tiles_strided [[function_constant(4)]];
+constant bool tiles_edges [[function_constant(5)]];
+constant bool tiles_nans [[function_constant(6)]];
+constant bool tiles_flat [[function_constant(7)]];
 constant bool tiles_min = tiles_op != SM_NDIMAGE_TILES_MAX;
 constant bool tiles_max = tiles_op != SM_NDIMAGE_TILES_MIN;
 constant bool tiles_reads_a = tiles_combine != SM_NDIMAGE_TILES_STORE && tiles_combine != SM_NDIMAGE_TILES_RANGE;
@@ -49,7 +52,7 @@ template <bool Max> inline ushort never(ushort) { return Max ? 0 : 0xFFFF; }
 template <bool Max> inline short never(short) { return Max ? short(-0x8000) : short(0x7FFF); }
 template <bool Max> inline uint never(uint) { return Max ? 0u : ~0u; }
 template <bool Max> inline int never(int) { return Max ? INT_MIN : INT_MAX; }
-template <bool Max, typename A> inline A ignore_nan(A v) { return is_nan(v) ? never<Max>(v) : v; }
+template <bool Max, typename A> inline A ignore_nan(A v) { return tiles_nans && is_nan(v) ? never<Max>(v) : v; }
 
 inline float cval_as(constant SMNdimageTilesParams& p, float) { return p.cval; }
 inline ushort cval_as(constant SMNdimageTilesParams& p, ushort) { return ushort(p.integer_cval); }
@@ -115,14 +118,14 @@ inline void finish(device S* dst, device const S* operand_a, device const S* ope
 // last register are unknown, so the last (size - 1) * stride columns end up
 // meaningless.
 template <bool Max, typename A, uint N, uint C>
-inline void widen_window(thread A (&v)[N][C], uint size, uint stride, uint lane) {
+inline void widen_window(thread A (&v)[N][C], uint size, uint stride, uint lane, uint rows = N) {
     uint have = 1u;
     while (have < size) {
         const uint step = min(have, size - have), shift = step * stride;
         if (shift >= 32u) break;
         have += step;
         const bool same = lane + shift < 32u; // else the next register's lane
-        for (uint r = 0; r < N; ++r) {
+        for (uint r = 0; r < rows; ++r) {
             A turned[C];
             for (uint c = 0; c < C; ++c) turned[c] = simd_shuffle_rotate_down(v[r][c], ushort(shift));
             for (uint c = 0; c < C; ++c) v[r][c] = pick<Max>(v[r][c], same || c + 1u == C ? turned[c] : turned[c + 1u]);
@@ -133,7 +136,7 @@ inline void widen_window(thread A (&v)[N][C], uint size, uint stride, uint lane)
         const uint step = min(have, size - have), shift = step * stride, turn = shift & 31u;
         have += step;
         const bool same = lane + turn < 32u;
-        for (uint r = 0; r < N; ++r) {
+        for (uint r = 0; r < rows; ++r) {
             A moved[C];
             for (uint c = 0; c < C; ++c) moved[c] = v[r][c];
             if (shift & 32u) for (uint c = 0; c + 1u < C; ++c) moved[c] = moved[c + 1u];
@@ -147,6 +150,23 @@ inline void widen_window(thread A (&v)[N][C], uint size, uint stride, uint lane)
             }
             for (uint c = 0; c < C; ++c) v[r][c] = pick<Max>(v[r][c], moved[c]);
         }
+    }
+}
+
+// The array column of every lane and register, which is the same for all rows,
+// for a tile whose first output is column x0; `off` where it lies off the array
+// and reads cval.
+template <uint C>
+inline void place_columns(constant SMNdimageTilesParams& p, uint x0, uint lane, uint before, thread uint (&column)[C],
+                          thread bool (&off)[C]) {
+    const Extension along(tiles_strided ? p.pixels : p.width, p.mode_x);
+    for (uint c = 0; c < C; ++c) {
+        const uint element = x0 + lane + 32u * c;
+        const uint pixel = tiles_strided ? mulhi(element, p.stride_reciprocal) : element;
+        const int x = int(pixel) - int(before);
+        column[c] = uint(along.at(x));
+        if (tiles_strided) column[c] = column[c] * p.stride_x + (element - pixel * p.stride_x);
+        off[c] = tiles_cval && p.mode_x == 4u && along.off(x);
     }
 }
 
@@ -172,9 +192,9 @@ inline void widen_window(thread A (&v)[N][C], uint size, uint stride, uint lane)
         }                                                                      \
     }
 
-// Folds each column over the N windows of size_y rows, ignoring NaNs. Returns
-// true on lanes that may have met one (or infinities of both signs) among the
-// windows' first elements.
+// Folds each column over the N windows of size_y rows, N or more unless they
+// are single rows, ignoring NaNs. Returns true on lanes that may have met one
+// (or infinities of both signs) among the windows' first elements.
 template <bool Inside, typename S, typename A, uint N, uint C>
 inline bool fold_rows(constant SMNdimageTilesParams& p, device const S* src, thread const Extension& down, int top,
                       thread const uint (&column)[C], thread const bool (&off)[C], A cval, thread A (&lo)[N][C],
@@ -183,6 +203,16 @@ inline bool fold_rows(constant SMNdimageTilesParams& p, device const S* src, thr
     if (Inside) for (uint c = 0; c < C; ++c) at[c] = uint(top) * p.width + column[c];
     A first[N][C];
     for (uint r = 0; r < N; ++r) SM_TILES_READ(r, first[r][c] = v)
+    A sum = A(0);
+    if (tiles_flat) {
+        for (uint r = 0; r < N; ++r)
+            for (uint c = 0; c < C; ++c) {
+                if (tiles_nans) sum += first[r][c];
+                if (tiles_min) lo[r][c] = ignore_nan<false>(first[r][c]);
+                if (tiles_max) hi[r][c] = ignore_nan<true>(first[r][c]);
+            }
+        return tiles_nans && is_nan(sum);
+    }
     // Rows N - 1 ... size_y - 1 are in every window; the rows before them join
     // from the bottom up, the rows after them from the top down.
     A lo_run[C], hi_run[C];
@@ -192,10 +222,9 @@ inline bool fold_rows(constant SMNdimageTilesParams& p, device const S* src, thr
     }
     for (uint j = N; j < p.size_y; ++j)
         SM_TILES_READ(j, { if (tiles_min) lo_run[c] = pick<false>(lo_run[c], v); if (tiles_max) hi_run[c] = pick<true>(hi_run[c], v); })
-    A sum = A(0);
     for (uint r = N; r-- > 0u;) {
         for (uint c = 0; c < C; ++c) {
-            if (is_same_v<A, float>) sum += first[r][c];
+            if (tiles_nans) sum += first[r][c];
             if (r + 1u < N) {
                 if (tiles_min) lo_run[c] = pick_first<false>(first[r][c], lo_run[c]);
                 if (tiles_max) hi_run[c] = pick_first<true>(first[r][c], hi_run[c]);
@@ -218,7 +247,7 @@ inline bool fold_rows(constant SMNdimageTilesParams& p, device const S* src, thr
             }
         }
     }
-    return is_nan(sum);
+    return tiles_nans && is_nan(sum);
 }
 } // namespace
 
@@ -238,18 +267,10 @@ kernel void sm_ndimage_minmax_tiles(constant SMNdimageTilesParams& p [[buffer(0)
     device const S* src = source + slice;
     const A cval = cval_as(p, A(0));
 
-    // The array column of every lane and register, the same for all rows.
     uint column[C];
     bool off[C];
-    const Extension along(tiles_strided ? p.pixels : p.width, p.mode_x), down(p.height, p.mode_y);
-    for (uint c = 0; c < C; ++c) {
-        const uint element = x0 + lane + 32u * c;
-        const uint pixel = tiles_strided ? mulhi(element, p.stride_reciprocal) : element;
-        const int x = int(pixel) - int(p.before_x);
-        column[c] = uint(along.at(x));
-        if (tiles_strided) column[c] = column[c] * p.stride_x + (element - pixel * p.stride_x);
-        off[c] = tiles_cval && p.mode_x == 4u && along.off(x);
-    }
+    place_columns(p, x0, lane, p.before_x, column, off);
+    const Extension down(p.height, p.mode_y);
     const int top = int(y0) - int(p.before_y);
     const bool inside = top >= 0 && top + int(N + p.size_y) - 1 <= int(p.height);
 
@@ -298,15 +319,16 @@ kernel void sm_ndimage_minmax_tiles(constant SMNdimageTilesParams& p [[buffer(0)
     template [[host_name("sm_ndimage_minmax_" #tag "_" #N "x" #C)]] kernel void                           \
     sm_ndimage_minmax_tiles<S, A, N, C>(constant SMNdimageTilesParams&, device const S*, device const S*, \
                                         device const S*, device S*, uint3, uint, uint);
-// The shapes minmax_tiles.cpp chooses from: long rows for windows along x only,
-// tall single registers for windows along y only, compact tiles for both.
+// The shapes minmax_tiles.cpp chooses from.
 #define SM_TILES_SHAPES(tag, S, A)    \
     SM_TILES_KERNEL(tag, S, A, 1, 8)  \
     SM_TILES_KERNEL(tag, S, A, 1, 16) \
     SM_TILES_KERNEL(tag, S, A, 2, 4)  \
+    SM_TILES_KERNEL(tag, S, A, 3, 4)  \
     SM_TILES_KERNEL(tag, S, A, 4, 4)  \
-    SM_TILES_KERNEL(tag, S, A, 6, 2)  \
-    SM_TILES_KERNEL(tag, S, A, 12, 1) \
+    SM_TILES_KERNEL(tag, S, A, 4, 2)  \
+    SM_TILES_KERNEL(tag, S, A, 7, 2)  \
+    SM_TILES_KERNEL(tag, S, A, 12, 2) \
     SM_TILES_KERNEL(tag, S, A, 20, 1)
 SM_TILES_SHAPES(f32, float, float)
 SM_TILES_SHAPES(u8, uchar, ushort)
@@ -315,3 +337,239 @@ SM_TILES_SHAPES(u16, ushort, ushort)
 SM_TILES_SHAPES(i16, short, short)
 SM_TILES_SHAPES(u32, uint, uint)
 SM_TILES_SHAPES(i32, int, int)
+
+// --- Tall windows ----------------------------------------------------------
+namespace {
+// The extremum this pipeline is for; not SM_NDIMAGE_TILES_BOTH.
+template <typename A> inline A pick_one(A a, A b) { return tiles_min ? pick<false>(a, b) : pick<true>(a, b); }
+
+// Folds each column over the windows of a SIMD group's N rows, r = 0 ... N - 1.
+// The rows from the threadgroup's first window on are cut into blocks of N.
+// Window r of group `high` is the end of block `high`, from its row r on, then
+// whole blocks, whose extrema the groups share through `totals`, then the
+// beginning of one more block. So a group reads two blocks and a few rows, and
+// its part of the blocks below the last group's, however tall the windows are.
+template <bool Inside, typename S, typename A, uint N, uint C>
+inline void fold_blocks(constant SMNdimageTilesParams& p, device const S* src, thread const Extension& down, int first,
+                        thread const uint (&column)[C], thread const bool (&off)[C], A cval, uint high, uint lane,
+                        threadgroup A (&totals)[SM_NDIMAGE_TILES_BLOCKS(C)][32u * C], thread A (&w)[N][C]) {
+    const uint whole = (p.size_y - 1u) / N, past = (p.size_y - 1u) % N;
+    int top = first + int(high * N);
+    uint at[C];
+    if (Inside) for (uint c = 0; c < C; ++c) at[c] = uint(top) * p.width + column[c];
+    for (uint r = 0; r < N; ++r) SM_TILES_READ(r, w[r][c] = v)
+    for (uint r = N - 1u; r-- > 0u;)
+        for (uint c = 0; c < C; ++c) w[r][c] = pick_one(w[r][c], w[r + 1u][c]);
+    for (uint c = 0; c < C; ++c) totals[high][lane + 32u * c] = w[0][c];
+    A run[C];
+    for (uint k = p.groups_high + high; k < p.groups_high + whole; k += p.groups_high) {
+        top = first + int(k * N);
+        if (Inside) for (uint c = 0; c < C; ++c) at[c] = uint(top) * p.width + column[c];
+        for (uint r = 0; r < N; ++r) SM_TILES_READ(r, run[c] = r == 0u ? v : pick_one(run[c], v))
+        for (uint c = 0; c < C; ++c) totals[k][lane + 32u * c] = run[c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    A middle[C], longer[C]; // whole blocks: `whole` - 1 of them, or one more
+    for (uint c = 0; c < C; ++c) {
+        const uint t = lane + 32u * c;
+        middle[c] = totals[high + 1u][t];
+        for (uint k = high + 2u; k < high + whole; ++k) middle[c] = pick_one(middle[c], totals[k][t]);
+        longer[c] = pick_one(middle[c], totals[high + whole][t]);
+        run[c] = tiles_min ? never<false>(A(0)) : never<true>(A(0));
+    }
+    top = first + int((high + whole) * N);
+    if (Inside) for (uint c = 0; c < C; ++c) at[c] = uint(top) * p.width + column[c];
+    for (uint j = 0; j < past; ++j) SM_TILES_READ(j, run[c] = pick_one(run[c], v))
+    for (uint r = 0; r < N; ++r) {
+        const bool next = r + past == N; // the window's last row enters another block
+        const bool begins = next || r + past == 0u;
+        SM_TILES_READ(past + r, {
+            run[c] = begins ? v : pick_one(run[c], v);
+            if (next) middle[c] = longer[c];
+            w[r][c] = pick_one(pick_one(w[r][c], middle[c]), run[c]);
+        })
+    }
+}
+} // namespace
+
+template <typename S, typename A, uint N, uint C>
+kernel void sm_ndimage_minmax_blocks(constant SMNdimageTilesParams& p [[buffer(0)]],
+                                     device const S* source [[buffer(1)]],
+                                     device const S* operand_a [[buffer(2)]],
+                                     device const S* operand_b [[buffer(3)]],
+                                     device S* dst [[buffer(4)]],
+                                     uint3 group [[threadgroup_position_in_grid]],
+                                     uint high [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup A totals[SM_NDIMAGE_TILES_BLOCKS(C)][32u * C];
+    const uint x0 = p.first_column + group.x * p.out_columns, first_row = p.first_row + group.y * p.groups_high * N;
+    if (x0 >= p.end_column) return; // the whole threadgroup; groups without rows still have blocks to fold
+    const uint slice = (p.first_slice + group.z) * p.height * p.width;
+    const A cval = cval_as(p, A(0));
+    uint column[C];
+    bool off[C];
+    place_columns(p, x0, lane, p.before_x, column, off);
+    const Extension down(p.height, p.mode_y);
+    const int first = int(first_row) - int(p.before_y);
+    A w[N][C];
+    if (first >= 0 && first + int(p.groups_high * N + p.size_y) - 1 <= int(p.height))
+        fold_blocks<true>(p, source + slice, down, first, column, off, cval, high, lane, totals, w);
+    else
+        fold_blocks<false>(p, source + slice, down, first, column, off, cval, high, lane, totals, w);
+    if (p.size_x > 1u) {
+        const uint stride = tiles_strided ? p.stride_x : 1u;
+        if (tiles_min) widen_window<false>(w, p.size_x, stride, lane);
+        else widen_window<true>(w, p.size_x, stride, lane);
+    }
+    const uint y0 = first_row + high * N;
+    for (uint c = 0; c < C; ++c) {
+        const uint k = lane + 32u * c;
+        if (k >= p.out_columns || x0 + k >= p.end_column) continue;
+        uint to = slice + y0 * p.width + x0 + k;
+        for (uint r = 0; r < N; ++r, to += p.width)
+            if (y0 + r < p.end_row) finish(dst, operand_a, operand_b, to, w[r][c], w[r][c]);
+    }
+}
+
+#define SM_BLOCKS_KERNEL(tag, S, A, N, C)                                                                  \
+    template [[host_name("sm_ndimage_minmax_blocks_" #tag "_" #N "x" #C)]] kernel void                     \
+    sm_ndimage_minmax_blocks<S, A, N, C>(constant SMNdimageTilesParams&, device const S*, device const S*, \
+                                         device const S*, device S*, uint3, uint, uint);
+#define SM_BLOCKS_SHAPES(tag, S, A)    \
+    SM_BLOCKS_KERNEL(tag, S, A, 8, 1)  \
+    SM_BLOCKS_KERNEL(tag, S, A, 16, 1) \
+    SM_BLOCKS_KERNEL(tag, S, A, 8, 3)
+SM_BLOCKS_SHAPES(f32, float, float)
+SM_BLOCKS_SHAPES(u8, uchar, ushort)
+SM_BLOCKS_SHAPES(i8, char, short)
+SM_BLOCKS_SHAPES(u16, ushort, ushort)
+SM_BLOCKS_SHAPES(i16, short, short)
+SM_BLOCKS_SHAPES(u32, uint, uint)
+SM_BLOCKS_SHAPES(i32, int, int)
+
+// --- Openings and closings in one dispatch ---------------------------------
+
+namespace {
+// v[r][c] covers window rows [0, Have): widens that to [0, Size) for the rows
+// that have them all below. Every index is known to the compiler, which keeps
+// v in registers.
+template <bool Max, uint Size, uint Rows, uint Have, typename A, uint R, uint C>
+inline enable_if_t<(Have >= Size)> widen_down(thread A (&)[R][C]) {}
+template <bool Max, uint Size, uint Rows, uint Have, typename A, uint R, uint C>
+inline enable_if_t<(Have < Size)> widen_down(thread A (&v)[R][C]) {
+    constexpr uint step = Have < Size - Have ? Have : Size - Have;
+    for (uint r = 0; r + step < Rows; ++r)
+        for (uint c = 0; c < C; ++c) v[r][c] = pick<Max>(v[r][c], v[r + step][c]);
+    widen_down<Max, Size, Rows - step, Have + step>(v);
+}
+// One filter over the first Rows rows of v, leaving Rows - Size + 1.
+template <bool Max, uint Size, uint Rows, typename A, uint R, uint C>
+inline void filter_tile(thread A (&v)[R][C], uint size_x, uint stride, uint lane) {
+    widen_down<Max, Size, Rows, 1u>(v);
+    if (size_x > 1u) widen_window<Max>(v, size_x, stride, lane, Rows - Size + 1u);
+}
+} // namespace
+
+template <typename S, typename A, uint N, uint C, uint Size>
+kernel void sm_ndimage_minmax_chain(constant SMNdimageTilesParams& p [[buffer(0)]],
+                                    device const S* source [[buffer(1)]],
+                                    device const S* operand_a [[buffer(2)]],
+                                    device const S* operand_b [[buffer(3)]],
+                                    device S* dst [[buffer(4)]],
+                                    uint3 group [[threadgroup_position_in_grid]],
+                                    uint high [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint between = N + Size - 1u, rows = between + Size - 1u;
+    uint x0 = p.first_column + group.x * p.out_columns;
+    uint y0 = p.first_row + (group.y * p.groups_high + high) * N;
+    if (x0 >= p.end_column || y0 >= p.end_row) return;
+    // Moved back, the last tiles hold the results that positions beyond the
+    // array repeat.
+    const uint back_x = max(x0 + p.out_columns, p.width) - p.width;
+    const uint back_y = tiles_edges ? max(y0 + N, p.height) - p.height : 0u;
+    x0 -= back_x;
+    y0 -= back_y;
+    const uint slice = (p.first_slice + group.z) * p.height * p.width, stride = tiles_strided ? p.stride_x : 1u;
+    device const S* src = source + slice;
+    const A cval = cval_as(p, A(0));
+
+    uint column[C], at[C];
+    bool off[C];
+    place_columns(p, x0, lane, p.before_x + p.before_x2, column, off);
+    const Extension along(tiles_strided ? p.pixels : p.width, p.mode_x), down(p.height, p.mode_y);
+    const int top = int(y0) - int(p.before_y + p.before_y2);
+    A w[rows][C];
+    if (tiles_edges) {
+        constexpr bool Inside = false;
+        for (uint r = 0; r < rows; ++r) SM_TILES_READ(r, w[r][c] = v)
+    } else {
+        constexpr bool Inside = true;
+        for (uint c = 0; c < C; ++c) at[c] = uint(top) * p.width + column[c];
+        for (uint r = 0; r < rows; ++r) SM_TILES_READ(r, w[r][c] = v)
+    }
+    if (tiles_op == SM_NDIMAGE_TILES_OPEN) filter_tile<false, Size, rows>(w, p.size_x, stride, lane);
+    else filter_tile<true, Size, rows>(w, p.size_x, stride, lane);
+
+    // For the second filter, positions off the array repeat results of the
+    // first one, not its input. (Windows that wrap around make no difference.)
+    if (tiles_edges && p.mode_y != 1u) {
+        const int y1 = int(y0) - int(p.before_y2);
+        for (uint r = 0; r < between; ++r) {
+            if (!down.off(y1 + int(r))) continue;
+            const uint from = uint(down.at(y1 + int(r)) - y1);
+            for (uint c = 0; c < C; ++c) {
+                A v = cval;
+                if (!tiles_cval || p.mode_y != 4u)
+                    for (uint q = 0; q < between; ++q) v = select(v, w[q][c], q == from);
+                w[r][c] = v;
+            }
+        }
+    }
+    const int x1 = int(x0) - int(p.before_x2 * stride);
+    if (p.mode_x != 1u && (x1 < 0 || x1 + int(p.out_columns + (p.size_x - 1u) * stride) > int(p.width))) {
+        // Less than 32 columns from there, so in this register or next to it.
+        for (uint c = 0; c < C; ++c) {
+            const uint element = x0 + lane + 32u * c;
+            const int x = int(tiles_strided ? mulhi(element, p.stride_reciprocal) : element) - int(p.before_x2);
+            const int there = int(lane) + (along.at(x) - x) * int(stride);
+            const ushort from = ushort(uint(there) & 31u);
+            const bool constant_there = tiles_cval && p.mode_x == 4u && along.off(x);
+            for (uint r = 0; r < between; ++r) {
+                A v = simd_shuffle(w[r][c], from);
+                if (c > 0u) v = select(v, simd_shuffle(w[r][c - 1u], from), there < 0);
+                if (c + 1u < C) v = select(v, simd_shuffle(w[r][c + 1u], from), there > 31);
+                w[r][c] = select(v, cval, constant_there);
+            }
+        }
+    }
+    if (tiles_op == SM_NDIMAGE_TILES_OPEN) filter_tile<true, Size, between>(w, p.size_x, stride, lane);
+    else filter_tile<false, Size, between>(w, p.size_x, stride, lane);
+
+    uint to = slice + y0 * p.width + x0 + lane;
+    for (uint r = 0; r < N; ++r, to += p.width) {
+        if (r < back_y || y0 + r >= p.end_row) continue;
+        for (uint c = 0; c < C; ++c) {
+            const uint k = lane + 32u * c;
+            if (k >= back_x && k < p.out_columns && x0 + k < p.end_column) finish(dst, operand_a, operand_b, to + 32u * c, w[r][c], w[r][c]);
+        }
+    }
+}
+
+#define SM_CHAIN_KERNEL(tag, S, A, N, C, Size)                                                                  \
+    template [[host_name("sm_ndimage_minmax_chain_" #tag "_" #N "x" #C "_" #Size)]] kernel void                 \
+    sm_ndimage_minmax_chain<S, A, N, C, Size>(constant SMNdimageTilesParams&, device const S*, device const S*, \
+                                              device const S*, device S*, uint3, uint, uint);
+#define SM_CHAIN_SHAPES(tag, S, A)       \
+    SM_CHAIN_KERNEL(tag, S, A, 1, 8, 1)  \
+    SM_CHAIN_KERNEL(tag, S, A, 4, 4, 1)  \
+    SM_CHAIN_KERNEL(tag, S, A, 4, 2, 3)  \
+    SM_CHAIN_KERNEL(tag, S, A, 4, 2, 5)  \
+    SM_CHAIN_KERNEL(tag, S, A, 4, 2, 7)
+SM_CHAIN_SHAPES(f32, float, float)
+SM_CHAIN_SHAPES(u8, uchar, ushort)
+SM_CHAIN_SHAPES(i8, char, short)
+SM_CHAIN_SHAPES(u16, ushort, ushort)
+SM_CHAIN_SHAPES(i16, short, short)
+SM_CHAIN_SHAPES(u32, uint, uint)
+SM_CHAIN_SHAPES(i32, int, int)

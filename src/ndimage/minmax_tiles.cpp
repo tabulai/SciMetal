@@ -23,16 +23,25 @@ constexpr uint32_t simd_lanes = 32;
 // columns; all but the row window's margin, (size_x - 1) * stride_x, come out.
 struct TileShape {
     uint32_t rows, registers;
+    const char *family, *suffix; // parts of the kernel's name
 };
-constexpr TileShape tile_shapes[] = {{1, 8}, {1, 16}, {2, 4}, {4, 4}, {6, 2}, {12, 1}, {20, 1}};
-constexpr size_t shape_count = std::size(tile_shapes);
-enum ShapeIndex : size_t { row8, row16, tile2x4, tile4x4, tile6x2, column12, column20 };
+enum ShapeIndex : size_t {
+    row8, row16, tile2x4, tile3x4, tile4x4, tile4x2, tile7x2, tile12x2, column20, // no taller than the windows
+    blocks8, blocks16, blocks8x3,               // share whole blocks of rows, take no NaNs
+    chain_line, chain1, chain3, chain5, chain7, // two filters over windows of so many rows
+    shape_count
+};
+constexpr TileShape tile_shapes[shape_count] = {
+    {1, 8, "", ""},         {1, 16, "", ""},        {2, 4, "", ""},         {3, 4, "", ""},         {4, 4, "", ""},
+    {4, 2, "", ""},         {7, 2, "", ""},         {12, 2, "", ""},        {20, 1, "", ""},        {8, 1, "blocks_", ""},
+    {16, 1, "blocks_", ""}, {8, 3, "blocks_", ""},  {1, 8, "chain_", "_1"}, {4, 4, "chain_", "_1"}, {4, 2, "chain_", "_3"},
+    {4, 2, "chain_", "_5"}, {4, 2, "chain_", "_7"}};
 
-// The longest windows the tiles take: beyond, the van Herk passes, whose cost
-// does not grow with the window, are better.
-constexpr uint64_t longest_row_margin = 383, longest_column_window = 256;
+// The longest windows the tiles take. Rows beyond that would leave too few
+// columns of a tile, columns would need more blocks than a threadgroup holds.
+constexpr uint64_t longest_row_margin = 383, longest_column_window = 640;
 // Windows over both axes up to these sizes run in one dispatch.
-constexpr uint64_t longest_fused_margin = 30, longest_fused_column_window = 40;
+constexpr uint64_t longest_fused_margin = 30, longest_fused_column_window = 36;
 // The most interleaved channels a row window steps over; wider inner axes are
 // columns of their own.
 constexpr uint64_t longest_stride = 16;
@@ -42,15 +51,37 @@ constexpr uint64_t longest_line = uint64_t{1} << 29, longest_strided_row = uint6
 
 uint64_t margin_of(uint64_t size, uint64_t stride) { return (size - 1) * stride; }
 
-// The best shape for a stage's windows (measured on applegpu_g13d, 4096 x 4096:
-// more rows per tile read each row fewer times but hold more registers, and
-// more columns lose a smaller share to the margin).
-size_t shape_for(const TileStage& stage) {
+// A single row, filtered in runs of columns.
+bool is_line(const TileStage& stage) { return stage.slices == 1 && stage.height == 1; }
+// Two filters in one dispatch.
+bool is_chain(const TileStage& stage) { return stage.op >= SM_NDIMAGE_TILES_OPEN; }
+
+// The best shape for a stage's windows (measured on applegpu_g13d, 4096 x 4096).
+// More rows per tile read each row fewer times but hold more registers, and more
+// columns lose a smaller share to the margin.
+ShapeIndex shape_for(const TileStage& stage, bool nans) {
     const uint64_t margin = margin_of(stage.size_x, stage.stride_x), y = stage.size_y;
-    if (y == 1) return margin <= 96 ? row8 : row16;
-    if (y < 6) return tile2x4;
-    if (margin == 0) return y < 12 ? tile6x2 : y < 20 ? column12 : column20;
-    return margin <= 16 ? tile6x2 : tile4x4;
+    if (is_chain(stage)) return is_line(stage) ? chain_line : y == 1 ? chain1 : y == 3 ? chain3 : y == 5 ? chain5 : chain7;
+    if (is_line(stage)) return margin <= 96 ? row8 : row16;
+    if (margin > 30) return row16; // y is 1
+    const bool both = stage.op == SM_NDIMAGE_TILES_BOTH;
+    if (y == 1) return both && margin <= 20 ? tile7x2 : !both && margin <= 10 ? tile2x4 : tile4x4;
+    if (y == 2) return tile2x4;
+    if (y == 3) return tile3x4;
+    if (y <= 6) return both && margin <= 20 ? tile4x2 : tile4x4;
+    if (y < 12 || (both && (margin > 0 || y < 20))) return margin <= (both ? 24 : 16) ? tile7x2 : tile4x4;
+    if (margin == 0 && y >= 20) return y <= 36 || both || nans ? column20 : y <= 48 ? blocks8 : blocks16;
+    return y <= 24 || nans ? tile12x2 : blocks8x3;
+}
+// An opening or closing takes one dispatch rather than two for windows up to
+// this margin.
+uint64_t longest_chain_margin(const TileStage& stage) {
+    switch (stage.size_y) {
+    case 1: return is_line(stage) ? 30 : 20;
+    case 3: return 12;
+    case 5: return 8;
+    default: return 0; // columns alone
+    }
 }
 
 bool is_minmax(const Pass& pass) {
@@ -157,6 +188,34 @@ bool uses_cval(const TileStage& stage) {
            (stage.size_y > 1 && stage.mode_y == SM_NDIMAGE_CONSTANT);
 }
 
+// The one stage for an extremum of the opposite extremum, if the kernels have it.
+std::optional<TileStage> chain_of(const TileStage& a, const TileStage& b) {
+    if (a.combine != SM_NDIMAGE_TILES_STORE || b.source != a.destination || a.op + b.op != 1) return std::nullopt;
+    if (a.slices != b.slices || a.height != b.height || a.width != b.width || a.stride_x != b.stride_x ||
+        a.size_x != b.size_x || a.size_y != b.size_y || a.mode_x != b.mode_x || a.mode_y != b.mode_y)
+        return std::nullopt;
+    if (uses_cval(a) && (a.cval != b.cval || std::isnan(a.cval))) return std::nullopt;
+    if (a.size_y != 1 && a.size_y != 3 && a.size_y != 5 && a.size_y != 7) return std::nullopt;
+    if (margin_of(a.size_x, a.stride_x) > longest_chain_margin(a)) return std::nullopt;
+    TileStage both = b;
+    both.op = a.op == SM_NDIMAGE_TILES_MIN ? SM_NDIMAGE_TILES_OPEN : SM_NDIMAGE_TILES_CLOSE;
+    both.source = a.source;
+    both.before_x = a.before_x;
+    both.before_y = a.before_y;
+    both.before_x2 = b.before_x;
+    both.before_y2 = b.before_y;
+    // Tiles lie on the array and hold what positions off it repeat; the first
+    // filter's windows around those wrap at most once.
+    const TileShape& tile = tile_shapes[shape_for(both, false)];
+    const uint64_t after_y2 = b.size_y - 1 - b.before_y, after_x2 = b.size_x - 1 - b.before_x;
+    const auto apart = [](uint64_t p, uint64_t q) { return p > q ? p - q : q - p; };
+    if (both.height < tile.rows || both.width < simd_lanes * tile.registers || apart(after_y2, b.before_y) >= tile.rows)
+        return std::nullopt;
+    if (2 * std::max(b.before_x, after_x2) * b.stride_x >= simd_lanes) return std::nullopt;
+    if (2 * (a.size_y - 1) >= a.height || 2 * (a.size_x - 1) * a.stride_x >= a.width) return std::nullopt;
+    return both;
+}
+
 // Integers are filtered as integers: the dtype the buffers then hold and its
 // range. The padding constant has to be one of its values; SciPy truncates
 // results, and truncating the constant beforehand gives the same extrema.
@@ -179,9 +238,6 @@ IntegerElement integer_element(uint32_t dtype) {
     }
 }
 
-// A single row, filtered in runs of columns.
-bool is_line(const TileStage& stage) { return stage.slices == 1 && stage.height == 1; }
-
 // Picks the element type; false if a stage does not fit the kernels' integers or
 // would leave most lanes idle on an array large enough for that to matter.
 bool settle(TileProgram& program) {
@@ -200,6 +256,7 @@ bool settle(TileProgram& program) {
         const uint64_t useful = stage.size_x > 1 ? 64 : 32;
         if (stage.width < useful && program.shape.elements >= (uint64_t{1} << 16)) return false;
     }
+    if (program.stages.size() == 2) program.chain = chain_of(program.stages[0], program.stages[1]);
     return true;
 }
 } // namespace
@@ -238,11 +295,12 @@ std::optional<TileProgram> plan_minmax_tiles(const CompositePlan& plan) {
                              append_chain(program, second, SM_NDIMAGE_TILES_LAPLACE, held, input_slot, result_slot)
                        : append_chain(program, second, SM_NDIMAGE_TILES_STORE, 0, 0, held) &&
                              append_chain(program, first, SM_NDIMAGE_TILES_V_MINUS_A, held, 0, result_slot);
-        // A maximum and a minimum over the same windows need one stage, not two.
+        // A maximum and a minimum over the same windows need one stage, not two,
+        // unless the windows are so tall that sharing blocks saves more.
         if (fits && program.stages.size() == 2) {
             const TileStage& a = program.stages[laplace ? 0 : 1];
             const TileStage& b = program.stages[laplace ? 1 : 0];
-            if (a.op == SM_NDIMAGE_TILES_MAX && b.op == SM_NDIMAGE_TILES_MIN && same_windows(a, b)) {
+            if (a.op == SM_NDIMAGE_TILES_MAX && b.op == SM_NDIMAGE_TILES_MIN && same_windows(a, b) && a.size_y <= 96) {
                 TileStage both = a;
                 both.op = SM_NDIMAGE_TILES_BOTH;
                 both.combine = laplace ? SM_NDIMAGE_TILES_RANGE_LAPLACE : SM_NDIMAGE_TILES_RANGE;
@@ -323,20 +381,26 @@ namespace {
 constexpr uint32_t element_dtypes[] = {SM_FLOAT32, SM_UINT8, SM_INT8, SM_UINT16, SM_INT16, SM_UINT32, SM_INT32};
 constexpr const char* element_tags[] = {"f32", "u8", "i8", "u16", "i16", "u32", "i32"};
 
-MTL::ComputePipelineState* pipeline(uint32_t element, size_t shape, const TileStage& stage, bool wide) {
-    static std::atomic<MTL::ComputePipelineState*> known[std::size(element_dtypes)][shape_count][3][6][2][2][2] = {};
+// `careful`: a chain at the first or last rows, any other kernel with NaNs in
+// its input.
+MTL::ComputePipelineState* pipeline(uint32_t element, ShapeIndex shape, const TileStage& stage, bool wide, bool careful) {
+    static std::atomic<MTL::ComputePipelineState*> known[std::size(element_dtypes)][shape_count][3][6][2][2][2][2][2] = {};
     const size_t type = static_cast<size_t>(std::find(std::begin(element_dtypes), std::end(element_dtypes), element) -
                                             std::begin(element_dtypes));
-    const bool cval = uses_cval(stage), strided = stage.stride_x > 1;
-    auto& slot = known[type][shape][stage.op][stage.combine][wide][cval][strided];
+    const bool cval = uses_cval(stage), strided = stage.stride_x > 1, chain = is_chain(stage);
+    const bool flat = stage.size_y == 1;
+    auto& slot = known[type][shape][chain ? stage.op - SM_NDIMAGE_TILES_OPEN : stage.op][stage.combine][wide][cval][strided][careful][flat];
     if (MTL::ComputePipelineState* state = slot.load(std::memory_order_acquire)) return state;
-    char kernel[64], key[48];
-    std::snprintf(kernel, sizeof kernel, "sm_ndimage_minmax_%s_%ux%u", element_tags[type], tile_shapes[shape].rows,
-                  tile_shapes[shape].registers);
-    std::snprintf(key, sizeof key, "op%u,combine%u,wide%d,cval%d,strided%d", stage.op, stage.combine, wide, cval, strided);
+    const TileShape& tile = tile_shapes[shape];
+    char kernel[64], key[64];
+    std::snprintf(kernel, sizeof kernel, "sm_ndimage_minmax_%s%s_%ux%u%s", tile.family, element_tags[type], tile.rows,
+                  tile.registers, tile.suffix);
+    std::snprintf(key, sizeof key, "op%u,combine%u,wide%d,cval%d,strided%d,careful%d,flat%d", stage.op, stage.combine, wide,
+                  cval, strided, careful, flat);
     const gpu::Specialization constants{
         key, {gpu::Constant::of(0, stage.op), gpu::Constant::of(1, stage.combine), gpu::Constant::of(2, wide),
-              gpu::Constant::of(3, cval), gpu::Constant::of(4, strided)}};
+              gpu::Constant::of(3, cval), gpu::Constant::of(4, strided), gpu::Constant::of(5, chain && careful),
+              gpu::Constant::of(6, !chain && careful), gpu::Constant::of(7, flat)}};
     MTL::ComputePipelineState* state = gpu::resolve_pipeline(kernel, &constants);
     if (state->threadExecutionWidth() != simd_lanes)
         throw Error(SM_EBACKEND, "the tiled min/max kernels need SIMD groups of 32 threads");
@@ -383,10 +447,14 @@ uint64_t reachable(const TileStage& stage, uint64_t ready) {
     const uint64_t size = line ? stage.size_x : stage.size_y, before = line ? stage.before_x : stage.before_y;
     if (size > 1) {
         if ((line ? stage.mode_x : stage.mode_y) == SM_NDIMAGE_WRAP) return 0; // the first windows need the end
-        const uint64_t reach = (std::max(before, size - 1 - before) + 1) * (line ? stage.stride_x : 1);
+        const uint64_t before2 = !is_chain(stage) ? 0 : line ? stage.before_x2 : stage.before_y2;
+        const uint64_t reach2 = is_chain(stage) ? std::max(before2, size - 1 - before2) : 0;
+        const uint64_t reach = (std::max(before, size - 1 - before) + reach2 + 1) * (line ? stage.stride_x : 1);
         if (steps <= reach) return 0;
         const uint64_t end = steps - reach;
-        return line ? end / 4096 * 4096 : stage.width < 65536 ? end / 32 * 32 : end;
+        // Threadgroups that share blocks should be complete: their cost hardly
+        // depends on how many of the rows are asked for.
+        return line ? end / 4096 * 4096 : size > 36 ? end / 128 * 128 : stage.width < 65536 ? end / 32 * 32 : end;
     }
     return line ? steps / 4096 * 4096 : stage.width < 65536 ? steps / 32 * 32 : steps;
 }
@@ -406,17 +474,24 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
     std::vector<const sm_buffer*> bound(program.buffers, nullptr);
     std::vector<uint64_t> ready(program.buffers, 0); // leading elements complete
     const uint64_t width = array::dtype_size(program.element);
-    for (uint32_t i = result_slot; i < program.buffers; ++i) {
-        buffers[i] = array::allocate(context, elements * (i == result_slot && wide ? sizeof(double) : width));
-        bound[i] = buffers[i].get();
-    }
-    trace_mark("tiles");
+    const auto allocate = [&](uint32_t slot) {
+        buffers[slot] = array::allocate(context, elements * (slot == result_slot && wide ? sizeof(double) : width));
+        bound[slot] = buffers[slot].get();
+    };
+    allocate(result_slot);
+    bool chained = program.chain.has_value(); // which needs no temporaries
+    std::vector<TileStage> stages = chained ? std::vector<TileStage>{*program.chain} : program.stages;
+    for (uint32_t i = first_temporary; !chained && i < program.buffers; ++i) allocate(i);
+    trace_mark(chained ? "tiles, chained" : "tiles");
 
-    std::vector<uint64_t> done(program.stages.size(), 0);
-    const auto encode = [&](gpu::Batch& batch, const TileStage& stage, const Extent& part) {
-        const size_t shape = shape_for(stage);
-        const TileShape tile = tile_shapes[shape];
-        MTL::ComputePipelineState* state = pipeline(program.element, shape, stage, wide && stage.destination == result_slot);
+    std::vector<uint64_t> done(stages.size(), 0);
+    // Whether there may be any in what the next batch reads.
+    bool nans = std::any_of(stages.begin(), stages.end(), [](const TileStage& stage) { return uses_cval(stage) && std::isnan(stage.cval); });
+    const auto encode = [&](gpu::Batch& batch, const TileStage& stage, const Extent& part, const Extent& rows, bool careful) {
+        const ShapeIndex shape = shape_for(stage, nans);
+        const TileShape& tile = tile_shapes[shape];
+        MTL::ComputePipelineState* state =
+            pipeline(program.element, shape, stage, wide && stage.destination == result_slot, careful);
         SMNdimageTilesParams params{};
         params.width = static_cast<uint32_t>(stage.width);
         params.height = static_cast<uint32_t>(stage.height);
@@ -429,11 +504,15 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
         params.cval = static_cast<float>(stage.cval);
         if (native && uses_cval(stage))
             params.integer_cval = static_cast<int32_t>(static_cast<uint32_t>(static_cast<int64_t>(stage.cval)));
-        params.out_columns = static_cast<uint32_t>(simd_lanes * tile.registers - margin_of(stage.size_x, stage.stride_x));
+        params.before_x2 = static_cast<uint32_t>(stage.before_x2);
+        params.before_y2 = static_cast<uint32_t>(stage.before_y2);
+        params.out_columns = static_cast<uint32_t>(simd_lanes * tile.registers -
+                                                   margin_of(stage.size_x, stage.stride_x) * (is_chain(stage) ? 2 : 1));
         params.stride_x = static_cast<uint32_t>(stage.stride_x);
         params.stride_reciprocal = static_cast<uint32_t>((uint64_t{1} << 32) / stage.stride_x + 1);
         params.pixels = static_cast<uint32_t>(stage.width / stage.stride_x);
-        params.end_row = params.height;
+        params.first_row = static_cast<uint32_t>(rows.first);
+        params.end_row = static_cast<uint32_t>(rows.end);
         params.end_column = params.width;
         gpu::Grid grid;
         if (stage.slices > 1) {
@@ -442,9 +521,6 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
         } else if (is_line(stage)) {
             params.first_column = static_cast<uint32_t>(part.first);
             params.end_column = static_cast<uint32_t>(part.end);
-        } else {
-            params.first_row = static_cast<uint32_t>(part.first);
-            params.end_row = static_cast<uint32_t>(part.end);
         }
         const auto runs = [](uint64_t count, uint64_t run) { return (count + run - 1) / run; };
         const uint64_t tiles_high = runs(params.end_row - params.first_row, tile.rows);
@@ -458,18 +534,49 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
                                           gpu::bind(bound[stage.destination], context)};
         batch.dispatch(state, &params, sizeof params, bindings, 4, grid);
     };
+    const auto encode_part = [&](gpu::Batch& batch, const TileStage& stage, const Extent& part) {
+        const Extent rows = stage.slices > 1 || is_line(stage) ? Extent{0, stage.height} : part;
+        if (!is_chain(stage)) return encode(batch, stage, part, rows, nans);
+        // The kernel for inner rows takes the whole tiles between the edges.
+        const uint64_t tile = tile_shapes[shape_for(stage, false)].rows, above = stage.before_y + stage.before_y2;
+        const uint64_t below = 2 * (stage.size_y - 1) - above;
+        const uint64_t short_of = rows.first < above ? (above - rows.first + tile - 1) / tile * tile : 0;
+        const uint64_t first = std::min(rows.first + short_of, rows.end);
+        const uint64_t tiles = first + below < stage.height ? (stage.height - below - first) / tile : 0;
+        const uint64_t end = std::min(first + tiles * tile, rows.end);
+        if (rows.first < first) encode(batch, stage, part, {rows.first, first}, true);
+        if (first < end) encode(batch, stage, part, {first, end}, false);
+        if (end < rows.end) encode(batch, stage, part, {end, rows.end}, true);
+    };
+    // A NaN has turned up (or an infinity, which would do no harm). Windows so
+    // long that the general kernels will redo everything if it was a NaN need no
+    // care. The plain stages go on from where a chain has got to.
+    const auto beware = [&] {
+        nans |= !program.long_windows;
+        if (!chained) return;
+        const uint64_t finished = done[0];
+        stages = program.stages;
+        chained = false;
+        const TileStage& second = stages.back();
+        const uint64_t reach = second.slices > 1 ? 0
+            : is_line(second) ? std::max(second.before_x, second.size_x - 1 - second.before_x) * second.stride_x
+                              : std::max(second.before_y, second.size_y - 1 - second.before_y);
+        done = {finished - std::min(finished, reach), finished};
+        for (uint32_t i = first_temporary; i < program.buffers; ++i) allocate(i);
+        trace_mark(finished ? "unchained midway" : "unchained");
+    };
     // Encodes whatever the `loaded` leading input elements allow; false if nothing.
     const auto advance = [&](gpu::Batch& batch, uint64_t loaded) {
         bool any = false;
         ready[input_slot] = loaded;
-        for (size_t i = 0; i < program.stages.size(); ++i) {
-            const TileStage& stage = program.stages[i];
+        for (size_t i = 0; i < stages.size(); ++i) {
+            const TileStage& stage = stages[i];
             const uint64_t unit = step_elements(stage);
             uint64_t end = reachable(stage, ready[stage.source]);
             if (stage.combine != SM_NDIMAGE_TILES_STORE)
                 end = std::min({end, ready[stage.operand_a] / unit, ready[stage.operand_b] / unit});
             if (end <= done[i]) continue;
-            encode(batch, stage, {done[i], end});
+            encode_part(batch, stage, {done[i], end});
             done[i] = end;
             ready[stage.destination] = end * unit;
             any = true;
@@ -489,10 +596,12 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
     array::ConvertReport report;
     std::vector<std::unique_ptr<gpu::Batch>> batches; // after the buffers they bind: destroyed first, waiting
     size_t next = 0;
+    std::atomic<bool> nonfinite{false};
     const auto loaded_rows = [&](const sm_buffer* source, uint64_t loaded) {
         const double share = static_cast<double>(loaded) / static_cast<double>(rows);
         if (loaded < rows && (next == schedule.size() || share < schedule[next])) return;
         bound[input_slot] = source;
+        if (nonfinite.load(std::memory_order_relaxed)) beware();
         auto batch = std::make_unique<gpu::Batch>(context);
         if (!advance(*batch, loaded * (elements / rows))) return; // too few rows for a window yet
         while (next < schedule.size() && share >= schedule[next]) ++next;
@@ -504,7 +613,8 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
         buffers[input_slot] = array::load_integer_banded(context, input, program.shape, program.element,
                                                          narrowed ? &report : nullptr, rows, bands, loaded_rows);
     } else if (banded) {
-        buffers[input_slot] = array::load_single_banded(context, input, program.shape, &report, /*raw_bool=*/true, rows, bands, loaded_rows);
+        buffers[input_slot] = array::load_single_banded(context, input, program.shape, &report, /*raw_bool=*/true, rows, bands,
+                                                        loaded_rows, &nonfinite);
     } else {
         buffers[input_slot] = array::load_single(context, input, program.shape, &report, /*raw_bool=*/true);
     }
@@ -524,6 +634,7 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
         }
     }
     if (batches.empty()) {
+        if (!native && report.has_nonfinite) beware();
         bound[input_slot] = buffers[input_slot].get();
         batches.push_back(std::make_unique<gpu::Batch>(context));
         advance(*batches.back(), elements);

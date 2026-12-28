@@ -19,6 +19,9 @@ struct TileStage {
     uint64_t size_x = 1, size_y = 1, before_x = 0, before_y = 0, stride_x = 1;
     uint32_t mode_x = SM_NDIMAGE_NEAREST, mode_y = SM_NDIMAGE_NEAREST;
     double cval = 0.0;
+    // Only for op SM_NDIMAGE_TILES_OPEN and _CLOSE: before_x and before_y of the
+    // second filter, whose windows have the same sizes.
+    uint64_t before_x2 = 0, before_y2 = 0;
     // Buffers: 0 the input, 1 the result, 2 ... temporaries, each written by one stage.
     uint32_t source = 0, operand_a = 0, operand_b = 0, destination = 1;
 };
@@ -34,6 +37,9 @@ struct TileProgram {
     // left to them.
     bool long_windows = false;
     std::vector<TileStage> stages;
+    // An opening or closing with small windows: one stage that does the work of
+    // the two in `stages` as long as no NaN turns up in the input.
+    std::optional<TileStage> chain;
 };
 
 // The stages of a plan made of minimum and maximum passes only, or nothing when

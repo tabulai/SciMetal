@@ -804,7 +804,8 @@ BufferPtr load_single(sm_context* context, const sm_array& array, const Shape& s
 namespace {
 BufferPtr load_banded(sm_context* context, const sm_array& array, const Shape& shape, uint32_t src_dtype,
                       uint32_t single, ConvertReport* report, uint64_t rows, uint32_t bands,
-                      const std::function<void(const sm_buffer*, uint64_t)>& ready) {
+                      const std::function<void(const sm_buffer*, uint64_t)>& ready,
+                      std::atomic<bool>* nonfinite = nullptr) {
     constexpr uint32_t max_bands = 64;
     uint64_t bytes = 0;
     if (sm_checked_mul(shape.elements, dtype_size(single), &bytes) != SM_OK)
@@ -848,6 +849,7 @@ BufferPtr load_banded(sm_context* context, const sm_array& array, const Shape& s
             mine.has_nonfinite |= part.has_nonfinite;
             mine.max_finite = std::max(mine.max_finite, part.max_finite);
             mine.max_magnitude = std::max(mine.max_magnitude, part.max_magnitude);
+            if (nonfinite && part.has_nonfinite) nonfinite->store(true, std::memory_order_relaxed);
             if (left[band].fetch_sub(1, std::memory_order_acq_rel) != 1) continue;
             std::lock_guard lock(ready_mutex);
             uint32_t complete = announced;
@@ -878,9 +880,10 @@ BufferPtr load_banded(sm_context* context, const sm_array& array, const Shape& s
 
 BufferPtr load_single_banded(sm_context* context, const sm_array& array, const Shape& shape, ConvertReport* report,
                              bool raw_bool, uint64_t rows, uint32_t bands,
-                             const std::function<void(const sm_buffer*, uint64_t)>& ready) {
+                             const std::function<void(const sm_buffer*, uint64_t)>& ready,
+                             std::atomic<bool>* nonfinite) {
     return load_banded(context, array, shape, raw_bool && array.dtype == SM_BOOL ? uint32_t{SM_UINT8} : array.dtype,
-                       single_of(array.dtype), report, rows, bands, ready);
+                       single_of(array.dtype), report, rows, bands, ready, nonfinite);
 }
 
 BufferPtr load_integer_banded(sm_context* context, const sm_array& array, const Shape& shape, uint32_t dtype,
