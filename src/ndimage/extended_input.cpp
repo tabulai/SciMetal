@@ -20,6 +20,9 @@ namespace {
 constexpr uint32_t infinity_bits = 0x7F800000u, least_normal_bits = 0x00800000u;
 constexpr uint32_t max_bands = 16;
 constexpr int64_t long_run = 2048; // values
+// Output bytes per lane. Waking more lanes for a small array takes longer than
+// they save, and they get in the way of the driver, which starts the GPU then.
+constexpr uint64_t lane_bytes = 512 << 10;
 
 #if defined(__ARM_NEON) && defined(__aarch64__)
 // Pairs of vectors past the caches, as memcpy moves long blocks: neither side
@@ -258,7 +261,8 @@ bool load_extended(const sm_array& input, const ExtendedLayout& layout, bool nat
     }
     std::mutex ready_mutex;
     uint32_t announced = 0;
-    parallel::run_lanes(parallel::choose_lanes(static_cast<uint64_t>(elements)), [&](unsigned lane) {
+    const unsigned lanes = parallel::choose_lanes(static_cast<uint64_t>(elements), lane_bytes / loader.dst_width);
+    parallel::run_lanes(lanes, [&](unsigned lane) {
         Seen mine;
         for (uint32_t band = 0; !stop.load(std::memory_order_relaxed);) {
             const int64_t index = next.fetch_add(1, std::memory_order_relaxed);
