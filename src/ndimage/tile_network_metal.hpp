@@ -3,8 +3,8 @@
 // runs it. The kernel reads an input that already extends beyond the array's
 // edges (extended_input.hpp) and is straight-line code: a few loads per output,
 // then min and max. Values are compared as integers: float32 bits become keys
-// whose signed order is the order of the numbers, so the kernel contains no
-// floating-point arithmetic at all.
+// whose signed order is the order of the numbers, NaNs last, so the kernel
+// contains no floating-point arithmetic at all.
 #include "tile_network.hpp"
 
 #include <cstdint>

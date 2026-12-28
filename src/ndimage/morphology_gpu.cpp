@@ -240,15 +240,10 @@ BufferPtr run_gpu_rank(sm_context* context, const RankPlan& plan, const sm_array
     }
 
     GpuOperationScope operation(context, true);
-    bool refused = false;
-    if (BufferPtr output = run_gpu_network(
-            context, {plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, plan.rank, plan.mode, cval_f32, options.loose}, input, &refused)) {
+    if (BufferPtr output = run_gpu_network(context, {plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, plan.rank, plan.mode, cval_f32,
+                                                     options.loose, /*specials=*/options.finite_only}, input)) {
         operation.complete();
         return output;
-    }
-    if (refused && options.finite_only) {
-        overflow_reason = nonfinite_reason;
-        return BufferPtr{};
     }
 
     gpu::doorbell();

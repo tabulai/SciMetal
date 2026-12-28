@@ -298,9 +298,9 @@ std::optional<bool> run_in_place(sm_context* context, const NetworkFilter& filte
         border.commit_and_wait();
     }
     inside.wait();
-    return !single || single->refusal([](const array::ConvertReport& report) -> std::string {
+    return !single || single->refusal([&](const array::ConvertReport& report) -> std::string {
         const char* error = report.filter_input_range_error();
-        return error ? error : report.has_nonfinite ? "not finite" : "";
+        return error ? error : report.has_nonfinite && !filter.specials ? "not finite" : "";
     }, true).empty();
 }
 
@@ -401,7 +401,7 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
         encode(context, *batches.back(), *kernel, band, source.get(), output.get(), mixed.get());
         batches.back()->commit();
     };
-    const bool ordinary = load_extended(input, layout, native, &constant, source.get(), bands, ready);
+    const bool ordinary = load_extended(input, layout, native, filter.specials, &constant, source.get(), bands, ready);
     trace_mark("loaded");
     if (ordinary)
         for (auto& batch : batches) batch->wait();

@@ -15,11 +15,12 @@ struct NetworkFilter {
     uint32_t mode;
     float cval; // the boundary constant as an input value
     bool loose = false; // a zero may be of either sign where a window holds both
+    bool specials = false; // infinities and NaNs are welcome, and NaNs rank above every number
 };
 
 // Runs the filter if its network is compiled; null otherwise, and for inputs
-// that need the general kernels: values that are not finite or leave the range
-// of float32, or zeros of both signs where a zero is the result, whose sign
+// that need the general kernels: values that are not finite (but for `specials`)
+// or leave the range of float32, or zeros of both signs where a zero is the result, whose sign
 // depends on the order of comparisons, unless the call is loose. The first call with a new footprint,
 // rank and type starts the compilation on another thread; the general kernels
 // serve the calls until it is done, unless one would take them so long that

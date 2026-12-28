@@ -6,7 +6,10 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cfloat>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -128,6 +131,21 @@ Extent copy_run(const uint8_t* from, uint8_t* to, int64_t n) noexcept {
     return n >= long_run ? copy_values<true>(in, out, n) : copy_values<false>(in, out, n);
 }
 
+// The largest magnitude among the finite values, as float32 bits: those of
+// infinity if float32 cannot hold it.
+template<class T>
+uint32_t largest_finite(const uint8_t* from, int64_t n) noexcept {
+    using Bits = std::conditional_t<sizeof(T) == 8, uint64_t, uint32_t>;
+    constexpr Bits infinity = std::bit_cast<Bits>(std::numeric_limits<T>::infinity());
+    const T* const in = reinterpret_cast<const T*>(from);
+    Bits largest = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const Bits magnitude = std::bit_cast<Bits>(in[i]) << 1 >> 1, finite = magnitude < infinity ? magnitude : Bits{0};
+        largest = finite > largest ? finite : largest;
+    }
+    return std::bit_cast<uint32_t>(static_cast<float>(std::bit_cast<T>(largest)));
+}
+
 // The sample a position takes its value from, or -1 for the constant.
 int64_t reach(int64_t position, int64_t length, uint32_t mode) noexcept {
     return position >= 0 && position < length ? position : extend(position, length, mode);
@@ -141,13 +159,14 @@ struct Seen {
 struct Loader {
     const sm_array& input;
     const ExtendedLayout& layout;
+    bool specials;
     uint32_t src_dtype, dst_dtype;
     uint64_t src_width, dst_width;
     const void* cval;
     uint8_t* target;
 
-    Loader(const sm_array& array, const ExtendedLayout& extended, bool native, const void* constant_value, uint8_t* to)
-        : input(array), layout(extended),
+    Loader(const sm_array& array, const ExtendedLayout& extended, bool native, bool any_value, const void* constant_value, uint8_t* to)
+        : input(array), layout(extended), specials(any_value),
           src_dtype(array.dtype == SM_BOOL ? uint32_t{SM_UINT8} : array.dtype), // as in SciPy, bool bytes are numbers
           dst_dtype(native ? src_dtype : uint32_t{SM_FLOAT32}), src_width(array::dtype_size(src_dtype)),
           dst_width(array::dtype_size(dst_dtype)), cval(constant_value), target(to) {}
@@ -157,14 +176,22 @@ struct Loader {
         if (src_dtype == dst_dtype && dst_dtype != SM_FLOAT32) {
             std::memcpy(to, from, static_cast<size_t>(n) * dst_width);
         } else if (src_dtype == SM_FLOAT32) {
-            seen.values.add(copy_run<float>(from, to, n));
+            look<float>(copy_run<float>(from, to, n), from, n, seen);
         } else if (src_dtype == SM_FLOAT64) {
-            seen.values.add(copy_run<double>(from, to, n));
+            look<double>(copy_run<double>(from, to, n), from, n, seen);
         } else {
             array::ConvertReport report;
             array::convert(from, src_dtype, to, dst_dtype, static_cast<uint64_t>(n), &report);
             seen.refused |= report.filter_input_range_error() != nullptr;
         }
+    }
+
+    template<class T> void look(Extent values, const uint8_t* from, int64_t n, Seen& seen) const noexcept {
+        if (specials && values.largest >= infinity_bits) {
+            values.largest = largest_finite<T>(from, n);
+            seen.refused |= values.largest == infinity_bits;
+        }
+        seen.values.add(values);
     }
 
     // Entries [begin, end) of the extended copy.
@@ -220,7 +247,7 @@ BufferPtr load_boxes(sm_context* context, const sm_array& input, const std::vect
         for (size_t i = 0; i < boxes.size(); ++i) {
             const uint64_t from = std::max(begin, rows[i]), to = std::min(end, rows[i + 1]);
             if (from >= to) continue;
-            const Loader loader(input, boxes[i], native, cval, target + elements[i] * width);
+            const Loader loader(input, boxes[i], native, /*any_value=*/false, cval, target + elements[i] * width);
             const int64_t row = boxes[i].length(2);
             loader.run(static_cast<int64_t>(from - rows[i]) * row, static_cast<int64_t>(to - rows[i]) * row, unused);
         }
@@ -228,10 +255,10 @@ BufferPtr load_boxes(sm_context* context, const sm_array& input, const std::vect
     return out;
 }
 
-bool load_extended(const sm_array& input, const ExtendedLayout& layout, bool native, const void* cval, sm_buffer* target,
-                   uint32_t bands, const std::function<void(int64_t, bool)>& ready) {
+bool load_extended(const sm_array& input, const ExtendedLayout& layout, bool native, bool specials, const void* cval,
+                   sm_buffer* target, uint32_t bands, const std::function<void(int64_t, bool)>& ready) {
     // The address is taken before the first commit: afterwards that would wait for the GPU.
-    const Loader loader(input, layout, native, cval, mutable_data(target));
+    const Loader loader(input, layout, native, specials, cval, mutable_data(target));
     const uint32_t src_dtype = loader.src_dtype, dst_dtype = loader.dst_dtype;
     const int64_t elements = layout.elements();
 
@@ -293,7 +320,7 @@ bool load_extended(const sm_array& input, const ExtendedLayout& layout, bool nat
         all.add(mine.values);
         refused |= mine.refused;
     }
-    if (src_dtype != SM_FLOAT32 && src_dtype != SM_FLOAT64) return !refused;
+    if (refused || (src_dtype != SM_FLOAT32 && src_dtype != SM_FLOAT64)) return !refused;
     if (all.largest > least_normal_bits) return all.largest <= most;
     if (all.largest != 0 || src_dtype == SM_FLOAT32) return all.largest == 0;
     // A zero may be a float64 number too small.
@@ -302,7 +329,7 @@ bool load_extended(const sm_array& input, const ExtendedLayout& layout, bool nat
     parallel::parallel_for(static_cast<uint64_t>(layout.dims[0] * layout.dims[1] * layout.dims[2]), 1 << 16,
                            [&](unsigned, uint64_t begin, uint64_t end) {
                                bool none = true;
-                               for (uint64_t i = begin; i < end; ++i) none &= values[i] == 0.0;
+                               for (uint64_t i = begin; i < end; ++i) none &= values[i] == 0.0 || !(std::fabs(values[i]) <= DBL_MAX);
                                if (!none) zeros.store(false, std::memory_order_relaxed);
                            });
     return zeros.load(std::memory_order_relaxed);

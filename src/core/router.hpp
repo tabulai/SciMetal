@@ -25,6 +25,7 @@ struct Decision {
     uint32_t engine;         // SM_EXECUTION_CPU or SM_EXECUTION_GPU
     uint32_t compute_dtype;  // sm_dtype the arithmetic runs in
     bool stands_in = false;  // the CPU answers for the GPU, which gets the same call later (ndimage/morphology.cpp)
+    bool compiling = false;  // the GPU's best kernel for the call is still being compiled
 };
 
 // What a call is expected to take on either engine, in nanoseconds, for the

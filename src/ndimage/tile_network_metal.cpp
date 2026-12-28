@@ -18,8 +18,10 @@ struct Params {
     int base;
     uint negative_zero;
 };
-// Signed integers in the order of the numbers, -0 (as -1) just below +0; and back.
-static inline int key(int bits) { return bits ^ ((bits >> 31) & 0x7FFFFFFF); }
+// Signed integers in the order of the numbers, -0 (as -1) just below +0 and any NaN last; and back.
+static inline int key(int bits) {
+    return select(bits ^ ((bits >> 31) & 0x7FFFFFFF), 0x7FC00000, (as_type<uint>(bits) << 1) > 0xFF000000u);
+}
 static inline uint bits(int v) { return as_type<uint>(v ^ ((v >> 31) & 0x7FFFFFFF)); }
 static inline uint2 bits2(int2 v) { return as_type<uint2>(v ^ ((v >> 31) & 0x7FFFFFFF)); }
 static inline uint4 bits4(int4 v) { return as_type<uint4>(v ^ ((v >> 31) & 0x7FFFFFFF)); }

@@ -244,6 +244,7 @@ static router::Decision decide(sm_context* context, const sm_route_options& rout
     if (route.execution == SM_EXECUTION_AUTO) {
         const SelectionTimes expected = times();
         router::Decision decision = router::decide(context, expected, route, dtype);
+        decision.compiling = expected.compiling;
         if (expected.compiling && decision.engine == SM_EXECUTION_CPU && array::is_float(dtype) && storage_kind(context) == SM_BUFFER_METAL)
             decision.compute_dtype = SM_FLOAT32, decision.stands_in = true;
         return decision;
@@ -273,14 +274,15 @@ bool has_both_zeros(const float* samples, uint64_t elements, uint32_t mode, doub
 }
 
 // What the GPU will give for a call, by `run(plan, samples)` of a CPU engine. Null for
-// arrays that the GPU may treat in another way: it orders NaNs, and unless the call is loose
-// zeros of both signs, differently, and declines samples that do not fit float32.
-template<class Plan> static BufferPtr stand_in(sm_context* context, Plan plan, const sm_array& input, bool loose, bool& nonfinite, auto&& run) {
+// arrays that the GPU may treat in another way: it orders NaNs (unless `specials`: these
+// are the calls whose networks take them), and unless the call is loose zeros of both
+// signs, differently, and declines samples that do not fit float32.
+template<class Plan> static BufferPtr stand_in(sm_context* context, Plan plan, const sm_array& input, bool loose, bool specials, bool& nonfinite, auto&& run) {
     array::ConvertReport report;
     const BufferPtr samples = array::load_single(context, input, plan.shape, &report);
     nonfinite = report.has_nonfinite;
-    if (nonfinite || report.filter_input_range_error() ||
-        (plan.mode == SM_NDIMAGE_CONSTANT && !std::isfinite(static_cast<float>(plan.cval))))
+    if (report.filter_input_range_error() ||
+        (!specials && (nonfinite || (plan.mode == SM_NDIMAGE_CONSTANT && !std::isfinite(static_cast<float>(plan.cval))))))
         return nullptr;
     const void* const values = mutable_data(samples.get());
     if (!loose && has_both_zeros(static_cast<const float*>(values), plan.shape.elements, plan.mode, plan.cval)) return nullptr;
@@ -308,6 +310,31 @@ static BufferPtr run_in_single(const sm_array& input, uint64_t elements, const r
 }
 #endif
 
+#if defined(SM_ENABLE_METAL)
+// The same for a rank filter. NaNs rank above every number in loose calls, on the CPU engine and in
+// the GPU's networks, but not in its general kernels: until there is a network the CPU takes the array.
+static BufferPtr run_rank_in_single(sm_context* context, const RankPlan& plan, const sm_array& input, const router::Decision& decision,
+                                    bool allow_fallback, bool loose, uint32_t& engine, std::string& reason) {
+    engine = SM_EXECUTION_CPU;
+    if (decision.engine == SM_EXECUTION_CPU && !decision.stands_in) return nullptr;
+    const bool specials = loose && array::is_float(plan.out_dtype) && cpu_ranks_by_network(plan);
+    const auto by_cpu = [&] {
+        bool nonfinite = false;
+        return stand_in(context, plan, input, loose, specials, nonfinite, [&](const RankPlan& single, const void* samples) {
+            return run_cpu_rank(context, single, samples, loose);
+        });
+    };
+    const bool doubtful = specials && ((plan.mode == SM_NDIMAGE_CONSTANT && std::isnan(plan.cval)) ||
+                                       (decision.compiling && seems_nonfinite(input, plan.shape.elements)));
+    if (decision.stands_in || doubtful)
+        if (BufferPtr result = by_cpu()) return result;
+    BufferPtr result = run_gpu_rank(context, plan, input, {allow_fallback, loose, specials}, reason);
+    if (result) engine = SM_EXECUTION_GPU;
+    else if (specials) result = by_cpu();
+    return result;
+}
+#endif
+
 // Runs a footprint filter as decided; the GPU may turn an array down, and tells why.
 static BufferPtr run_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan, const sm_array& input, const router::Decision& decision,
                                   bool allow_fallback, bool loose, uint32_t& engine, uint32_t& compute_dtype, std::string& reason) {
@@ -316,7 +343,7 @@ static BufferPtr run_dense_minmax(sm_context* context, const DenseMinMaxPlan& pl
     BufferPtr result = run_in_single(input, plan.shape.elements, decision, finite_only, engine,
         [&] { return run_gpu_dense_minmax(context, plan, input, {allow_fallback, loose, finite_only}, reason); },
         [&](bool& nonfinite) {
-            return stand_in(context, plan, input, loose, nonfinite, [&](const DenseMinMaxPlan& single, const void* samples) {
+            return stand_in(context, plan, input, loose, /*specials=*/false, nonfinite, [&](const DenseMinMaxPlan& single, const void* samples) {
                 return run_cpu_dense_minmax(context, single, samples, loose);
             });
         });
@@ -442,7 +469,7 @@ sm_status sm_ndimage_dense_composite_filter(sm_context* context, const sm_array*
                 },
                 [&](bool& nonfinite) {
                     return both([&](const ndimage::DenseMinMaxPlan& plan, const sm_array& x) {
-                        return ndimage::stand_in(context, plan, x, loose, nonfinite, [&](const ndimage::DenseMinMaxPlan& single, const void* samples) {
+                        return ndimage::stand_in(context, plan, x, loose, /*specials=*/false, nonfinite, [&](const ndimage::DenseMinMaxPlan& single, const void* samples) {
                             return ndimage::run_cpu_dense_minmax(context, single, samples, loose);
                         });
                     });
@@ -590,14 +617,7 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
             result = array::allocate(context, 0);
         } else {
 #if defined(SM_ENABLE_METAL)
-            const bool finite_only = loose && ndimage::cpu_ranks_by_network(plan);
-            result = ndimage::run_in_single(*input, shape.elements, decision, finite_only, engine,
-                [&] { return ndimage::run_gpu_rank(context, plan, *input, {options->execution == SM_EXECUTION_AUTO, loose, finite_only}, reason); },
-                [&](bool& nonfinite) {
-                    return ndimage::stand_in(context, plan, *input, loose, nonfinite, [&](const ndimage::RankPlan& single, const void* samples) {
-                        return ndimage::run_cpu_rank(context, single, samples, loose);
-                    });
-                });
+            result = ndimage::run_rank_in_single(context, plan, *input, decision, options->execution == SM_EXECUTION_AUTO, loose, engine, reason);
             if (result) compute_dtype = SM_FLOAT32;
 #else
             if (decision.engine == SM_EXECUTION_GPU) throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");

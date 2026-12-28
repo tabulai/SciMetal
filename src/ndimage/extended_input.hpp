@@ -38,11 +38,12 @@ struct ExtendedLayout {
 //
 // False when some value needs a closer look than this loader takes: a NaN, an
 // infinity among float64 values, one outside the range float32 holds exactly
-// (integers) or at all, or none of normal float32 magnitude. The copy then ends
-// early, possibly after some calls of `ready`. The caller owns `target` because
-// what those calls started may read it even when one of them throws.
-bool load_extended(const sm_array& input, const ExtendedLayout&, bool native, const void* cval, sm_buffer* target,
-                   uint32_t bands, const std::function<void(int64_t, bool)>& ready);
+// (integers) or at all, or none of normal float32 magnitude. With `specials`, NaNs
+// and infinities are taken as they are, and only the finite values looked at. The
+// copy then ends early, possibly after some calls of `ready`. The caller owns
+// `target` because what those calls started may read it even when one of them throws.
+bool load_extended(const sm_array& input, const ExtendedLayout&, bool native, bool specials, const void* cval,
+                   sm_buffer* target, uint32_t bands, const std::function<void(int64_t, bool)>& ready);
 // The copies for several boxes of outputs, one after another in one buffer.
 BufferPtr load_boxes(sm_context*, const sm_array& input, const std::vector<ExtendedLayout>& boxes, bool native,
                      const void* cval);
