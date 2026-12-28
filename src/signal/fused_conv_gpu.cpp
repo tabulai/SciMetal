@@ -12,91 +12,28 @@
 #include "fused_conv.hpp"
 #include "fused_conv_kernels.h"
 #include "runtime/metal_compute.hpp"
+#include "sm/detail/parallel.hpp"
 #include "sm/detail/trace.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <numbers>
-#include <optional>
 #include <vector>
 
-namespace sm::detail::signal {
+namespace sm::detail::signal::fused {
 namespace {
 
 constexpr int64_t group_points = SM_FCONV_POINTS;
 constexpr uint32_t lengths = SM_FCONV_MAX_LOG_W + 1; // transforms of 4096, 2048, ... 256 points
 constexpr int64_t max_long_points = int64_t{1} << (SM_FCONV_ROOT_LOG - 2);
-constexpr uint32_t input_bands = 4;
-constexpr uint64_t min_banded_elements = uint64_t{1} << 20;
-
-int64_t ceil_div(int64_t a, int64_t b) { return a >= 0 ? (a + b - 1) / b : -(-a / b); }
-int64_t floor_div(int64_t a, int64_t b) { return -ceil_div(-a, b); }
-
-// ---------------------------------------------------------------------------
-// The problem: in1 * in2 along one or two axes.
-
-struct Axis {
-    int64_t n1 = 1, n2 = 1;
-    int64_t crop = 0, out = 1; // the part of the full result that is kept
-    int64_t full() const { return n1 + n2 - 1; }
-    // Points of a cyclic convolution whose wrapped part only reaches samples that are cut off.
-    int64_t single_block() const { return std::max(crop + out, full() - crop); }
-};
-struct Problem {
-    const sm_array* in1 = nullptr;
-    const sm_array* in2 = nullptr;
-    array::Shape s1, s2;
-    Axis rows, cols;          // rows: the first of two axes
-    bool plane = false;
-    bool complex = false, wide = false;
-    bool reverse2 = false;    // in2 enters reversed and conjugated
-    bool reverse_out = false; // the result leaves reversed and conjugated
-    int64_t scalars() const { return complex ? 1 : 2; } // samples per point of a transform
-};
-
-std::optional<Problem> describe(const sm_array& in1, const sm_array& in2, const FftConvPlan& plan) {
-    Problem p;
-    p.complex = array::is_complex(in1.dtype);
-    if (p.complex != array::is_complex(in2.dtype)) return {};
-    uint32_t axes[2] = {}, count = 0;
-    for (uint32_t d = 0; d < plan.ndim; ++d) {
-        if (plan.s1.dims[d] == 1 && plan.s2.dims[d] == 1) continue;
-        if (!(plan.axis_mask & (1u << d)) || count == 2) return {};
-        axes[count++] = d;
-    }
-    if (!count) return {};
-    const auto axis = [&](uint32_t d) {
-        return Axis{static_cast<int64_t>(plan.s1.dims[d]), static_cast<int64_t>(plan.s2.dims[d]),
-                    static_cast<int64_t>(plan.crop_start[d]), static_cast<int64_t>(plan.out_shape.dims[d])};
-    };
-    p.in1 = &in1;
-    p.in2 = &in2;
-    p.s1 = plan.s1;
-    p.s2 = plan.s2;
-    p.cols = axis(axes[count - 1]);
-    if (count == 2) p.rows = axis(axes[0]);
-    p.plane = count == 2;
-    p.wide = array::is_double(plan.out_dtype);
-    p.reverse2 = plan.correlate;
-    p.reverse_out = plan.correlate && plan.swapped;
-    // Overlap-save cuts the first input into blocks: let that be the larger one.
-    // With r = reversed and conjugated, in1 * r(in2) = r(in2 * r(in1)).
-    if (p.s1.elements < p.s2.elements) {
-        std::swap(p.in1, p.in2);
-        std::swap(p.s1, p.s2);
-        for (Axis* a : {&p.rows, &p.cols}) {
-            std::swap(a->n1, a->n2);
-            if (p.reverse2) a->crop = a->full() - a->crop - a->out;
-        }
-        if (p.reverse2) p.reverse_out = !p.reverse_out;
-    }
-    return p;
-}
+// Smaller inputs load in less time than another command buffer takes.
+constexpr uint64_t min_banded_elements = uint64_t{1} << 22;
 
 // ---------------------------------------------------------------------------
 // Costs in ns of GPU time per threadgroup, by log_w, measured on an M1 Ultra
@@ -180,6 +117,10 @@ Plan plan_line(const Problem& p) {
     return best;
 }
 
+// Whether the second spectrum is transformed along its columns once, for all
+// blocks. The two halves of 8192 points are always transformed on the spot.
+bool stores_kernel(const Cut& x, const Cut& y) { return !y.halves && (y.overlap() || x.blocks > 1); }
+
 Plan plan_plane(const Problem& p) {
     Plan best;
     const std::vector<Cut> ys = cuts(p.rows, 1, true);
@@ -188,11 +129,11 @@ Plan plan_plane(const Problem& p) {
             const auto row_groups = [&](int64_t rows) { return static_cast<double>(ceil_div(rows, int64_t{1} << x.log_w)); };
             const double col_groups = static_cast<double>(x.points() >> y.log_w), x_blocks = static_cast<double>(x.blocks);
             const double y_blocks = y.halves ? 2.0 : static_cast<double>(y.blocks);
-            const bool stored = y.overlap() || x.blocks > 1;
+            const bool stored = stores_kernel(x, y);
             double cost = 4 * pass_ns + (x_blocks * row_groups(p.rows.n1) + row_groups(p.rows.n2)) * rows_ns[x.log_w] +
                           x_blocks * row_groups(p.rows.out) * rows_inverse_ns[p.wide][x.log_w];
             if (stored) cost += pass_ns + col_groups * (100 + x_blocks * y_blocks * cols_stored_ns[y.log_w]);
-            else cost += col_groups * y_blocks * cols_ns[y.log_w];
+            else cost += col_groups * x_blocks * y_blocks * cols_ns[y.log_w];
             if (cost < best.cost) best = {Plan::Plane, x, y, cost};
         }
     }
@@ -272,8 +213,6 @@ class Run {
 public:
     Run(sm_context* context, const Problem& problem, const Plan& plan) : context_(context), p_(problem), plan_(plan) {
         twiddles_ = table(tables().twiddles.data(), sizeof(Tables::twiddles));
-        uint64_t bytes = static_cast<uint64_t>(p_.rows.out * p_.cols.out) * sample_bytes();
-        result_ = array::allocate(context, bytes);
     }
     // The result, or null if the values do not allow it.
     BufferPtr run() {
@@ -294,11 +233,16 @@ private:
     uint64_t sample_bytes() const { return (p_.complex ? 2 : 1) * (p_.wide ? 8 : 4); }
     double shift() const { return p_.complex ? 0.0 : -0.25; }
     BufferPtr table(const float* values, size_t bytes) {
-        BufferPtr buffer = allocate_scratch(context_, bytes, Fill::unfilled);
+        BufferPtr buffer = allocate_scratch(context_, bytes, Fill::scratch);
         std::memcpy(mutable_data(buffer.get()), values, bytes);
         return buffer;
     }
-    BufferPtr spectrum(int64_t values) { return array::allocate(context_, static_cast<uint64_t>(values) * 8); }
+    // The largest buffers come first and the result after them, so that none
+    // takes the storage which the last call of this size left for another.
+    BufferPtr spectrum(int64_t values) { return allocate_scratch(context_, static_cast<uint64_t>(values) * 8, Fill::scratch); }
+    void allocate_result() {
+        result_ = array::allocate(context_, static_cast<uint64_t>(p_.rows.out * p_.cols.out) * sample_bytes());
+    }
     gpu::Binding bind(const BufferPtr& buffer) const { return gpu::bind(buffer.get(), context_); }
 
     template <class Params>
@@ -316,35 +260,76 @@ private:
         return *batches_.back();
     }
 
-    // Loads in1 and calls encode(batch, rows) on the caller's thread or another
-    // whenever `rows` more of its `total` rows are there; each batch is committed.
+    // One input in single precision. encode(batch, source, rows) runs, on this
+    // thread or another, whenever the first `rows` of its `total` rows are
+    // there; each batch is committed at once.
     template <class Encode>
-    void load_first(int64_t total, bool banded, Encode&& encode) {
-        if (banded && p_.s1.elements >= min_banded_elements && total >= 512) {
-            first_ = array::load_single_banded(context_, *p_.in1, p_.s1, &report1_, false, static_cast<uint64_t>(total),
-                                               input_bands, [&](const sm_buffer* source, uint64_t rows) {
+    BufferPtr load(const sm_array& input, const array::Shape& shape, array::ConvertReport& report, int64_t total,
+                   uint32_t bands, Encode&& encode) {
+        if (bands > 1 && shape.elements >= min_banded_elements && total >= 512) {
+            return array::load_single_banded(context_, input, shape, &report, false, static_cast<uint64_t>(total), bands,
+                                             [&](const sm_buffer* source, uint64_t rows) {
                 gpu::Batch& batch = new_batch();
                 encode(batch, gpu::bind(source, context_), static_cast<int64_t>(rows));
                 batch.commit();
             });
-        } else {
-            first_ = array::load_single(context_, *p_.in1, p_.s1, &report1_);
-            gpu::Batch& batch = new_batch();
-            encode(batch, bind(first_), total);
-            batch.commit();
         }
+        BufferPtr buffer = array::load_single(context_, input, shape, &report);
+        gpu::Batch& batch = new_batch();
+        encode(batch, bind(buffer), total);
+        batch.commit();
+        return buffer;
     }
     void load_second() { second_ = array::load_single(context_, *p_.in2, p_.s2, &report2_); }
+    // Both inputs on all lanes; first_ready() runs as soon as in1 is complete.
+    template <class Ready>
+    void load_both(Ready&& first_ready) {
+        constexpr uint64_t chunk = uint64_t{1} << 14, min_elements_per_lane = uint64_t{1} << 16; // convert() stays on its lane
+        struct Side {
+            const uint8_t* source;
+            uint8_t* target;
+            uint32_t dtype, single;
+            uint64_t elements, chunks;
+            array::ConvertReport* report;
+        };
+        const auto side = [&](const sm_array& input, const array::Shape& shape, BufferPtr& buffer, array::ConvertReport& report) {
+            const uint32_t single = array::single_of(input.dtype);
+            buffer = array::allocate(context_, shape.elements * array::dtype_size(single));
+            return Side{static_cast<const uint8_t*>(input.data), mutable_data(buffer.get()), input.dtype, single,
+                        shape.elements, (shape.elements + chunk - 1) / chunk, &report};
+        };
+        const Side sides[2] = {side(*p_.in1, p_.s1, first_, report1_), side(*p_.in2, p_.s2, second_, report2_)};
+        std::atomic<uint64_t> next{0}, left{sides[0].chunks};
+        std::mutex merge;
+        parallel::run_lanes(parallel::choose_lanes(sides[0].elements + sides[1].elements, min_elements_per_lane), [&](unsigned) {
+            array::ConvertReport seen[2];
+            for (;;) {
+                uint64_t index = next.fetch_add(1, std::memory_order_relaxed);
+                if (index >= sides[0].chunks + sides[1].chunks) break;
+                const bool second = index >= sides[0].chunks;
+                const Side& from = sides[second];
+                if (second) index -= sides[0].chunks;
+                const uint64_t begin = index * chunk, count = std::min(chunk, from.elements - begin);
+                array::ConvertReport part;
+                array::convert(from.source + begin * array::dtype_size(from.dtype), from.dtype,
+                               from.target + begin * array::dtype_size(from.single), from.single, count, &part);
+                add(seen[second], part);
+                if (!second && left.fetch_sub(1, std::memory_order_acq_rel) == 1) first_ready();
+            }
+            std::lock_guard lock(merge);
+            add(report1_, seen[0]);
+            add(report2_, seen[1]);
+        });
+    }
+    static void add(array::ConvertReport& sum, const array::ConvertReport& part) {
+        sum.overflowed |= part.overflowed;
+        sum.has_nonfinite |= part.has_nonfinite;
+        sum.max_finite = std::max(sum.max_finite, part.max_finite);
+        sum.max_magnitude = std::max(sum.max_magnitude, part.max_magnitude);
+    }
 
-    // Every value on the way must be finite and far from the ends of float32's range.
     bool values_fit() const {
-        if (report1_.has_nonfinite || report2_.has_nonfinite) return false;
-        const double peak1 = report1_.max_finite, peak2 = report2_.max_finite;
-        if (peak1 == 0.0 || peak2 == 0.0) return true;
-        const double sum1 = 2.0 * peak1 * static_cast<double>(p_.s1.elements), sum2 = 2.0 * peak2 * static_cast<double>(p_.s2.elements);
-        const double points = 2.0 * static_cast<double>(p_.rows.full()) * static_cast<double>(p_.cols.full()) + 8192.0;
-        return sum1 < 0x1p96 && sum2 < 0x1p96 && 2.0 * sum1 * sum2 * points < 0x1p120 && peak1 > 0x1p-60 && peak2 > 0x1p-60 &&
-               peak1 * peak2 > 0x1p-80;
+        return !report1_.has_nonfinite && !report2_.has_nonfinite && in_range(p_, report1_.max_finite, report2_.max_finite);
     }
 
     // --- one axis, overlap-save ---------------------------------------------
@@ -354,8 +339,9 @@ private:
         const int64_t lanes = int64_t{1} << cut.log_w, block = cut.points() * p_.scalars();
         const int64_t step = cut.overlap() ? cut.step : block, lead = cut.overlap() ? axis.n2 - 1 : 0;
         const int64_t first = cut.overlap() ? axis.crop - lead : 0;
-        load_second();
         spectrum2_ = spectrum(cut.points());
+        allocate_result();
+        load_second();
         SMFusedLineParams params{};
         fill_edge(params.edge_in, shift(), 1.0);
         fill_edge(params.edge_out, shift(), 1.0 / static_cast<double>(cut.points()));
@@ -371,7 +357,7 @@ private:
         if (p_.reverse_out || !cut.overlap() || axis.n1 < block + first || inside_end - inside_begin < 4 * lanes)
             inside_begin = inside_end = 0;
         int64_t done = 0;
-        load_first(axis.n1, true, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+        first_ = load(*p_.in1, p_.s1, report1_, axis.n1, 4, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
             if (batches_.size() == 1) {
                 SMFusedLineParams kernel{};
                 std::memcpy(kernel.edge_in, params.edge_in, sizeof(kernel.edge_in));
@@ -408,6 +394,7 @@ private:
         roots_ = table(tables().roots.data(), sizeof(Tables::roots));
         spectrum1_ = spectrum(points);
         spectrum2_ = spectrum(points);
+        allocate_result();
         SMFusedSplitParams params{};
         params.length = params.stride = static_cast<uint32_t>(length);
         params.block = static_cast<uint32_t>(points);
@@ -428,14 +415,17 @@ private:
         };
         const int64_t lead = cut.overlap() ? axis.n2 - 1 : 0, start = cut.overlap() ? axis.crop - lead : 0;
         // The first input's transform can start while the second one loads.
-        load_first(axis.n1, false, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t) {
-            split(batch, source, spectrum1_, start, axis.n1, false);
+        const bool ahead = p_.s1.elements + p_.s2.elements >= min_banded_elements;
+        load_both([&] {
+            if (!ahead) return;
+            gpu::Batch& batch = new_batch();
+            split(batch, bind(first_), spectrum1_, start, axis.n1, false);
+            batch.commit();
         });
-        load_second();
         gpu::Batch& batch = new_batch();
         split(batch, bind(second_), spectrum2_, 0, axis.n2, p_.reverse2);
         for (int64_t b = 0; b < cut.blocks; ++b) {
-            if (b) split(batch, bind(first_), spectrum1_, start + b * cut.step, axis.n1, false);
+            if (b || !ahead) split(batch, bind(first_), spectrum1_, start + b * cut.step, axis.n1, false);
             Variant middle{.log_w = plan_.y.log_w};
             dispatch(batch, "sm_fconv_middle", middle, params, {bind(spectrum1_), bind(spectrum2_), bind(twiddles_)},
                      rows >> plan_.y.log_w);
@@ -493,14 +483,15 @@ private:
         const int64_t lanes_x = int64_t{1} << x.log_w, points_x = x.points(), points_y = y.points();
         tile_cols_ = std::min(y.log_w, 4u);
         tile_rows_ = 5 - tile_cols_;
-        const bool stored = y.overlap() || x.blocks > 1;
+        const bool stored = stores_kernel(x, y);
         const int64_t width = x.blocks * points_x, stride1 = tile_stride(width), stride2 = tile_stride(points_x);
         const auto plane_values = [&](int64_t count, int64_t stride) { return ceil_div(count, int64_t{1} << tile_rows_) * stride; };
         const int64_t half_offset = plane_values(y.halves ? group_points : rows.out, stride1) + 1024;
+        product_ = spectrum(y.halves ? 2 * half_offset : half_offset);
         spectrum1_ = spectrum(plane_values(rows.n1, stride1));
         spectrum2_ = spectrum(plane_values(rows.n2, stride2));
-        product_ = spectrum(y.halves ? 2 * half_offset : half_offset);
         if (stored) kernel_ = spectrum(points_x * points_y);
+        allocate_result();
 
         SMFusedColsParams columns{};
         fill_edge(columns.edge_odd, 0.5, 1.0);
@@ -519,9 +510,9 @@ private:
         column_variant.tile_rows = tile_rows_;
         column_variant.tile_cols = tile_cols_;
 
-        const auto encode_second = [&](gpu::Batch& batch) {
-            rows_forward(batch, bind(second_), spectrum2_, rows.n2, cols.n2, 0, rows.n2, 1, 0, 0, stride2, p_.reverse2);
-            if (stored)
+        const auto encode_second = [&](gpu::Batch& batch, const gpu::Binding& source, int64_t begin, int64_t end) {
+            rows_forward(batch, source, spectrum2_, rows.n2, cols.n2, begin, end, 1, 0, 0, stride2, p_.reverse2);
+            if (stored && end == rows.n2)
                 dispatch(batch, "sm_fconv_cols_spectrum", column_variant, columns,
                          {bind(spectrum2_), bind(kernel_), bind(twiddles_)}, points_x >> y.log_w);
         };
@@ -578,20 +569,30 @@ private:
         };
         if (p_.s2.elements * 4 <= p_.s1.elements) { // the second input is there at once
             load_second();
-            load_first(rows.n1, true, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
-                if (batches_.size() == 1) encode_second(batch);
+            first_ = load(*p_.in1, p_.s1, report1_, rows.n1, 2, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+                if (batches_.size() == 1) encode_second(batch, bind(second_), 0, rows.n2);
                 advance(batch, source, loaded, true);
             });
             return;
         }
-        load_first(rows.n1, true, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+        if (p_.s1.elements < min_banded_elements) {
+            load_both([] {});
+            gpu::Batch& batch = new_batch();
+            encode_second(batch, bind(second_), 0, rows.n2);
+            advance(batch, bind(first_), rows.n1, true);
+            batch.commit();
+            return;
+        }
+        first_ = load(*p_.in1, p_.s1, report1_, rows.n1, 2, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
             advance(batch, source, loaded, false);
         });
-        load_second();
-        gpu::Batch& batch = new_batch();
-        encode_second(batch);
-        advance(batch, bind(first_), rows.n1, true);
-        batch.commit();
+        int64_t second_done = 0;
+        second_ = load(*p_.in2, p_.s2, report2_, rows.n2, p_.reverse2 ? 1 : 2, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+            const int64_t ready = loaded == rows.n2 ? loaded : loaded / lanes_x * lanes_x;
+            encode_second(batch, source, second_done, ready);
+            second_done = ready;
+            if (loaded == rows.n2) advance(batch, source, rows.n1, true);
+        });
     }
 
     sm_context* context_;
@@ -606,25 +607,37 @@ private:
 
 } // namespace
 
-BufferPtr run_fused_conv_gpu(sm_context* context, const sm_array& in1, const sm_array& in2, const FftConvPlan& plan) {
-    const std::optional<Problem> problem = describe(in1, in2, plan);
-    if (!problem) return {};
-    constexpr int64_t longest = int64_t{1} << 30; // sample indices and distances are 32-bit integers
-    for (const Axis* axis : {&problem->rows, &problem->cols})
-        if (axis->n1 > longest || axis->n2 > longest || axis->full() > longest) return {};
-    const Plan best = problem->plane ? plan_plane(*problem) : plan_line(*problem);
-    const double general = general_element_ns * static_cast<double>(plan.effective_fft_elements) * (problem->complex ? 2.0 : 1.0);
-    static const bool forced = std::getenv("SM_FUSED_CONV_ALWAYS") != nullptr; // tests reach every plan with it
-    if (!std::isfinite(best.cost) || (!forced && best.cost > general + 60e3)) return {};
-    if (problem->plane) { // indices into the spectra are 32-bit too
+namespace {
+Plan make_plan(const Problem& problem) {
+    Plan best = problem.plane ? plan_plane(problem) : plan_line(problem);
+    if (problem.plane) { // indices into the spectra are 32-bit too
         const int64_t width = best.x.blocks * best.x.points() + 4096;
-        const int64_t rows = std::max({problem->rows.n1, problem->rows.n2, problem->rows.out, int64_t{8192}}) + 64;
-        if (width > (int64_t{1} << 31) / rows) return {};
+        const int64_t rows = std::max({problem.rows.n1, problem.rows.n2, problem.rows.out, int64_t{8192}}) + 64;
+        if (width > (int64_t{1} << 31) / rows) best.cost = INFINITY;
     }
+    return best;
+}
+} // namespace
+
+namespace {
+// Of the general engine with transforms of so many elements, without loading.
+double general_cost(const Problem& problem, uint64_t elements) {
+    return 60e3 + general_element_ns * static_cast<double>(elements) * (problem.complex ? 2.0 : 1.0);
+}
+} // namespace
+
+double gpu_time(const Problem& problem, uint64_t general_elements) {
+    const double bytes = static_cast<double>(problem.s1.elements + problem.s2.elements) * (problem.complex ? 8 : 4);
+    return 450e3 + bytes * 0.012 + std::min(make_plan(problem).cost, general_cost(problem, general_elements));
+}
+
+BufferPtr run_gpu(sm_context* context, const Problem& problem, uint64_t general_elements) {
+    const Plan best = make_plan(problem);
+    if (!std::isfinite(best.cost) || (only_engine() != Only::gpu && best.cost > general_cost(problem, general_elements))) return {};
     gpu::doorbell();
     try {
         GpuOperationScope operation(context, true);
-        Run run(context, *problem, best);
+        Run run(context, problem, best);
         BufferPtr result = run.run();
         if (result) operation.complete();
         return result;
@@ -635,4 +648,4 @@ BufferPtr run_fused_conv_gpu(sm_context* context, const sm_array& in1, const sm_
     }
 }
 
-} // namespace sm::detail::signal
+} // namespace sm::detail::signal::fused

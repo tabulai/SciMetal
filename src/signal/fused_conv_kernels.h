@@ -86,7 +86,7 @@ struct SMFusedColsParams {
     sm_u32 tile_stride2;
     sm_u32 tile_stride_out;
     sm_u32 half_offset;
-    sm_u32 kernel_groups; // STORED: threadgroups of columns in the stored spectrum
+    sm_u32 kernel_groups; // threadgroups of columns in the second spectrum
     sm_u32 first_block;   // first block of this dispatch
 };
 

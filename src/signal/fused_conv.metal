@@ -460,7 +460,7 @@ SM_FCONV_KERNEL void sm_fconv_cols(constant SMFusedColsParams& p [[buffer(0)]], 
     fconv_forward(x, group, t, outer, inner, halves);
     if (kernel_source == SM_FCONV_KERNEL_TRANSFORM) {
         float2 y[16];
-        fconv_load_column(y, second, n, column, p.rows2, p.tile_stride2);
+        fconv_load_column(y, second, n, ((g.x % p.kernel_groups) << log_w) + (t & lane_mask), p.rows2, p.tile_stride2);
         if (odd) SM_UNROLL for (uint q = 0; q < 16; ++q) y[q] = fconv_mul(y[q], fconv_pair(p.edge_odd, q));
         fconv_forward(y, group, t, outer, inner, halves);
         SM_UNROLL for (uint s = 0; s < 16; ++s) x[s] = fconv_mul(x[s], y[s]);
