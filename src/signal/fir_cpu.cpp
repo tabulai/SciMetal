@@ -123,9 +123,11 @@ inline int64_t blocked_outputs(const Fir& fir, const T* x, const T* w, T* out, i
 
 template <class T>
 void run_fir(const Fir& fir, const T* x, const T* w, T* out) {
-    constexpr uint64_t min_work_per_lane = uint64_t{1} << 18;
-    const uint64_t work = static_cast<uint64_t>(fir.outputs) * static_cast<uint64_t>(std::max<int64_t>(fir.taps, 8));
-    const auto lanes = static_cast<unsigned>(std::clamp<uint64_t>(work / min_work_per_lane, 1, parallel::hardware_lanes()));
+    // One more lane shortens the work W to W / lanes but costs a wake-up: W / lanes + wake * lanes is
+    // least at sqrt(W / wake). Times in ns on an M1 Ultra.
+    constexpr double product = sizeof(T) == 8 ? 0.067 : 0.033, wake = 4300;
+    const double work = static_cast<double>(fir.outputs) * static_cast<double>(std::max<int64_t>(fir.taps, 8)) * product;
+    const auto lanes = static_cast<unsigned>(std::clamp<double>(std::round(std::sqrt(work / wake)), 1, parallel::hardware_lanes()));
     // Pieces small enough to even out the lanes, large enough to hide the ends of the blocks.
     const int64_t piece = std::max<int64_t>(64 * static_cast<int64_t>(16 / sizeof(T)),
                                             (fir.outputs / (int64_t{lanes} * 8) + 255) / 256 * 256);

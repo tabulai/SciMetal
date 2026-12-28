@@ -392,6 +392,17 @@ complex float arrays (`float32`, `float64`, `complex64`, `complex128`, rank 1–
   inverse FFT, and overlap-adds/crops/widens to the promoted output dtype. Guards against
   double inputs outside `[2^-100, 2^96]` or product overflow (`peak1 * peak2 *
   overlap_elems > 2^124`).
+- Fused FFT engines (`src/signal/fused_conv.hpp`), outside `strict`, for finite inputs that
+  are both real or both complex, along one or two axes. On the GPU, one kernel transforms,
+  multiplies and transforms back in threadgroup memory: blocks of a long axis, or the
+  columns of a plane. It covers planes of up to 16384 rows by 16384 real or 8192 complex
+  columns in full size, longer ones with a short second input, and lines of up to 2^22
+  points per block; the path above takes the rest. The CPU engine takes a call if it
+  expects to finish first, and calls below 2^15 full-size elements in input precision.
+  `SCIMETAL_FUSED_CONV=cpu` or `gpu` forces one of them for tests. `method='auto'` uses
+  them where they beat the direct sum that `choose_conv_method` names.
+- Direct sums along one real axis run in a register-blocked NEON filter that rounds like
+  the scalar loop (`src/signal/fir_cpu.cpp`), unless the GPU is faster.
 - `strict` FFT (`fftconvolve`, `oaconvolve`, `method='fft'`, and double `method='auto'`
   when FFT wins): declines to SciPy wrapped in `scipy.fft.set_workers(performance_cores())`
   for calls `>= 2^17` elements when `workers == 1` (`SCIMETAL_FFT_THREADED_FALLBACK=0`
@@ -399,8 +410,8 @@ complex float arrays (`float32`, `float64`, `complex64`, `complex128`, rank 1–
 - Declines: integer/boolean/`float16`/`longdouble` inputs, 0-D/empty/rank>8 or
   mismatched-rank inputs, non-NumPy/unaligned/invalid arguments, 1-D/N-D non-`fill`
   boundary or non-zero `fillvalue` outside `convolve2d`/`correlate2d`, and small calls
-  below break-even (`2^16` 1-D direct, `2^12` N-D direct, `2^15` FFT unless
-  `scimetal.set_small_inputs('native')`).
+  below break-even (`2^16` 1-D direct, `2^12` N-D direct, FFT `2^8` or, where the CPU
+  engine does not apply, `2^15`, unless `scimetal.set_small_inputs('native')`).
 
 ### 5.3 Measured results of the product so far
 
