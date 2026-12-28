@@ -5,39 +5,18 @@
 // stores straight to it, so a 256-point pass crosses threadgroup memory once.
 // The stages work in place (decimation in frequency); the digit reversal that
 // leaves is undone by the address of the final store.
-//
-// Sources the CPU writes while the command buffer runs, and results it reads
-// before the command buffer has completed, need coherent(system) pointers
-// (Metal 3.2). They cost no bandwidth (measured), so every pass uses them.
 #pragma METAL internals : enable
-#include <metal_stdlib>
-#include "fft_pass.h"
-using namespace metal;
+#include "fft_layout.h"
 
 constant uint fc_q1 [[function_constant(0)]];
 constant uint fc_q2 [[function_constant(1)]];
 constant uint fc_q3 [[function_constant(2)]];
 constant uint fc_q4 [[function_constant(3)]];
-constant uint fc_a [[function_constant(4)]];
-constant uint fc_b [[function_constant(5)]];
-constant uint fc_threads [[function_constant(6)]];
-constant uint fc_in [[function_constant(7)]];
-constant uint fc_out [[function_constant(8)]];
-constant uint fc_flags [[function_constant(9)]];
 
 constant uint S = fc_q1 * fc_q2 * fc_q3 * fc_q4;
-constant uint W = fc_a * fc_b;
-constant bool conj_in = (fc_flags & SM_FFT_PASS_CONJ_IN) != 0u;
-constant bool conj_out = (fc_flags & SM_FFT_PASS_CONJ_OUT) != 0u;
 constant bool has_twiddle = (fc_flags & SM_FFT_PASS_TWIDDLE) != 0u;
 constant bool has_scale = (fc_flags & SM_FFT_PASS_SCALE) != 0u;
-constant bool has_limit = (fc_flags & SM_FFT_PASS_LIMIT) != 0u;
-constant bool by_rows = (fc_flags & SM_FFT_PASS_ROWS) != 0u;
-constant bool in_b_first = (fc_flags & SM_FFT_PASS_IN_B) != 0u;
 constant bool half_out = (fc_flags & SM_FFT_PASS_HALF) != 0u;
-
-typedef const coherent(system) device float2* Source;
-typedef coherent(system) device float2* Target;
 
 static inline float2 cmul(float2 a, float2 b) {
   return float2(fma(a.x, b.x, -a.y * b.y), fma(a.x, b.y, a.y * b.x));
@@ -288,33 +267,7 @@ static inline void store(Target out, uint at, float2 value, constant MSFFTPassPa
   }
 }
 
-// ---------------------------------------------------------------------------
-// The affine forms, evaluated for one column.
-struct Group {
-  uint in, out, point, mirror, column; // with a = b = 0
-};
-struct Column {
-  uint slot; // in threadgroup memory
-  uint a, b;
-};
-static inline uint at_group(constant MSFFTForm& f, uint3 g, uint split) {
-  const uint w = g.z / split;
-  return f.base + g.x * f.x + g.y * f.y + (g.z - w * split) * f.z + w * f.w;
-}
-static inline uint at_column(uint group, constant MSFFTForm& f, Column c) { return group + c.a * f.a + c.b * f.b; }
-static inline Column column_of(uint w, bool b_first) {
-  Column c;
-  c.a = b_first ? w / fc_b : w % fc_a;
-  c.b = b_first ? w % fc_b : w / fc_a;
-  c.slot = c.b * fc_a + c.a;
-  return c;
-}
-static inline bool live(thread const Group& g, Column c, constant MSFFTPassParams& p) {
-  return !has_limit || g.column + c.a < p.limit;
-}
-
-// Threadgroup memory: neighbouring threads take neighbouring elements.
-static inline uint place_of(uint slot, uint point) { return by_rows ? slot * S + point : point * W + slot; }
+static inline uint place_of(uint slot, uint point) { return place_of(slot, point, S); }
 
 // ---------------------------------------------------------------------------
 // The register stages. Point n = [n1][n2][n3][n4] of a column, a digit per
@@ -493,12 +446,7 @@ template <uint Elements>
                             uint3 group [[threadgroup_position_in_grid]],
                             uint t [[thread_index_in_threadgroup]]) {
   threadgroup float2 shared[Elements];
-  Group g;
-  g.in = at_group(p.in, group, p.split_z);
-  g.out = at_group(p.out, group, p.split_z);
-  g.point = at_group(p.point, group, p.split_z);
-  g.mirror = at_group(p.mirror, group, p.split_z);
-  g.column = group.x * p.limit_x;
+  const Group g = group_of(group, p);
 
   switch (fc_q1) {
 #define SM_FIRST(Q) case Q: first_stage<Q>(t, g, in, out, shared, p); break;

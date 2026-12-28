@@ -37,7 +37,8 @@ struct Pipeline {
     uint32_t threads = 1;
 };
 Pipeline resolve(Pass pass) {
-    const std::string kernel = pass.split ? "sm_fft_split" : "sm_fft_pass_" + std::to_string(pass.elements);
+    const std::string kernel =
+        pass.split ? "sm_fft_split" : (pass.exact ? "sm_fft_exact_" : "sm_fft_pass_") + std::to_string(pass.elements);
     for (;;) {
         const gpu::Specialization constants = specialization(pass);
         MTL::ComputePipelineState* state = gpu::resolve_pipeline(kernel.c_str(), &constants);
@@ -59,10 +60,16 @@ struct Program {
 const std::shared_ptr<const Plan>& plan_of(const Program& program) { return program.plan; }
 
 namespace {
-std::shared_ptr<const Program> make_program(const Request& request, const Limits& limits, const Tuning* tuning) {
+std::shared_ptr<const Program> make_program(const Request& request, const Limits& limits, const Tuning* tuning,
+                                            const std::function<Exact()>& passes) {
     auto result = std::make_shared<Program>();
     result->request = request;
-    result->plan = build(request, limits, tuning);
+    if (request.exact) {
+        const Exact exact = passes ? passes() : Exact{};
+        if (!exact.empty()) result->plan = build(request, limits, tuning, &exact);
+    } else {
+        result->plan = build(request, limits, tuning);
+    }
     if (!result->plan) return result;
     // Building a pipeline takes tens of milliseconds, so build them side by side.
     std::vector<std::pair<const Pass*, Pipeline*>> jobs;
@@ -78,7 +85,7 @@ std::shared_ptr<const Program> make_program(const Request& request, const Limits
     std::vector<size_t> distinct, owner(jobs.size());
     for (size_t i = 0; i < jobs.size(); ++i) {
         const Pass& pass = *jobs[i].first;
-        std::string key = std::to_string(pass.elements) + (pass.split ? "s " : " ") + specialization(pass).key;
+        std::string key = std::to_string(pass.elements) + (pass.split ? "s " : pass.exact ? "e " : " ") + specialization(pass).key;
         const auto found = std::find(keys.begin(), keys.end(), key);
         owner[i] = static_cast<size_t>(found - keys.begin());
         if (found == keys.end()) {
@@ -97,9 +104,10 @@ std::shared_ptr<const Program> make_program(const Request& request, const Limits
 }
 } // namespace
 
-std::shared_ptr<const Program> program(const Request& request, const Limits& limits, const Tuning* tuning) {
+std::shared_ptr<const Program> program(const Request& request, const Limits& limits, const Tuning* tuning,
+                                       const std::function<Exact()>& passes) {
     if (tuning) {
-        std::shared_ptr<const Program> made = make_program(request, limits, tuning);
+        std::shared_ptr<const Program> made = make_program(request, limits, tuning, passes);
         return made->plan ? made : nullptr;
     }
     // Most recently used first. Requests that are not covered are remembered too.
@@ -115,7 +123,7 @@ std::shared_ptr<const Program> program(const Request& request, const Limits& lim
             }
         }
     }
-    std::shared_ptr<const Program> made = make_program(request, limits, nullptr);
+    std::shared_ptr<const Program> made = make_program(request, limits, nullptr, passes);
     std::lock_guard lock(mutex);
     cache.push_front(made);
     if (cache.size() > capacity) cache.pop_back();
@@ -320,6 +328,34 @@ float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, F
 }
 } // namespace
 
+// The factor an exact plan's passes multiply by, and the axis whose last pass
+// does (-1: the call's last pass), as the older engine has them (encode in
+// gpu_engine.cpp): the last axis whose plan can, but not a factor above one
+// ahead of a division, which could overflow.
+struct ExactScale {
+    float factor = 1.0f;
+    int32_t axis = -1;
+};
+ExactScale exact_scale(const Exact& axes, double scale) {
+    double applied = 1.0;
+    for (const ExactAxis& axis : axes) {
+        if (axis.divides) applied /= static_cast<double>(axis.length);
+    }
+    ExactScale result;
+    result.factor = static_cast<float>(scale / applied);
+    if (result.factor == 1.0f) return result;
+    const bool amplifies = std::fabs(result.factor) > 1.0f;
+    bool later_divides = false;
+    for (size_t i = axes.size(); i-- > 0;) {
+        if (axes[i].takes_scale && !(amplifies && later_divides)) {
+            result.axis = static_cast<int32_t>(i);
+            break;
+        }
+        if (axes[i].divides) later_divides = true;
+    }
+    return result;
+}
+
 BufferPtr run(sm_context* context, const Program& program, const Source& source, double scale, double floor,
               double ceiling, Profile* profile) {
     using Clock = std::chrono::steady_clock;
@@ -353,11 +389,14 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
         factor = 2.0 * std::frexp(scale, &exponent);
         --exponent;
     }
+    const ExactScale exact = program.request.exact ? exact_scale(plan.axes, scale) : ExactScale{};
     const auto encode = [&](gpu::Batch& batch, const std::vector<Pass>& passes, const std::vector<Pipeline>& pipelines) {
         for (size_t i = 0; i < passes.size(); ++i) {
             const Pass& pass = passes[i];
             MSFFTPassParams params = pass.params;
-            if (pass.last) {
+            if (pass.exact) {
+                if (exact.axis < 0 ? pass.last : pass.ends == exact.axis) params.scale = exact.factor;
+            } else if (pass.last) {
                 params.scale = static_cast<float>(factor);
                 params.exponent = exponent;
             }

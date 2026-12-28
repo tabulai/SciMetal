@@ -185,9 +185,9 @@ Call parse(uint32_t dtype, const array::Shape& shape, const sm_fft_options* opti
 }
 
 // The call for the streamed engine (stream_plan.hpp), which takes everything
-// but strict precision (whose results are to stay what they were), odd real
-// lengths and lengths with large prime factors.
-stream::Request streamed_request(const Call& call) {
+// but odd real lengths and lengths with large prime factors. Under strict
+// precision it repeats the older engine's arithmetic.
+stream::Request streamed_request(const Call& call, bool strict = false) {
     stream::Request request;
     request.transform = call.transform;
     request.inverse = call.inverse;
@@ -197,6 +197,7 @@ stream::Request streamed_request(const Call& call) {
     for (const uint32_t axis : call.inner) request.axes |= 1u << axis;
     request.last = call.last_axis;
     request.n = call.n;
+    request.exact = strict;
     return request;
 }
 
@@ -620,6 +621,45 @@ Staged fit(const Call& call, const Limits& limits, Profile* profile = nullptr, b
     throw Error(SM_ENOTSUP, "could not fit FFT plan to device threadgroup limits");
 }
 
+// What the older engine computes for the call, for the streamed one to repeat:
+// its plans on this device. None unless every length is a power of two.
+stream::Exact older_passes(const Call& call, const Limits& limits) {
+    static constexpr uint32_t radix_of[9] = {13, 11, 8, 7, 6, 5, 4, 3, 2}; // Constants::stockham
+    const auto power_of_two = [](uint64_t n) { return (n & (n - 1)) == 0; };
+    if (call.last_axis && !power_of_two(call.n)) return {};
+    for (const uint32_t axis : call.inner) {
+        if (!power_of_two(call.in_shape.dims[axis])) return {};
+    }
+    const Staged staged = fit(call, limits, nullptr, false);
+    stream::Exact result;
+    for (size_t i = 0; i < staged.stages.size(); ++i) {
+        const Plan& plan = *staged.stages[i].plan;
+        stream::ExactAxis axis;
+        axis.axis = staged.stage_axes[i];
+        axis.length = plan.request.n;
+        axis.divides = plan.divides_by_n;
+        axis.takes_scale = plan.takes_scale;
+        for (const Step& step : plan.steps) {
+            stream::ExactPass pass;
+            for (size_t radix = 9; radix-- > 0;) {
+                for (int32_t n = 0; n < step.constants.stockham[radix]; ++n) {
+                    pass.radices.push_back(radix_of[radix]);
+                    pass.points *= radix_of[radix];
+                }
+            }
+            pass.cut = step.kind == Kernel::four_step ? SM_FFT_CUT_FOUR_STEP : SM_FFT_CUT_STRIDED;
+            axis.passes.push_back(std::move(pass));
+        }
+        result.push_back(std::move(axis));
+    }
+    return result;
+}
+
+// Null for what only the older engine does.
+std::shared_ptr<const stream::Program> streamed_program(const Call& call, const Limits& limits, bool strict) {
+    return stream::program(streamed_request(call, strict), limits, nullptr, [&] { return older_passes(call, limits); });
+}
+
 BufferPtr transform_streamed(sm_context* context, const sm_array& input, const Call& call, const stream::Program& program,
                              Profile* profile) {
     stream::Source source;
@@ -636,10 +676,7 @@ BufferPtr transform_streamed(sm_context* context, const sm_array& input, const C
 
 BufferPtr transform(sm_context* context, const sm_array& input, const Call& call, const Limits& limits, bool strict,
                     Profile* profile = nullptr) {
-    if (!strict) {
-        if (const auto program = stream::program(streamed_request(call), limits))
-            return transform_streamed(context, input, call, *program, profile);
-    }
+    if (const auto program = streamed_program(call, limits, strict)) return transform_streamed(context, input, call, *program, profile);
     using Clock = std::chrono::steady_clock;
     const auto elapsed_ns = [](Clock::time_point start, Clock::time_point end) -> uint64_t {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
@@ -958,10 +995,11 @@ sm_status sm_fft_plan(sm_context* context, uint32_t dtype, uint32_t ndim, const 
 #if defined(SM_ENABLE_METAL)
             const fft::Limits limits = fft::device_limits();
             std::shared_ptr<const fft::stream::Plan> streamed;
-            if (route_options->precision != SM_PRECISION_STRICT) {
-                const fft::stream::Request request = fft::streamed_request(call);
-                if (!prepare) streamed = fft::stream::build(request, limits);
-                else if (const auto program = fft::stream::program(request, limits)) streamed = fft::stream::plan_of(*program);
+            const bool strict = route_options->precision == SM_PRECISION_STRICT;
+            if (prepare || strict) {
+                if (const auto program = fft::streamed_program(call, limits, strict)) streamed = fft::stream::plan_of(*program);
+            } else {
+                streamed = fft::stream::build(fft::streamed_request(call), limits);
             }
             if (streamed) {
                 result.passes = streamed->passes;

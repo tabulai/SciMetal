@@ -5,6 +5,7 @@
 #include "engine.hpp"
 #include "stream_plan.hpp"
 
+#include <functional>
 #include <memory>
 
 namespace sm::detail::fft::stream {
@@ -21,8 +22,10 @@ struct Source {
 
 // The program for a request, from the cache when it was built before. Null
 // when the planner does not cover the request (the older engine may). Tuned
-// programs, for tests, are built anew every time.
-std::shared_ptr<const Program> program(const Request& request, const Limits& limits, const Tuning* tuning = nullptr);
+// programs, for tests, are built anew every time. `passes` finds the older
+// engine's for an exact request that is new; none if it cannot be exact.
+std::shared_ptr<const Program> program(const Request& request, const Limits& limits, const Tuning* tuning = nullptr,
+                                       const std::function<Exact()>& passes = {});
 const std::shared_ptr<const Plan>& plan_of(const Program& program);
 
 // Transforms the source's rows. `scale` multiplies the result. The magnitudes

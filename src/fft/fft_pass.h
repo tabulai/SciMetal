@@ -1,5 +1,5 @@
 // fft_pass.h - the kernel <-> host contract for the streamed FFT engine's own
-// passes (fft_pass.metal, stream_plan.cpp, stream_engine.cpp).
+// passes (fft_pass.metal, fft_exact.metal, stream_plan.cpp, stream_engine.cpp).
 //
 // Rules as in src/kernels/sm_kernels.h: fixed-width fields, every struct a
 // multiple of 8 bytes, change kernels and host together.
@@ -47,6 +47,24 @@
 // The packed frequencies may lie `limit` elements further apart after every
 // limit_x of them; without such gaps a row may be split in place. Uses in, out,
 // scale, exponent, half_points and split_z; function constants 8 and 9.
+//
+// Exact passes. sm_fft_exact_<elements> has the layout of sm_fft_pass and the
+// arithmetic of the older engine (fft_kernels.h) to the last bit. One pass
+// makes one or several passes of that engine. Function constants 0..3 are the
+// register groups that share its radix stages (SM_FFT_GROUP): the first, up to
+// two between, the last. Where an older pass ends (SM_FFT_CUT_*), the points
+// take its twiddle factors, whose exponents count `after` points for every
+// step of the points still to be transformed in this pass; `period` is the
+// product of this pass' points and `after`.
+//
+// Real transforms follow the older engine too. Rows of up to a pass' points
+// are transformed two at a time, pair_in and pair_out elements apart, as the
+// real and the imaginary part of one (SM_FFT_*_PAIR). A longer row of `2
+// half_points` samples runs as a complex one: its first pass reads sample or
+// frequency K = point + s key_step of the row that `in` locates
+// (SM_FFT_IN_REAL, SM_FFT_IN_SPECTRUM), and its last stores frequency or
+// sample K = mirror + k out_step, of the frequencies the first half only
+// (SM_FFT_OUT_HALF, SM_FFT_OUT_REAL).
 struct MSFFTForm {
     sm_u32 base, x, y, z, w, a, b;
 };
@@ -59,13 +77,27 @@ struct MSFFTPassParams {
     sm_u32 half_points;     // H, where a real transform is formed or split
     float scale;            // multiplies what is stored ...
     sm_i32 exponent;        // ... times 2^exponent (double-precision stores only)
+    // Exact passes only.
+    sm_u32 after;
+    sm_i32 length;          // what SM_FFT_PASS_DIVIDE and the real stores divide by
+    sm_u32 pair_in, pair_out;
+    sm_u32 zero;            // 0, which the compiler must not know
+    sm_u32 reserved;
 };
 
 #define SM_FFT_IN_COMPLEX 0u     // float2 points
 #define SM_FFT_IN_HERMITIAN 1u   // a real signal's spectrum, formed into packed samples
+#define SM_FFT_IN_REAL 2u        // exact passes: float samples of a long row
+#define SM_FFT_IN_SPECTRUM 3u    // ... half the spectrum of one
+#define SM_FFT_IN_REAL_PAIR 4u   // ... two rows of float samples
+#define SM_FFT_IN_SPECTRUM_PAIR 5u // ... half the spectra of two rows
 
 #define SM_FFT_OUT_C64 0u        // float2
 #define SM_FFT_OUT_C128 1u       // double2 bit patterns
+#define SM_FFT_OUT_REAL 2u       // exact passes: float samples of a long row
+#define SM_FFT_OUT_HALF 3u       // ... half the spectrum of one
+#define SM_FFT_OUT_REAL_PAIR 4u  // ... two rows of float samples
+#define SM_FFT_OUT_SPECTRUM_PAIR 5u // ... half the spectra of two rows
 
 #define SM_FFT_PASS_CONJ_IN 1u   // conjugate what is loaded
 #define SM_FFT_PASS_CONJ_OUT 2u  // conjugate what is stored
@@ -75,12 +107,21 @@ struct MSFFTPassParams {
 #define SM_FFT_PASS_ROWS 32u     // a column's points are contiguous in the source
 #define SM_FFT_PASS_IN_B 64u     // neighbouring elements of the source differ in b, not a
 #define SM_FFT_PASS_HALF 128u    // split a packed real transform
+#define SM_FFT_PASS_DIVIDE 256u  // exact passes: divide by the length
+
+// A register group: the radices of one or two stages (the second is 1 if there
+// is one), and whether an older pass ends after them.
+#define SM_FFT_GROUP(first, second, cut_first, cut_second) \
+    ((first) | (second) << 4 | (cut_first) << 8 | (cut_second) << 10)
+#define SM_FFT_GROUP_POINTS(g) (((g) & 15u) * ((g) >> 4 & 15u))
+#define SM_FFT_CUT_STRIDED 1u    // a pass of sm_fft_strided: sm_fft_twiddle
+#define SM_FFT_CUT_FOUR_STEP 2u  // MLX's first four-step pass: get_twiddle
 
 #define SM_FFT_SPLIT_THREADS 256u
 #define SM_FFT_SPLIT_GROUP 1024u
 
 #ifndef __METAL_VERSION__
-static_assert(sizeof(MSFFTForm) == 28 && sizeof(MSFFTPassParams) == 152,
+static_assert(sizeof(MSFFTForm) == 28 && sizeof(MSFFTPassParams) == 176,
               "kernel parameter layouts changed: update fft_pass.h and kernels together");
 #endif
 

@@ -26,6 +26,12 @@
 //
 // Covered: lengths with factors in {2, 3, 5, 7, 11, 13}, for real transforms
 // even ones from 4. Everything else is left to the older engine (plan.hpp).
+//
+// Strict precision keeps the older engine's results to the last bit. An exact
+// request comes with the passes of that engine's plans; their digits, order
+// and arithmetic stay (fft_exact.metal), but neighbouring passes of an axis
+// are fused, and bands, padding and in-place passes are chosen as above. Only
+// for powers of two are the bits safe from the compiler.
 #include "plan.hpp"
 #include "fft_pass.h"
 
@@ -45,15 +51,31 @@ struct Request {
     uint32_t axes = 0;             // bit i: outer[i] is transformed
     bool last = false;             // the last axis is transformed ...
     uint64_t n = 0;                // ... to this length (the real side's); otherwise its extent
+    bool exact = false;            // to the last bit as the older engine
     bool operator==(const Request&) const = default;
 };
 
+// What the older engine computes along one axis.
+struct ExactPass {
+    uint32_t points = 1;
+    std::vector<uint32_t> radices; // of its stages, in order: 2, 4 or 8
+    uint32_t cut = 0;              // the twiddle factors after it, SM_FFT_CUT_*; of no meaning for an axis' last pass
+};
+struct ExactAxis {
+    uint32_t axis = 0;             // index into Request::outer, or its size for the last axis
+    uint64_t length = 0;
+    std::vector<ExactPass> passes;
+    bool divides = false;          // the last pass divides by the length ...
+    bool takes_scale = false;      // ... or can apply the call's scale
+};
+using Exact = std::vector<ExactAxis>; // in the order of execution
+
 enum class Slot : uint8_t { staging, scratch, result };
 
-// One dispatch of sm_fft_pass or sm_fft_split (fft_pass.h).
+// One dispatch of sm_fft_pass, sm_fft_exact or sm_fft_split (fft_pass.h).
 struct Pass {
-    bool split = false;
-    uint32_t radix[4] = {1, 1, 1, 1};
+    bool split = false, exact = false;
+    uint32_t radix[4] = {1, 1, 1, 1}; // or register groups
     uint32_t a = 1, b = 1;         // columns per threadgroup
     uint32_t threads = 1;
     uint32_t in_kind = SM_FFT_IN_COMPLEX, out_kind = SM_FFT_OUT_C64, flags = 0;
@@ -62,6 +84,7 @@ struct Pass {
     uint32_t groups[3] = {1, 1, 1};
     MSFFTPassParams params{};
     bool last = false;             // stores the result: takes the call's scale
+    int32_t ends = -1;             // exact plans: the axis (in Plan::axes) that this pass completes
 };
 
 // Where the host puts the input. Point i of the staged rows, counted row by
@@ -90,6 +113,7 @@ struct Plan {
     std::vector<Pass> rest;        // after all bands
     uint64_t staging_points = 0, scratch_points = 0, result_points = 0; // float2 or double2
     uint32_t passes = 0;           // over the data, a banded pass counting once
+    Exact axes;                    // of an exact plan
     std::string description;
     double predicted_ns = 0;
 };
@@ -103,10 +127,11 @@ struct Tuning {
     uint32_t pad = UINT32_MAX;                 // elements added to every stride that can be padded; UINT32_MAX: the planner's
 };
 
-// Whether there are plans for the call. Cheap.
+// Whether there are plans for the call, unless it must be exact. Cheap.
 bool covers(const Request& request);
-// Null when the call is not covered.
-std::shared_ptr<const Plan> build(const Request& request, const Limits& limits, const Tuning* tuning = nullptr);
+// Null when the call is not covered. An exact request needs the older engine's passes.
+std::shared_ptr<const Plan> build(const Request& request, const Limits& limits, const Tuning* tuning = nullptr,
+                                  const Exact* exact = nullptr);
 
 // The radices (at most `stages`, each at most 16) one pass splits a digit into; empty if there are none.
 std::vector<uint32_t> radices(uint32_t digit, uint32_t stages);
