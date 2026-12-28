@@ -47,8 +47,8 @@ struct DownRows {
     const double* leaving[most_down];
     // The source rows after these. Fetching them line by line between the
     // arithmetic costs nothing; whole rows at once would stall the loads. They
-    // are no further ahead because rows a power of two apart share the few
-    // ways of one cache set.
+    // are no further ahead than narrow strips need because rows a power of two
+    // apart share the few ways of one cache set.
     const uint8_t* ahead[most_down];
 };
 // Eight elements of a source that is read once, as doubles.
@@ -114,15 +114,16 @@ void place(const double* values, void* target, size_t count) noexcept {
         Sink::put(out + c, load(values + c), load(values + c + 2), load(values + c + 4), load(values + c + 6));
 }
 
-// Eight rows of a pass along them, `pitch` doubles apart: rows[size + c] enters
-// output c of a row and rows[c] leaves it. out gets the quotients. Two rows
-// share a vector, so that the running sums of eight rows keep the pipes busy
-// while each waits for its last addition.
+// Pairs of rows of a pass along them, `pitch` doubles apart: rows[size + c]
+// enters output c of a row and rows[c] leaves it. out gets the quotients. Two
+// rows share a vector, so that the running sums of eight rows keep the pipes
+// busy while each waits for its last addition.
+template<size_t Pairs>
 void sum_across(const double* rows, size_t pitch, size_t size, double* running, double* out, size_t out_pitch,
                 size_t count) noexcept {
     const Vec divisor = vdupq_n_f64(static_cast<double>(size));
-    Vec s[block_rows / 2];
-    for (size_t p = 0; p < block_rows / 2; ++p) s[p] = load(running + 2 * p);
+    Vec s[Pairs];
+    for (size_t p = 0; p < Pairs; ++p) s[p] = load(running + 2 * p);
     size_t c = 0;
     const auto pair_of_rows = [&](size_t p) SM_INLINE_LAMBDA {
         const double *l = rows + 2 * p * pitch + c, *e = l + size;
@@ -133,14 +134,10 @@ void sum_across(const double* rows, size_t pitch, size_t size, double* running, 
         vst1q_f64(target + out_pitch, vdivq_f64(vzip2q_f64(first, second), divisor));
         s[p] = second;
     };
-    for (; c + 2 <= count; c += 2) {
-        pair_of_rows(0);
-        pair_of_rows(1);
-        pair_of_rows(2);
-        pair_of_rows(3);
-    }
+    for (; c + 2 <= count; c += 2)
+        [&]<size_t... P>(std::index_sequence<P...>) SM_INLINE_LAMBDA { (pair_of_rows(P), ...); }(std::make_index_sequence<Pairs>{});
     if (c < count) {
-        for (size_t p = 0; p < block_rows / 2; ++p) {
+        for (size_t p = 0; p < Pairs; ++p) {
             const double *l = rows + 2 * p * pitch + c, *e = l + size;
             const Vec entering = vcombine_f64(vld1_f64(e), vld1_f64(e + pitch));
             const Vec leaving = vcombine_f64(vld1_f64(l), vld1_f64(l + pitch));
@@ -150,7 +147,7 @@ void sum_across(const double* rows, size_t pitch, size_t size, double* running, 
             out[(2 * p + 1) * out_pitch + c] = quotient[1];
         }
     }
-    for (size_t p = 0; p < block_rows / 2; ++p) vst1q_f64(running + 2 * p, s[p]);
+    for (size_t p = 0; p < Pairs; ++p) vst1q_f64(running + 2 * p, s[p]);
 }
 
 // The kernels of a pass by where its quotients go.
@@ -223,6 +220,8 @@ public:
     void open(const uint8_t* source, const Strip& strip, int64_t y0) {
         source_ = source + static_cast<size_t>(strip.in0) * st_.in.size;
         strip_ = &strip;
+        ahead_ = std::max(static_cast<int64_t>(most_down),
+                          2048 / ((strip.in1 - strip.in0) * static_cast<int64_t>(st_.in.size)));
         for (int64_t p = y0 - 1 - st_.down.before; p < y0 + st_.down.after; ++p) keep(p);
     }
     size_t count() const noexcept {
@@ -256,7 +255,7 @@ public:
                 rows.keep[rows.count] = kept(entering);
                 rows.leaving[rows.count] = kept(entering - static_cast<int64_t>(down.size));
                 rows.ahead[rows.count] =
-                    source_ + st_.offset(std::min(std::max<int64_t>(entering, 0) + static_cast<int64_t>(most_down), st_.rows - 1), 0) * st_.in.size;
+                    source_ + st_.offset(std::min(std::max<int64_t>(entering, 0) + ahead_, st_.rows - 1), 0) * st_.in.size;
             }
             if (from_source) {
                 (st_.in.size == sizeof(double) ? kernels.doubles : kernels.floats)(sums, rows, out + first, count(), size);
@@ -295,6 +294,7 @@ private:
     double* ring_;
     const uint8_t* source_ = nullptr;  // the strip's first element
     const Strip* strip_ = nullptr;
+    int64_t ahead_ = 0;                // rows
 };
 
 // The pass along the rows, for up to eight rows of one strip.
@@ -333,7 +333,9 @@ public:
             }
             done = 1;
         }
-        sum_across(window + done, pitch, size, running, quotients_ + done, st_.outputs_pitch, count - done);
+        // Rows past the n are summed for nothing: every buffer has room for eight.
+        const auto sums = n > 4 ? &sum_across<4> : n > 2 ? &sum_across<2> : &sum_across<1>;
+        sums(window + done, pitch, size, running, quotients_ + done, st_.outputs_pitch, count - done);
         for (size_t r = 0; r < n; ++r) {
             const double* quotients = quotients_ + r * st_.outputs_pitch;
             const size_t whole = st_.into.place ? count & ~size_t{7} : 0;
@@ -641,10 +643,12 @@ void run_both(const Stage& st, unsigned lanes) {
     share(strips, std::move(tracks), lanes, 2 * unit, most_at_once);
 }
 
-// A pass along the rows alone: runs of rows, eight at a time.
+// A pass along the rows alone: runs of rows, eight at a time, or as many as
+// give every lane some. One row takes as long as eight.
 void run_across(const Stage& st, unsigned lanes) {
     const uint64_t total = st.sections * static_cast<uint64_t>(st.rows);
-    const uint64_t least = static_cast<uint64_t>(up(std::max<int64_t>(1, 16384 / st.columns), block_rows));
+    const uint64_t block = std::clamp<uint64_t>((total + lanes - 1) / lanes, 1, block_rows);
+    const uint64_t least = static_cast<uint64_t>(up(std::max<int64_t>(1, 16384 / st.columns), static_cast<int64_t>(block)));
     std::atomic<uint64_t> next{0};
     parallel::run_lanes(lanes, [&](unsigned) {
         Workspace workspace(Across::room(st) + block_rows * st.values_pitch);
@@ -655,10 +659,10 @@ void run_across(const Stage& st, unsigned lanes) {
             do {
                 if (begin >= total) return;
                 const uint64_t fair = (total - begin) / (uint64_t{2} * lanes);
-                end = std::min(total, begin + std::max(least, fair - fair % block_rows));
+                end = std::min(total, begin + std::max(least, fair - fair % block));
             } while (!next.compare_exchange_weak(begin, end, std::memory_order_relaxed));
-            for (uint64_t y = begin; y < end; y += block_rows) {
-                const size_t n = static_cast<size_t>(std::min<uint64_t>(block_rows, end - y));
+            for (uint64_t y = begin; y < end; y += block) {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(block, end - y));
                 double running[block_rows] = {};
                 for (const Strip& strip : st.strips) {
                     uint8_t* out[block_rows];
@@ -678,11 +682,12 @@ void run_across(const Stage& st, unsigned lanes) {
 
 // ---- plans ---------------------------------------------------------------------
 bool across_pass(const Pass& pass) noexcept { return pass.inner == 1; }
-bool covers(const Pass& pass) noexcept {
+bool covers(const Pass& pass, bool converts) noexcept {
     if (pass.kind != SM_NDIMAGE_UNIFORM || !pass.size || !pass.length || !pass.outer || !pass.inner) return false;
     // Opening the window should be a small part of a strip.
     if (!across_pass(pass)) return pass.inner >= 8 && pass.length >= 12 && pass.size <= pass.length / 4;
-    return pass.length >= 8 && pass.size <= pass.length;
+    // One or two rows cannot keep the pipes busy: buffers only add to the work.
+    return pass.length >= 8 && pass.size <= pass.length && (pass.outer > 2 || converts);
 }
 
 // Cuts rows into `count` strips (or fewer) for a pass along them. False when a
@@ -716,7 +721,7 @@ bool cut_across(Stage& st, int64_t count) {
 }
 
 // Sets up the stage of one pass, or of one down and one across. False when it is not covered.
-bool plan(Stage& st, const Pass& first, const Pass* second, unsigned lanes) {
+bool plan(Stage& st, const Pass& first, const Pass* second, uint32_t out_dtype, unsigned lanes) {
     const Pass* down = across_pass(first) ? nullptr : &first;
     const Pass* across = down ? second : &first;
     st.lanes = lanes;
@@ -730,8 +735,7 @@ bool plan(Stage& st, const Pass& first, const Pass* second, unsigned lanes) {
     if (!across) {
         // Two strips or more per lane, if they do not get too narrow.
         const int64_t all = static_cast<int64_t>(std::min<uint64_t>(st.sections, 1u << 20)) * st.columns;
-        const int64_t width = std::clamp<int64_t>(up(all / (2 * int64_t{lanes}), static_cast<int64_t>(block_columns)), 64, 256);
-        if (all < width * int64_t{lanes}) return false;
+        const int64_t width = std::clamp<int64_t>(up(all / (2 * int64_t{lanes}), static_cast<int64_t>(block_columns)), 32, 256);
         for (int64_t begin = 0; begin < st.columns;) {
             Strip strip;
             strip.out0 = strip.in0 = begin;
@@ -739,14 +743,17 @@ bool plan(Stage& st, const Pass& first, const Pass* second, unsigned lanes) {
             st.strips.push_back(strip);
             begin = strip.out1;
         }
-        return true;
+        // Where rows do not begin at a cache line, strips share lines, and lanes
+        // side by side keep taking them from each other. Strips of few lines
+        // suffer most: for doubles the slower pass by pass engine does better.
+        return st.strips.size() == 1 || all >= 64 * int64_t{lanes} || out_dtype != SM_FLOAT64 ||
+               static_cast<size_t>(st.columns) * sizeof(double) % cache_line == 0;
     }
     st.has_across = true;
     st.across = Axis(*across);
     if (!down) {
         st.rows = static_cast<int64_t>(across->outer);
         st.columns = st.across.length;
-        if (st.rows < 2 * static_cast<int64_t>(block_rows) * int64_t{lanes}) return false;
         return cut_across(st, (st.columns + most_columns - 1) / most_columns);
     }
     if (st.across.length != st.columns) return false;
@@ -798,17 +805,17 @@ void run_stage(Stage& st, uint32_t in_dtype, uint32_t out_dtype, const void* inp
 size_t uniform_stages(const array::Shape& shape, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype) {
     // The pass by pass engine is as good for small images, unless it has to
     // convert: it takes integers one by one.
-    const uint64_t least = uint64_t{1} << (array::is_float(in_dtype) && array::is_float(out_dtype) ? 16 : 14);
-    if (shape.elements < least || passes.empty()) return 0;
+    const bool converts = !array::is_float(in_dtype) || !array::is_float(out_dtype);
+    if (shape.elements < uint64_t{1} << (converts ? 14 : 16) || passes.empty()) return 0;
     const unsigned lanes = parallel::hardware_lanes();
     size_t stages = 0;
     for (size_t i = 0; i < passes.size(); ++stages) {
-        if (!covers(passes[i])) return 0;
+        if (!covers(passes[i], converts)) return 0;
         Stage pair, single;
-        if (i + 1 < passes.size() && !across_pass(passes[i]) && covers(passes[i + 1]) && across_pass(passes[i + 1]) &&
-            plan(pair, passes[i], &passes[i + 1], lanes)) {
+        if (i + 1 < passes.size() && !across_pass(passes[i]) && covers(passes[i + 1], converts) && across_pass(passes[i + 1]) &&
+            plan(pair, passes[i], &passes[i + 1], out_dtype, lanes)) {
             i += 2;
-        } else if (plan(single, passes[i], nullptr, lanes)) {
+        } else if (plan(single, passes[i], nullptr, out_dtype, lanes)) {
             ++i;
         } else {
             return 0;
@@ -825,11 +832,11 @@ void run_uniform(const array::Shape& shape, const std::vector<Pass>& passes, uin
     for (size_t stage = 0; stage < stages; ++stage) {
         Stage st;
         if (i + 1 < passes.size() && !across_pass(passes[i]) && across_pass(passes[i + 1]) &&
-            plan(st, passes[i], &passes[i + 1], lanes)) {
+            plan(st, passes[i], &passes[i + 1], out_dtype, lanes)) {
             i += 2;
         } else {
             st = Stage();
-            plan(st, passes[i], nullptr, lanes);
+            plan(st, passes[i], nullptr, out_dtype, lanes);
             ++i;
         }
         void* target = (stages - 1 - stage) % 2 == 0 ? output : scratch;
