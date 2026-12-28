@@ -91,6 +91,57 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
     }
 }
 
+#if defined(__ARM_NEON)
+// The loops below for input without infinities, at half their arithmetic: that
+// is what bounds loading while few enough lanes share the memory. Copies (or
+// narrows) and finds the largest magnitude, which NaNs do not count towards;
+// false if that is infinite, or if a signaling NaN hides it.
+inline void load_block(const float* in, float* out, float32x4_t& peak, float32x4_t& with_nan) {
+    const float32x4x2_t v = vld1q_f32_x2(in);
+    vst1q_f32_x2(out, v);
+    const float32x4_t a = vabsq_f32(v.val[0]), b = vabsq_f32(v.val[1]);
+    peak = vmaxnmq_f32(vmaxnmq_f32(peak, a), b);
+    with_nan = vmaxq_f32(vmaxq_f32(with_nan, a), b);
+}
+inline void load_block(const double* in, float* out, float64x2_t& peak, float64x2_t& with_nan) {
+    const float64x2x2_t v = vld1q_f64_x2(in);
+    vst1q_f32(out, vcvt_high_f32_f64(vcvt_f32_f64(v.val[0]), v.val[1]));
+    const float64x2_t a = vabsq_f64(v.val[0]), b = vabsq_f64(v.val[1]);
+    peak = vmaxnmq_f64(vmaxnmq_f64(peak, a), b);
+    with_nan = vmaxq_f64(vmaxq_f64(with_nan, a), b);
+}
+inline float32x4_t zeros(float) { return vdupq_n_f32(0.0f); }
+inline float64x2_t zeros(double) { return vdupq_n_f64(0.0); }
+inline double largest(float32x4_t v) { return static_cast<double>(vmaxnmvq_f32(v)); }
+inline double largest(float64x2_t v) { return vmaxnmvq_f64(v); }
+inline bool any_nan(float32x4_t v) { return std::isnan(vmaxvq_f32(v)); }
+inline bool any_nan(float64x2_t v) { return std::isnan(vmaxvq_f64(v)); }
+template <typename T>
+bool load_measured(const T* __restrict__ in, float* __restrict__ out, uint64_t count, LaneStats& stats) {
+    constexpr uint64_t block = 32 / sizeof(T);
+    auto peak0 = zeros(T{}), peak1 = peak0, peak2 = peak0, peak3 = peak0;
+    auto nan0 = peak0, nan1 = peak0, nan2 = peak0, nan3 = peak0;
+    uint64_t i = 0;
+    for (; i + 4 * block <= count; i += 4 * block) {
+        load_block(in + i, out + i, peak0, nan0);
+        load_block(in + i + block, out + i + block, peak1, nan1);
+        load_block(in + i + 2 * block, out + i + 2 * block, peak2, nan2);
+        load_block(in + i + 3 * block, out + i + 3 * block, peak3, nan3);
+    }
+    double peak = std::max({largest(peak0), largest(peak1), largest(peak2), largest(peak3)});
+    bool has_nan = any_nan(nan0) || any_nan(nan1) || any_nan(nan2) || any_nan(nan3);
+    for (; i < count; ++i) {
+        const double magnitude = std::fabs(static_cast<double>(in[i]));
+        out[i] = static_cast<float>(in[i]);
+        if (std::isnan(magnitude)) has_nan = true;
+        else if (!(magnitude <= peak)) peak = magnitude;
+    }
+    if (!(peak < INFINITY)) return false;
+    stats = {peak, peak, has_nan, false};
+    return true;
+}
+#endif
+
 // Keeps the low 32 bits; false if some value needs more.
 template<class Wide, class Narrow>
 bool narrow_integers(const Wide* __restrict__ in, Narrow* __restrict__ out, uint64_t count) {
@@ -450,6 +501,9 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
                 const uint64_t count = end - begin;
                 const float* __restrict__ in = static_cast<const float*>(src) + begin;
                 float* __restrict__ out = static_cast<float*>(dst) + begin;
+#if defined(__ARM_NEON)
+                if (load_measured(in, out, count, lane_stats[lane])) return;
+#endif
                 uint64_t i = 0;
                 double lane_max_fin = 0.0;
                 double lane_max_mag = 0.0;
@@ -549,6 +603,9 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
                 const uint64_t count = end - begin;
                 const double* __restrict__ in = static_cast<const double*>(src) + begin;
                 float* __restrict__ out = static_cast<float*>(dst) + begin;
+#if defined(__ARM_NEON)
+                if (load_measured(in, out, count, lane_stats[lane])) return;
+#endif
                 uint64_t i = 0;
                 double lane_max_fin = 0.0;
                 double lane_max_mag = 0.0;
