@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #define SM_INLINE inline __attribute__((always_inline))
 #define SM_INLINE_LAMBDA __attribute__((always_inline))
@@ -104,6 +105,52 @@ struct DoublesViaFloat {
     static SM_INLINE Vec settle(Vec v) noexcept { return vcvt_f64_f32(vcvt_f32_f64(v)); }
     static SM_INLINE void put(double* p, Vec a, Vec b, Vec c, Vec d) noexcept {
         Doubles::put(p, settle(a), settle(b), settle(c), settle(d));
+    }
+};
+
+// ---- results known only to within a bound ---------------------------------------
+// The sinks above that round to float32, for values computed with fewer
+// operations than the reference takes. A kernel hands over `low`, at most the
+// value the reference's operations give, and `span` such that low + span is at
+// least that value. Rounding is monotonic: when both ends round to the same
+// float32, bit for bit, so does the reference's value. put() returns non-zero
+// bits where they do not; the kernel then redoes the block with the Exact sink.
+template<class Sink>
+concept Bounded = requires { typename Sink::Exact; };
+SM_INLINE uint32x4_t round_bounded(Vec a, Vec b, Vec span, float32x4_t& rounded) noexcept {
+    rounded = vcvt_high_f32_f64(vcvt_f32_f64(a), b);
+    const float32x4_t high = vcvt_high_f32_f64(vcvt_f32_f64(add(a, span)), add(b, span));
+    return veorq_u32(vreinterpretq_u32_f32(rounded), vreinterpretq_u32_f32(high));
+}
+template<class Sink>
+struct BoundedFloats {
+    using Exact = Sink;
+    using Type = float;
+    static SM_INLINE uint32x4_t put(float* p, Vec a, Vec b, Vec c, Vec d, Vec span) noexcept {
+        float32x4_t v, w;
+        const uint32x4_t doubt = vorrq_u32(round_bounded(a, b, span, v), round_bounded(c, d, span, w));
+        if constexpr (std::is_same_v<Sink, FloatsStreamed>) {
+            stream_pair(p, vreinterpretq_f64_f32(v), vreinterpretq_f64_f32(w));
+        } else {
+            vst1q_f32(p, v);
+            vst1q_f32(p + 4, w);
+        }
+        return doubt;
+    }
+};
+// Doubles, through float32 or for a later cast to it.
+template<class Sink>
+struct BoundedDoubles {
+    using Exact = Sink;
+    using Type = double;
+    static SM_INLINE uint32x4_t put(double* p, Vec a, Vec b, Vec c, Vec d, Vec span) noexcept {
+        float32x4_t v, w;
+        const uint32x4_t doubt = vorrq_u32(round_bounded(a, b, span, v), round_bounded(c, d, span, w));
+        if constexpr (std::is_same_v<Sink, DoublesViaFloat>)
+            Doubles::put(p, vcvt_f64_f32(vget_low_f32(v)), vcvt_high_f64_f32(v), vcvt_f64_f32(vget_low_f32(w)),
+                         vcvt_high_f64_f32(w));
+        else Doubles::put(p, a, b, c, d);
+        return doubt;
     }
 };
 } // namespace sm::detail::cpu

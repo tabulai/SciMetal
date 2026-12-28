@@ -8,7 +8,9 @@
 #include "core/cpu_neon.hpp"
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 
 namespace sm::detail::cpu {
@@ -193,6 +195,32 @@ void settle_row(double* values, size_t count) {
         for (; i + 2 <= count; i += 2) vst1q_f64(values + i, vcvtq_f64_u64(vcvtq_u64_f64(vld1q_f64(values + i))));
     }
     for (; i < count; ++i) values[i] = static_cast<double>(array::cast_double_ndimage<T>(values[i]));
+}
+
+// load_row<float>, and the largest magnitude among the values: infinity when
+// one is not finite.
+inline double load_floats_bounded(const void* src, double* dst, size_t count) noexcept {
+    const auto* in = static_cast<const float*>(src);
+    const uint32x4_t magnitude = vdupq_n_u32(0x7fffffffu);
+    uint32x4_t most = vdupq_n_u32(0), most2 = most;
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        const auto v = stream_load<float32x4_t>(in + i);
+        most = vmaxq_u32(most, vandq_u32(vreinterpretq_u32_f32(v.a), magnitude));
+        most2 = vmaxq_u32(most2, vandq_u32(vreinterpretq_u32_f32(v.b), magnitude));
+        put_doubles(dst + i, v.a);
+        put_doubles(dst + i + 4, v.b);
+    }
+    uint32_t bits = std::max(vmaxvq_u32(most), vmaxvq_u32(most2));
+    for (; i < count; ++i) {
+        uint32_t own;
+        std::memcpy(&own, in + i, sizeof(own));
+        bits = std::max(bits, own & 0x7fffffffu);
+        dst[i] = in[i];
+    }
+    float peak;
+    std::memcpy(&peak, &bits, sizeof(peak));
+    return bits >= 0x7f800000u ? std::numeric_limits<double>::infinity() : peak;
 }
 
 struct RowOps {

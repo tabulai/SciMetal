@@ -18,7 +18,12 @@ struct Taps {
     const double* weights = nullptr;
     size_t size = 0, half = 0, unfused = 0;
     Symmetry symmetry = Symmetry::none;
+    // For bounded sinks (cpu_neon.hpp), whose kernels fuse every pair, two
+    // operations instead of three: how far their sums and correlate_row's can
+    // be apart. Starting a sum at -slack makes it the lower end of the range.
+    double slack = 0;
 };
+SM_INLINE bool any(uint32x4_t doubt) noexcept { return vmaxvq_u32(doubt) != 0; }
 
 template<Symmetry S>
 SM_INLINE Vec pair(Vec low, Vec high) noexcept {
@@ -147,6 +152,8 @@ void two_rows(const Taps& taps, const double* const* rows, size_t first, void* t
         if (done < count) block.template operator()<4>(done);
     } else {
         constexpr size_t B = 4;
+        const size_t unfused = Bounded<Sink> ? 0 : taps.unfused;
+        const Vec below = vdupq_n_f64(-taps.slack), span = vdupq_n_f64(2 * taps.slack);
         for (size_t done = 0; done < count; done += 2 * B) {
             const size_t c = first + done;
             if constexpr (Refill) fresh->copy(c);
@@ -157,8 +164,8 @@ void two_rows(const Taps& taps, const double* const* rows, size_t first, void* t
             const double *x = rows[half] + c, *y = rows[half + 1] + c;
             Vec v = splat(w + half);
             for (size_t i = 0; i < B; ++i) {
-                s[i] = mul(load(x + 2 * i), v);
-                t[i] = mul(load(y + 2 * i), v);
+                s[i] = Bounded<Sink> ? fma<0>(below, load(x + 2 * i), v) : mul(load(x + 2 * i), v);
+                t[i] = Bounded<Sink> ? fma<0>(below, load(y + 2 * i), v) : mul(load(y + 2 * i), v);
             }
             Vec a[B], b[B], d[B], e[B];
             const double* const* low = rows;
@@ -192,7 +199,7 @@ void two_rows(const Taps& taps, const double* const* rows, size_t first, void* t
                 wk += 2;
             };
             size_t k = 0;
-            for (; k < taps.unfused; k += 2) two_distances.template operator()<false>();
+            for (; k < unfused; k += 2) two_distances.template operator()<false>();
             for (; k + 2 <= half; k += 2) two_distances.template operator()<true>();
             if (k < half) {
                 const double *p = low[1] + c, *q = high[0] + c;
@@ -202,8 +209,15 @@ void two_rows(const Taps& taps, const double* const* rows, size_t first, void* t
                     t[i] = fma<0>(t[i], pair<S>(load(p + 2 * i), b[i]), v);
                 }
             }
-            Sink::put(upper + done, s[0], s[1], s[2], s[3]);
-            Sink::put(lower + done, t[0], t[1], t[2], t[3]);
+            if constexpr (Bounded<Sink>) {
+                const uint32x4_t doubt = vorrq_u32(Sink::put(upper + done, s[0], s[1], s[2], s[3], span),
+                                                   Sink::put(lower + done, t[0], t[1], t[2], t[3], span));
+                if (any(doubt)) [[unlikely]]
+                    two_rows<S, typename Sink::Exact, false>(taps, rows, c, upper + done, lower + done, 2 * B, nullptr);
+            } else {
+                Sink::put(upper + done, s[0], s[1], s[2], s[3]);
+                Sink::put(lower + done, t[0], t[1], t[2], t[3]);
+            }
         }
     }
 }
@@ -264,10 +278,10 @@ SM_INLINE void four_taps(const double* x, const double* w, Vec* s) noexcept {
 }
 // B = 4 G vectors of outputs. The groups are written out: a loop over them
 // would keep the sums in memory.
-template<Symmetry S, size_t B>
+template<Symmetry S, size_t B, bool Fused>
 SM_INLINE void line_block(const Taps& taps, const double* x, Vec* s) noexcept {
     const double* w = taps.weights;
-    const size_t half = taps.half, size = taps.size;
+    const size_t half = taps.half, size = taps.size, unfused = Fused ? 0 : taps.unfused;
     if constexpr (S == Symmetry::none) {
         const double* p = x + size - 1;
         Vec v = splat(w + size - 1);
@@ -286,10 +300,11 @@ SM_INLINE void line_block(const Taps& taps, const double* x, Vec* s) noexcept {
     } else {
         const double* p = x + half;
         Vec v = splat(w + half);
-        for (size_t i = 0; i < B; ++i) s[i] = mul(load(p + 2 * i), v);
+        const Vec below = vdupq_n_f64(-taps.slack);
+        for (size_t i = 0; i < B; ++i) s[i] = Fused ? fma<0>(below, load(p + 2 * i), v) : mul(load(p + 2 * i), v);
         const double *a = x, *b = x + 2 * half;
         size_t k = 0;
-        for (; k < taps.unfused; k += 2, a += 2, b -= 2) {
+        for (; k < unfused; k += 2, a += 2, b -= 2) {
             v = load(w + k);
             for (size_t i = 0; i < B; ++i)
                 s[i] = step<false, 0>(s[i], pair<S>(load(a + 2 * i), load(b + 2 * i)), v);
@@ -306,15 +321,33 @@ SM_INLINE void line_block(const Taps& taps, const double* x, Vec* s) noexcept {
         }
     }
 }
+// Source memory a kernel fetches on the way, a line at a time, for the rows
+// read next: `step` bytes per output from `from` on. Fetched all at once
+// between the kernels, the lines would keep each other waiting. The address
+// must be a valid one: a prefetch from an unmapped page costs a page walk.
+struct Ahead {
+    const uint8_t* from;
+    size_t step;
+    static Ahead none(const void* valid) noexcept { return {static_cast<const uint8_t*>(valid), 0}; }
+};
 template<Symmetry S, class Sink>
-void line(const Taps& taps, const double* x, void* target, size_t count) noexcept {
+void line(const Taps& taps, const double* x, void* target, size_t count, Ahead ahead) noexcept {
     auto* out = static_cast<typename Sink::Type*>(target);
     size_t c = 0;
+    const Vec span = vdupq_n_f64(2 * taps.slack);
     const auto blocks = [&]<size_t B>() SM_INLINE_LAMBDA {
         for (; c + 2 * B <= count; c += 2 * B) {
+            __builtin_prefetch(ahead.from + c * ahead.step, 0, 2);
+            if constexpr (B > 8) __builtin_prefetch(ahead.from + (c + 16) * ahead.step, 0, 2);
             Vec s[B];
-            line_block<S, B>(taps, x + c, s);
-            for (size_t i = 0; i < B; i += 4) Sink::put(out + c + 2 * i, s[i], s[i + 1], s[i + 2], s[i + 3]);
+            line_block<S, B, Bounded<Sink>>(taps, x + c, s);
+            if constexpr (Bounded<Sink>) {
+                uint32x4_t doubt = Sink::put(out + c, s[0], s[1], s[2], s[3], span);
+                if constexpr (B > 4) doubt = vorrq_u32(doubt, Sink::put(out + c + 8, s[4], s[5], s[6], s[7], span));
+                if (any(doubt)) [[unlikely]] line<S, typename Sink::Exact>(taps, x + c, out + c, 2 * B, Ahead::none(x));
+            } else {
+                for (size_t i = 0; i < B; i += 4) Sink::put(out + c + 2 * i, s[i], s[i + 1], s[i + 2], s[i + 3]);
+            }
         }
     };
     if constexpr (S == Symmetry::none) blocks.template operator()<16>();
