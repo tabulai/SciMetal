@@ -314,7 +314,7 @@ def test_ndimage_flt_max_rounding_guard(gpu, single_sums):
     np.testing.assert_array_equal(got_cval_gpu, sn.uniform_filter(small_unit, 10, mode="constant", cval=flt_max))
 
 
-def test_refined_precision_guard_rails(gpu):
+def test_refined_precision_guard_rails(gpu, single_sums):
     normal = np.ones((2048, 2048), dtype=np.float64)
     over = _make_1e39_array((2048, 2048), seed=7)
     two_e38 = np.full((2048, 2048), 2e38, dtype=np.float64)
