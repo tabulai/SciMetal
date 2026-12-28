@@ -475,6 +475,8 @@ bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* o
     grid.columns = st.columns;
     grid.sections = spec.out_shape.elements / grid.rows / static_cast<uint64_t>(st.columns);
     grid.tiles = st.tiles.size();
+    grid.operations = taps;
+    grid.neighbours = st.entries > st.groups.size();
     cpu::Schedule schedule(grid, lanes);
     parallel::run_lanes(lanes, [&](unsigned) {
         if (enter_lane) enter_lane();

@@ -675,7 +675,8 @@ void run_across(const Stage& st, unsigned lanes) {
 bool across_pass(const Pass& pass) noexcept { return pass.inner == 1; }
 bool covers(const Pass& pass) noexcept {
     if (pass.kind != SM_NDIMAGE_UNIFORM || !pass.size || !pass.length || !pass.outer || !pass.inner) return false;
-    if (!across_pass(pass)) return pass.inner >= 8 && pass.size <= (uint64_t{1} << 16);
+    // Opening the window should be a small part of a strip.
+    if (!across_pass(pass)) return pass.inner >= 8 && pass.length >= 64 && pass.size <= pass.length / 4;
     return pass.length >= 8 && pass.size <= pass.length;
 }
 
@@ -721,7 +722,10 @@ bool plan(Stage& st, const Pass& first, const Pass* second, unsigned lanes) {
         st.columns = static_cast<int64_t>(down->inner);
     }
     if (!across) {
-        const int64_t width = tune("LF_UNI_TILE", 256);
+        // Two strips or more per lane, if they do not get too narrow.
+        const int64_t all = static_cast<int64_t>(std::min<uint64_t>(st.sections, 1u << 20)) * st.columns;
+        const int64_t width = std::clamp<int64_t>(up(all / (2 * int64_t{lanes}), static_cast<int64_t>(block_columns)), 64, tune("LF_UNI_TILE", 256));
+        if (all < width * int64_t{lanes}) return false;
         for (int64_t begin = 0; begin < st.columns;) {
             Strip strip;
             strip.out0 = strip.in0 = begin;
@@ -736,6 +740,7 @@ bool plan(Stage& st, const Pass& first, const Pass* second, unsigned lanes) {
     if (!down) {
         st.rows = static_cast<int64_t>(across->outer);
         st.columns = st.across.length;
+        if (st.rows < 2 * static_cast<int64_t>(block_rows) * int64_t{lanes}) return false;
         return cut_across(st, (st.columns + most_columns - 1) / most_columns);
     }
     if (st.across.length != st.columns) return false;

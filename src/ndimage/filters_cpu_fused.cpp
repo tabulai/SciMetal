@@ -35,7 +35,7 @@ using cpu::tune;
 // ---- kernels by weights and destination -------------------------------------
 using OneRow = void (*)(const Taps&, const double* const*, size_t, void*, size_t) noexcept;
 using TwoRows = void (*)(const Taps&, const double* const*, size_t, void*, void*, size_t, const Fresh*) noexcept;
-using Line = void (*)(const Taps&, const double*, void*, size_t, Ahead) noexcept;
+using Line = void (*)(const Taps&, const double*, void*, size_t, Along) noexcept;
 struct Kernels {
     OneRow one = nullptr;
     TwoRows two = nullptr;        // over a full window
@@ -122,6 +122,7 @@ Taps bounded_taps(const Axis& axis, double peak) noexcept {
     return taps;
 }
 
+constexpr size_t most_chains = 8;  // in one trip
 struct Chain {
     Axis down, across;
     bool has_down = false, has_across = false, across_first = false;
@@ -143,6 +144,7 @@ struct Stage {
     bool doubles_in = false;
     // Reach of the across passes over the tile's columns: all, and those applied to source rows.
     int64_t before = 0, after = 0, before_lines = 0;
+    std::vector<int64_t> left_of_rows, right_of_rows;  // the columns that repeat there, from the row outwards; -1: the constant
     bool lockstep = false;  // every chain goes down then across with the same reach
     bool bounded = false;   // a kernel may be bounded: rows are read with their largest magnitude
     const Axis* down = nullptr;    // any chain's: they agree
@@ -166,7 +168,7 @@ public:
         const uint64_t offset = st_.layout.offset(section);
         source_ = st_.source + offset * st_.in.size;
         target_ = st_.target + offset * st_.out.size;
-        if (!st_.down) across_only(y0, y1);
+        if (!st_.down) across_only(y0, y1, k0, k1);
         else if (st_.chains.size() == 1 && (!st_.across || st_.chains[0].across_first)) ring_then_down(y0, y1, k0, k1);
         else down_then_across(y0, y1, k0, k1);
     }
@@ -174,7 +176,7 @@ public:
 private:
     void down_then_across(int64_t y0, int64_t y1, size_t k0, size_t k1);
     void ring_then_down(int64_t y0, int64_t y1, size_t k0, size_t k1);
-    void across_only(int64_t y0, int64_t y1);
+    void across_only(int64_t y0, int64_t y1, size_t k0, size_t k1);
 
     const uint8_t* source_row(int64_t y) const noexcept {
         return source_ + static_cast<uint64_t>(y) * st_.layout.stride * st_.in.size;
@@ -192,7 +194,7 @@ private:
     double across_row(const Chain&, const uint8_t* row, int64_t from, int64_t to, double* values);
     // `peak` bounds the magnitude of what the kernels read.
     void last_line(const Chain&, const double* x, uint8_t* out, int64_t count, size_t chain, size_t row, double peak,
-                   Ahead);
+                   Along);
     void last_down(const Chain&, size_t first, uint8_t* const* out, size_t n, int64_t count, size_t chain,
                    const Fresh*, double peak);
     void finish(uint8_t* out, int64_t count, size_t row);
@@ -280,21 +282,22 @@ Lane::Lane(const Stage& stage)
 double Lane::load_columns(const uint8_t* row, int64_t from, int64_t to, double* values) const {
     const int64_t columns = st_.layout.columns;
     const size_t width = st_.in.size;
+    const int64_t begin = std::max<int64_t>(from, 0), end = std::max(begin, std::min(to, columns));
     double peak = 0;
-    const auto outside = [&](int64_t position) {
-        const int64_t source = extend(position, columns, st_.across->pass->mode);
-        if (source < 0) *values = st_.across->pass->cval;
-        else st_.in.load(row + static_cast<size_t>(source) * width, values, 1);
-        peak = std::max(peak, magnitude(*values++));
+    if (begin < end)
+        peak = load_inside(row + static_cast<size_t>(begin) * width, values + (begin - from), static_cast<size_t>(end - begin));
+    const auto outside = [&](int64_t position, int64_t source) {
+        double& value = values[position - from];
+        if (source >= begin && source < end) {
+            value = values[source - from];
+            return;
+        }
+        if (source < 0) value = st_.across->pass->cval;
+        else st_.in.load(row + static_cast<size_t>(source) * width, &value, 1);
+        peak = std::max(peak, magnitude(value));
     };
-    for (; from < std::min<int64_t>(to, 0); ++from) outside(from);
-    const int64_t inside = std::min(to, columns);
-    if (from < inside) {
-        peak = std::max(peak, load_inside(row + static_cast<size_t>(from) * width, values, static_cast<size_t>(inside - from)));
-        values += inside - from;
-        from = inside;
-    }
-    for (; from < to; ++from) outside(from);
+    for (int64_t p = from; p < std::min<int64_t>(to, 0); ++p) outside(p, st_.left_of_rows[static_cast<size_t>(-1 - p)]);
+    for (int64_t p = std::max(from, columns); p < to; ++p) outside(p, st_.right_of_rows[static_cast<size_t>(p - columns)]);
     return st_.bounded ? peak : 0;
 }
 
@@ -309,7 +312,7 @@ double Lane::across_row(const Chain& chain, const uint8_t* row, int64_t from, in
         x = reinterpret_cast<const double*>(row) + (from - across.before);
     else peak = load_columns(row, from - across.before, to + across.after, line_);
     const Taps taps = bounded_taps(across, peak);
-    (taps.slack > 0 ? chain.middle.line_bounded : chain.middle.line)(taps, x, values, count, Ahead::none(x));
+    (taps.slack > 0 ? chain.middle.line_bounded : chain.middle.line)(taps, x, values, count, Along::nothing(x));
     if (st_.out.settle) st_.out.settle(values, count);
     return across.norm * peak;
 }
@@ -317,18 +320,18 @@ double Lane::across_row(const Chain& chain, const uint8_t* row, int64_t from, in
 // Outputs [0, count) of a chain's last pass along a row: x[0] is tap 0 of output 0.
 // Up to 7 doubles past the last tap are read when count is not a multiple of 8.
 void Lane::last_line(const Chain& chain, const double* x, uint8_t* out, int64_t count, size_t index, size_t row,
-                     double peak, Ahead ahead) {
+                     double peak, Along along) {
     const Taps taps = bounded_taps(chain.across, peak);
     const Line line = taps.slack > 0 ? chain.last.line_bounded : chain.last.line;
     if (!st_.direct) {
-        line(taps, x, values(index, row), static_cast<size_t>(up8(count)), ahead);
+        line(taps, x, values(index, row), static_cast<size_t>(up8(count)), along);
         return;
     }
     const int64_t whole = count & ~int64_t{7};
-    if (whole) line(taps, x, out, static_cast<size_t>(whole), ahead);
+    if (whole) line(taps, x, out, static_cast<size_t>(whole), along);
     if (whole < count) {
         alignas(16) double tail[8];
-        line(taps, x + whole, tail, 8, Ahead::none(x));
+        line(taps, x + whole, tail, 8, Along::nothing(x));
         std::memcpy(out + static_cast<size_t>(whole) * st_.out.size, tail,
                     static_cast<size_t>(count - whole) * st_.out.size);
     }
@@ -369,7 +372,7 @@ void Lane::finish(uint8_t* out, int64_t count, size_t row) {
         st_.out.store(values(0, row), out, n);
         return;
     }
-    const double* sources[8];
+    const double* sources[most_chains];
     for (size_t c = 0; c < chains; ++c) sources[c] = values(c, row);
     if (st_.out_dtype == SM_FLOAT64)
         rows::combine_rows<double>(st_.combine.data(), sources, chains, reinterpret_cast<double*>(out), n, st_.stream);
@@ -429,7 +432,7 @@ void Lane::down_then_across(int64_t y0, int64_t y1, size_t k0, size_t k1) {
                 if (!chain.has_down) {
                     for (size_t row = 0; row < n; ++row) {
                         const double* x = window()[static_cast<size_t>(down.before) + row] + (o0 - across.before - lo);
-                        last_line(chain, x, out[row], o1 - o0, c, row, ring_peak, Ahead::none(x));
+                        last_line(chain, x, out[row], o1 - o0, c, row, ring_peak, Along::nothing(x));
                     }
                     continue;
                 }
@@ -477,7 +480,7 @@ void Lane::down_then_across(int64_t y0, int64_t y1, size_t k0, size_t k1) {
                                       across.pass->cval);
                     }
                     if (k + 1 < k1) std::memcpy(carry[row], values + (p1 - chain.keep - base), kept);
-                    last_line(chain, values, out[row], o1 - o0, c, row, peak, Ahead::none(values));
+                    last_line(chain, values, out[row], o1 - o0, c, row, peak, Along::nothing(values));
                 }
             }
             for (size_t row = 0; row < n; ++row) finish(out[row], o1 - o0, row);
@@ -518,20 +521,41 @@ void Lane::ring_then_down(int64_t y0, int64_t y1, size_t k0, size_t k1) {
     }
 }
 
-// A row goes through a buffer a segment at a time: the copy uses streaming
+// A row goes through a buffer, a segment at a time: the copy uses streaming
 // loads (cpu_neon.hpp), which the kernel's many reads of a value cannot.
-void Lane::across_only(int64_t y0, int64_t y1) {
+void Lane::across_only(int64_t y0, int64_t y1, size_t k0, size_t k1) {
     const Chain& chain = st_.chains[0];
-    const int64_t before = chain.across.before, after = chain.across.after;
+    const int64_t before = chain.across.before, after = chain.across.after, columns = st_.layout.columns;
+    double* const slot = line_ + before + after;
     for (int64_t y = y0; y < y1; ++y) {
-        for (size_t k = 0; k + 1 < st_.cuts.size(); ++k) {
-            const int64_t from = st_.cuts[k], to = st_.cuts[k + 1];
-            uint8_t* out = target_at(y, from);
-            const double peak = load_columns(source_row(y), from - before, to + after, line_);
+        const uint8_t* row = source_row(y);
+        for (size_t k = k0; k < k1; ++k) {
+            int64_t from = st_.cuts[k];
+            const int64_t to = st_.cuts[k + 1];
+            Along along = Along::nothing(line_);
             // Some way ahead of the next segment, which is the next row's when this one is whole.
-            Ahead ahead = Ahead::none(line_);
-            if (y + 2 < st_.layout.rows) ahead = {source_row(y) + static_cast<size_t>(to + 64) * st_.in.size, st_.in.size};
-            last_line(chain, line_, out, to - from, 0, 0, peak, ahead);
+            if (y + 2 < st_.layout.rows) {
+                along.ahead = row + static_cast<size_t>(to + 64) * st_.in.size;
+                along.step = st_.in.size;
+            }
+            const double* x = line_;
+            // Outputs for which the kernel copies doubles itself.
+            int64_t copied = 0;
+            if (st_.doubles_in && st_.direct && to - from >= 256) copied = (std::min(to, columns - after) - from) & ~int64_t{31};
+            if (copied > 0) {
+                load_columns(row, from - before, from + after, line_);
+                along.source = reinterpret_cast<const double*>(row) + from + after;
+                along.slot = slot;
+                last_line(chain, line_, target_at(y, from), copied, 0, 0, 0, along);
+                along.source = nullptr;
+                along.ahead += static_cast<size_t>(copied) * along.step;
+                load_columns(row, from + after + copied, to + after, slot + copied);
+                x += copied;
+                from += copied;
+            }
+            uint8_t* out = target_at(y, from);
+            const double peak = copied > 0 ? 0 : load_columns(row, from - before, to + after, line_);
+            last_line(chain, x, out, to - from, 0, 0, peak, along);
             finish(out, to - from, 0);
         }
     }
@@ -549,10 +573,11 @@ bool covers(const Pass& pass) noexcept {
     return pass.kind == SM_NDIMAGE_CORRELATE && pass.size && pass.size <= max_taps && pass.length && pass.outer &&
            pass.inner && (across_pass(pass) ? pass.length : pass.inner) >= min_columns;
 }
-// Two passes one trip can do: one along the rows and one down the columns.
+// Two passes one trip can do: one along the rows and one down the columns. With
+// the rows first every block repeats that pass for the rows around its own.
 bool pairs(const Pass& first, const Pass& second) noexcept {
     if (across_pass(first) == across_pass(second)) return false;
-    return across_pass(first) || second.size - 1 <= second.length;
+    return across_pass(first) ? second.size <= 9 : second.size - 1 <= second.length;
 }
 
 uint64_t operations(const Chain& chain) {
@@ -631,6 +656,8 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
         layout.stride = static_cast<uint64_t>(layout.columns);
         layout.sections = 1;
     }
+    for (int64_t p = 0; p < st.before; ++p) st.left_of_rows.push_back(extend(-1 - p, layout.columns, st.across->pass->mode));
+    for (int64_t p = 0; p < st.after; ++p) st.right_of_rows.push_back(extend(layout.columns + p, layout.columns, st.across->pass->mode));
     st.lockstep = true;
     int64_t keep = 1;
     for (Chain& chain : st.chains) {
@@ -678,6 +705,8 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
     grid.tiles = st.cuts.size() - 1;
     grid.columns = layout.columns;
     grid.overlap = overlap ? keep : 0;
+    grid.operations = 2 * work_per_element;
+    grid.neighbours = st.down != nullptr;
     cpu::Schedule schedule(grid, lanes);
     parallel::run_lanes(lanes, [&](unsigned) {
         Lane lane(st);
@@ -719,37 +748,85 @@ void run_fused(const array::Shape& shape, const std::vector<Pass>& passes, uint3
     }
 }
 
-bool run_fused_chains(const array::Shape& shape, const std::vector<std::vector<Pass>>& chains,
-                      const std::vector<Combine>& combine, uint32_t in_dtype, uint32_t out_dtype, const void* input,
-                      void* output) {
-    if (!shape.elements || chains.size() < 2 || chains.size() > 8 || tune("LF_OFF", 0)) return false;
+namespace {
+// The first pass of a chain's last trip.
+size_t last_trip(const std::vector<Pass>& passes) {
+    size_t last = 0;
+    for (size_t i = 0; i < passes.size();) {
+        last = i;
+        i += i + 1 < passes.size() && pairs(passes[i], passes[i + 1]) ? 2 : 1;
+    }
+    return last;
+}
+bool same_line(const Pass& a, const Pass& b) {
+    return a.mode == b.mode && a.length == b.length && a.inner == b.inner && a.outer == b.outer &&
+           std::memcmp(&a.cval, &b.cval, sizeof(double)) == 0;
+}
+bool same_pass(const Pass& a, const Pass& b) {
+    return same_line(a, b) && a.size == b.size && a.before == b.before && a.symmetry == b.symmetry &&
+           std::memcmp(a.weights, b.weights, static_cast<size_t>(a.size) * sizeof(double)) == 0;
+}
+// Whether one trip can do the last passes of all these chains: they read the
+// same rows, in windows that differ at most along the row.
+bool one_trip(const std::vector<std::vector<Pass>>& tails) {
     const Pass *down = nullptr, *across = nullptr;
-    for (const auto& chain : chains) {
-        if (chain.empty() || chain.size() > 2) return false;
-        for (const Pass& pass : chain)
-            if (!covers(pass)) return false;
-        if (chain.size() == 2 && (across_pass(chain[0]) || !pairs(chain[0], chain[1]))) return false;
-        for (const Pass& pass : chain) {
+    for (const auto& tail : tails) {
+        if (tail.size() == 2 && across_pass(tail[0])) return false;
+        for (const Pass& pass : tail) {
             const Pass*& seen = across_pass(pass) ? across : down;
             if (!seen) seen = &pass;
-            if (pass.mode != seen->mode || pass.length != seen->length || pass.inner != seen->inner ||
-                std::memcmp(&pass.cval, &seen->cval, sizeof(double)) != 0)
-                return false;
+            if (!same_line(pass, *seen)) return false;
             if (!across_pass(pass) && (pass.size != seen->size || pass.before != seen->before)) return false;
         }
     }
-    if (!down) return false;
-    if (across && down->inner % across->length != 0) return false;
-    std::vector<Chain> converted;
-    for (const auto& chain : chains) converted.push_back(chain_of(chain.data(), chain.size()));
-    run_stage(shape, std::move(converted), combine, in_dtype, out_dtype, input, output);
+    return down && (!across || down->inner % across->length == 0);
+}
+} // namespace
+
+bool run_fused_composite(const array::Shape& shape, const std::vector<std::vector<Pass>>& chains,
+                         const std::vector<Combine>& combine, uint32_t in_dtype, uint32_t out_dtype, const void* input,
+                         void* output, const std::function<void*(size_t)>& scratch) {
+    if (!shape.elements || chains.empty() || tune("LF_OFF", 0)) return false;
+    for (const auto& chain : chains)
+        if (chain.empty() || !std::all_of(chain.begin(), chain.end(), covers)) return false;
+    for (size_t k = 0; k < chains.size();) {
+        // Chains with the same passes up to their last trip, which they make together.
+        const size_t shared = last_trip(chains[k]);
+        std::vector<std::vector<Pass>> tails;
+        for (size_t c = k; c < chains.size() && tails.size() < most_chains; ++c) {
+            const auto& chain = chains[c];
+            if (last_trip(chain) != shared || !std::equal(chain.begin(), chain.begin() + static_cast<ptrdiff_t>(shared), chains[k].begin(), same_pass))
+                break;
+            tails.emplace_back(chain.begin() + static_cast<ptrdiff_t>(shared), chain.end());
+            if (tails.size() > 1 && !one_trip(tails)) {
+                tails.pop_back();
+                break;
+            }
+        }
+        const void* source = input;
+        uint32_t dtype = in_dtype;
+        if (shared) {
+            const std::vector<Pass> passes(chains[k].begin(), chains[k].begin() + static_cast<ptrdiff_t>(shared));
+            void* between = scratch(0);
+            run_fused(shape, passes, in_dtype, out_dtype, input, between,
+                      fused_stages(shape, passes) > 1 ? scratch(1) : nullptr);
+            source = between;
+            dtype = out_dtype;
+        }
+        std::vector<Chain> converted;
+        for (const auto& tail : tails) converted.push_back(chain_of(tail.data(), tail.size()));
+        const auto first = combine.begin() + static_cast<ptrdiff_t>(k);
+        run_stage(shape, std::move(converted), {first, first + static_cast<ptrdiff_t>(tails.size())}, dtype, out_dtype,
+                  source, output);
+        k += tails.size();
+    }
     return true;
 }
 #else
 size_t fused_stages(const array::Shape&, const std::vector<Pass>&) { return 0; }
 void run_fused(const array::Shape&, const std::vector<Pass>&, uint32_t, uint32_t, const void*, void*, void*) {}
-bool run_fused_chains(const array::Shape&, const std::vector<std::vector<Pass>>&, const std::vector<Combine>&, uint32_t,
-                      uint32_t, const void*, void*) {
+bool run_fused_composite(const array::Shape&, const std::vector<std::vector<Pass>>&, const std::vector<Combine>&,
+                         uint32_t, uint32_t, const void*, void*, const std::function<void*(size_t)>&) {
     return false;
 }
 #endif

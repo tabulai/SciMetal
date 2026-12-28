@@ -69,11 +69,13 @@ struct Grid {
     size_t tiles = 1;                 // tiles of columns
     int64_t columns = 0;              // elements per row
     int64_t overlap = 0;              // columns a block that starts inside a row computes again
+    uint64_t operations = 1;          // per element, for blocks that are worth a lane's while
+    bool neighbours = true;           // blocks read the rows around their own
 };
 // Every block reads the rows around it once more, so blocks should have many
-// rows. An image of very wide rows is cut between tiles only. Otherwise lanes
-// take runs of whole rows that shrink with what is left, and the last few per
-// cent go in pieces: few rows by some of the tiles.
+// rows: lanes take runs of whole rows that shrink with what is left, and the
+// last few per cent go in pieces, few rows by some of the tiles. Where rows are
+// few but long everything goes in such pieces.
 class Schedule {
 public:
     struct Block {
@@ -90,8 +92,11 @@ private:
     const Grid grid_;
     const uint64_t total_;
     const unsigned lanes_;
-    const int guide_ = tune("LF_GUIDE", 105);
-    uint64_t least_ = 0, piece_rows_ = 0, split_ = 1, runs_end_ = 0, pieces_ = 0;
+    uint64_t least_ = 0;                     // rows of a run
+    uint64_t runs_end_ = 0;                  // the row at which pieces begin
+    uint64_t piece_rows_ = 1, split_ = 1;    // pieces: rows, and parts of a row
+    uint64_t groups_ = 0;                    // of piece_rows_ in a section, when all goes in pieces
+    uint64_t pieces_ = 0;
     std::atomic<uint64_t> next_row_{0}, next_piece_{0};
 };
 

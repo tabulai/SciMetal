@@ -12,8 +12,8 @@
 namespace sm::detail::ndimage::kernels {
 using namespace sm::detail::cpu;
 
-// A correlation as the kernels take it. The first `unfused` pairs (an even
-// number) multiply and add in two roundings, the others fuse (see correlate_row).
+// A correlation as the kernels take it. The first `unfused` pairs (a multiple
+// of eight) multiply and add in two roundings, the others fuse (see correlate_row).
 struct Taps {
     const double* weights = nullptr;
     size_t size = 0, half = 0, unfused = 0;
@@ -224,14 +224,15 @@ void two_rows(const Taps& taps, const double* const* rows, size_t first, void* t
 
 // A pass along a line: x[c + j] is tap j of output c. `count` is a multiple of 8.
 //
-// Fused steps take two loads and two operations per vector, more loads than
-// the core has pipes for. Neighbouring outputs read the same vectors two taps
-// apart, so four outputs (vectors) are taken through four taps at a time.
-template<Symmetry S>
+// A pair takes two loads and two or three operations per vector, about as many
+// loads as the core has pipes for, or more. Neighbouring outputs read the same
+// vectors two taps apart, so four outputs (vectors) are taken through four taps
+// at a time.
+template<Symmetry S, bool Fused>
 SM_INLINE void four_distances(const double* a, const double* b, const double* w, Vec* s) noexcept {
     // Output i at distance j pairs a[j + 2i] with b[2i - j].
     const auto put = [&]<int Lane>(size_t i, Vec low, Vec high, Vec weights) SM_INLINE_LAMBDA {
-        s[i] = fma<Lane>(s[i], pair<S>(low, high), weights);
+        s[i] = step<Fused, Lane>(s[i], pair<S>(low, high), weights);
     };
     const Vec v = load(w), u = load(w + 2);
     const Vec a0 = load(a), a2 = load(a + 2), a4 = load(a + 4), a6 = load(a + 6);
@@ -304,16 +305,13 @@ SM_INLINE void line_block(const Taps& taps, const double* x, Vec* s) noexcept {
         for (size_t i = 0; i < B; ++i) s[i] = Fused ? fma<0>(below, load(p + 2 * i), v) : mul(load(p + 2 * i), v);
         const double *a = x, *b = x + 2 * half;
         size_t k = 0;
-        for (; k < unfused; k += 2, a += 2, b -= 2) {
-            v = load(w + k);
-            for (size_t i = 0; i < B; ++i)
-                s[i] = step<false, 0>(s[i], pair<S>(load(a + 2 * i), load(b + 2 * i)), v);
-            for (size_t i = 0; i < B; ++i)
-                s[i] = step<false, 1>(s[i], pair<S>(load(a + 1 + 2 * i), load(b - 1 + 2 * i)), v);
+        for (; k < unfused; k += 4, a += 4, b -= 4) {
+            four_distances<S, false>(a, b, w + k, s);
+            if constexpr (B > 4) four_distances<S, false>(a + 8, b + 8, w + k, s + 4);
         }
         for (; k + 4 <= half; k += 4, a += 4, b -= 4) {
-            four_distances<S>(a, b, w + k, s);
-            if constexpr (B > 4) four_distances<S>(a + 8, b + 8, w + k, s + 4);
+            four_distances<S, true>(a, b, w + k, s);
+            if constexpr (B > 4) four_distances<S, true>(a + 8, b + 8, w + k, s + 4);
         }
         for (; k < half; ++k, ++a, --b) {
             v = splat(w + k);
@@ -321,30 +319,44 @@ SM_INLINE void line_block(const Taps& taps, const double* x, Vec* s) noexcept {
         }
     }
 }
-// Source memory a kernel fetches on the way, a line at a time, for the rows
-// read next: `step` bytes per output from `from` on. Fetched all at once
-// between the kernels, the lines would keep each other waiting. The address
-// must be a valid one: a prefetch from an unmapped page costs a page walk.
-struct Ahead {
-    const uint8_t* from;
-    size_t step;
-    static Ahead none(const void* valid) noexcept { return {static_cast<const uint8_t*>(valid), 0}; }
+// What the row kernel does to memory on the way, a block at a time, hidden
+// behind the arithmetic. Done for a whole row at once, the lines would keep each
+// other waiting.
+struct Along {
+    // Values that enter the window: value c goes from source + c to slot + c
+    // before output c is computed. Null when all are in place.
+    const double* source = nullptr;
+    double* slot = nullptr;
+    // Memory to fetch for the rows read next, `step` bytes per output. It must
+    // be mapped: a prefetch from an unmapped page costs a page walk.
+    const uint8_t* ahead = nullptr;
+    size_t step = 0;
+
+    static Along nothing(const void* mapped) noexcept { return {nullptr, nullptr, static_cast<const uint8_t*>(mapped), 0}; }
+    template<size_t Count>
+    SM_INLINE void block(size_t c) const noexcept {
+        for (size_t i = 0; i < Count; i += 16) __builtin_prefetch(ahead + (c + i) * step, 0, 2);
+        if (!source) return;
+        for (size_t i = 0; i < Count; i += 8) {
+            const auto v = stream_load<Vec>(source + c + i), u = stream_load<Vec>(source + c + i + 4);
+            Doubles::put(slot + c + i, v.a, v.b, u.a, u.b);
+        }
+    }
 };
 template<Symmetry S, class Sink>
-void line(const Taps& taps, const double* x, void* target, size_t count, Ahead ahead) noexcept {
+void line(const Taps& taps, const double* x, void* target, size_t count, Along along) noexcept {
     auto* out = static_cast<typename Sink::Type*>(target);
     size_t c = 0;
     const Vec span = vdupq_n_f64(2 * taps.slack);
     const auto blocks = [&]<size_t B>() SM_INLINE_LAMBDA {
         for (; c + 2 * B <= count; c += 2 * B) {
-            __builtin_prefetch(ahead.from + c * ahead.step, 0, 2);
-            if constexpr (B > 8) __builtin_prefetch(ahead.from + (c + 16) * ahead.step, 0, 2);
+            along.block<2 * B>(c);
             Vec s[B];
             line_block<S, B, Bounded<Sink>>(taps, x + c, s);
             if constexpr (Bounded<Sink>) {
                 uint32x4_t doubt = Sink::put(out + c, s[0], s[1], s[2], s[3], span);
                 if constexpr (B > 4) doubt = vorrq_u32(doubt, Sink::put(out + c + 8, s[4], s[5], s[6], s[7], span));
-                if (any(doubt)) [[unlikely]] line<S, typename Sink::Exact>(taps, x + c, out + c, 2 * B, Ahead::none(x));
+                if (any(doubt)) [[unlikely]] line<S, typename Sink::Exact>(taps, x + c, out + c, 2 * B, Along::nothing(x));
             } else {
                 for (size_t i = 0; i < B; i += 4) Sink::put(out + c + 2 * i, s[i], s[i + 1], s[i + 2], s[i + 3]);
             }

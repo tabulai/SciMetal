@@ -1824,8 +1824,13 @@ BufferPtr run_cpu_composite(sm_context* context, const CompositePlan& plan, cons
     if (plan.combine_op != SM_NDIMAGE_COMBINE_MORPH_LAPLACE) {
         std::vector<Combine> combine;
         for (size_t k = 0; k < plan.chains.size(); ++k) combine.push_back(static_cast<Combine>(combine_of(k)));
-        if (run_fused_chains(plan.shape, plan.chains, combine, plan.in_dtype, plan.out_dtype, input,
-                             mutable_data(result.get())))
+        BufferPtr between[2];
+        const auto scratch = [&](size_t i) {
+            if (!between[i]) between[i] = array::allocate(context, out_bytes);
+            return mutable_data(between[i].get());
+        };
+        if (run_fused_composite(plan.shape, plan.chains, combine, plan.in_dtype, plan.out_dtype, input,
+                                mutable_data(result.get()), scratch))
             return result;
     }
 
