@@ -191,8 +191,9 @@ run `cmake --preset metal -U SM_FAMILIES` before rebuilding to pick up
 - **`refined`**: single-precision compute plus a double-precision correction where one
   exists; otherwise behaves as `fast`.
 - **`strict`** keeps double-precision work on the CPU. `signal.convolve2d` and
-  `signal.correlate2d` can use the native CPU engine for matching `float32` or `float64`
-  NumPy inputs. SciMetal recognizes the FIR binaries from
+  `signal.correlate2d` can use the native CPU engine for real NumPy inputs with a
+  `float32` or `float64` result, integer images with a floating-point kernel
+  included. SciMetal recognizes the FIR binaries from
   all 12 official SciPy 1.18.1 macOS arm64 wheels, including free-threaded
   CPython builds. SciMetal requires macOS 15 or later.
   Unverified builds, unsupported arguments, nondefault floating-point settings,

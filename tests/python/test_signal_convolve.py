@@ -250,14 +250,38 @@ def test_strict_2d_falls_back_for_unknown_scipy_fir(monkeypatch, tmp_path, exten
     assert got.tobytes() == getattr(ss, name)(image, kernel, mode="same").tobytes()
 
 
-def test_strict_correlate2d_falls_back_for_mixed_real_dtypes():
-    image = rand_arr((37, 31), np.float32, seed=112)
-    kernel = rand_arr((4, 6), np.float64, seed=24)
+@pytest.mark.parametrize("name", ["convolve2d", "correlate2d"])
+def test_strict_native_2d_mixed_real_dtypes(name):
+    """SciPy converts both inputs to their common dtype: any real pair with a float32 or float64 result is native."""
+    rng = np.random.default_rng(112)
+    dtypes = np.dtypes.BoolDType(), *(np.dtype(c) for c in "bBhHiIlLfd")
+    for i, first in enumerate(dtypes):
+        for j, second in enumerate(dtypes):
+            if first == second:
+                continue
+            a, b = (rng.integers(0, 2, shape) if dtype.kind == "b" else rng.standard_normal(shape) * 60
+                    for shape, dtype in (((23, 41), first), ((3 + j % 3, 6), second)))
+            a, b = a.astype(first), b.astype(second, casting="unsafe")
+            mode, boundary = ("full", "same", "valid")[(i + j) % 3], ("fill", "wrap", "symm")[i % 3]
+            if mode == "valid" and j % 2:
+                a, b = b, a
+            floating = np.result_type(first, second) in (np.float32, np.float64)
+            fill = -1.75 if floating else 1
+            with scimetal.precision("strict"), scimetal.device("auto"):
+                got = getattr(msig, name)(a, b, mode=mode, boundary=boundary, fillvalue=fill)
+            engine = "cpu" if floating and _verified_scipy_fir() else "scipy"
+            assert scimetal.last_route().engine == engine, (first, second)
+            expected = getattr(ss, name)(a, b, mode=mode, boundary=boundary, fillvalue=fill)
+            assert got.dtype == expected.dtype and got.strides == expected.strides
+            assert got.tobytes() == expected.tobytes(), (first, second, mode, boundary)
+
+
+def test_strict_2d_takes_bools_as_zero_and_one():
+    image = np.arange(63 * 65, dtype=np.uint8).reshape(63, 65).view(bool)  # bytes other than 0 and 1
+    kernel = rand_arr((3, 5), np.float32, seed=9)
     with scimetal.precision("strict"):
-        got = msig.correlate2d(image, kernel, mode="same")
-    expected = ss.correlate2d(image, kernel, mode="same")
-    assert scimetal.last_route().engine == "scipy"
-    assert got.dtype == expected.dtype and got.tobytes() == expected.tobytes()
+        got = msig.convolve2d(image, kernel)
+    assert got.tobytes() == ss.convolve2d(image, kernel).tobytes()
 
 
 def test_correlate2d_complex_swapped_valid_parity():

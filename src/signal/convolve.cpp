@@ -558,9 +558,13 @@ sm_status sm_signal_fftconvolve(sm_context* context, const sm_array* in1, const 
 }
 
 // The dtype SciPy's 2-D filters compute in: NumPy's promotion of two real
-// dtypes, one of them floating-point.
+// dtypes, which must be a floating-point one. That includes a signed integer
+// with a uint64.
 static uint32_t fir_dtype(uint32_t dtype1, uint32_t dtype2) {
-    if (!array::is_real(dtype1) || !array::is_real(dtype2) || !(array::is_float(dtype1) || array::is_float(dtype2)))
+    const bool wide = (array::is_signed_int(dtype1) && dtype2 == SM_UINT64) ||
+                      (dtype1 == SM_UINT64 && array::is_signed_int(dtype2));
+    if (!array::is_real(dtype1) || !array::is_real(dtype2) ||
+        !(wide || array::is_float(dtype1) || array::is_float(dtype2)))
         throw Error(SM_ENOTSUP, "strict FIR requires real inputs and a floating-point result");
     const auto fits_single = [](uint32_t dtype) {
         return dtype == SM_FLOAT32 || (array::is_int_or_bool(dtype) && array::dtype_size(dtype) <= 2);

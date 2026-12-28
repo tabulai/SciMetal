@@ -9,7 +9,8 @@ SciPy.
 
 Under ``strict`` precision, ``convolve2d`` and ``correlate2d`` use a native CPU
 implementation for verified SciPy builds and real inputs with a ``float32`` or
-``float64`` result, integer and boolean images included. Other calls delegate to the installed SciPy to preserve its summation order.
+``float64`` result, integer and boolean images included. Other calls delegate
+to the installed SciPy to preserve its summation order.
 
 Double-precision FFT convolution (and ``fftconvolve``/``oaconvolve``) declines to SciPy wrapped in
 ``scipy.fft.set_workers(performance_cores())`` for large calls (``>= 2^17``
