@@ -186,9 +186,9 @@ private:
 template<class T>
 bool run_chains(const std::vector<Chain<T>>& chains, Combine combine, const View& view, const std::vector<const T*>& inputs,
                 const T* original, T* output, bool like_gpu) {
-    // Rows a lane holds at a time, extra columns a strip has to compute, and rough cycles per vector.
+    // Rows a lane holds at a time, extra columns a strip has to compute, and rough cycles per vector and per row.
     int64_t held = 1, halo = 0, warmup = 0;
-    double cycles = 2.0;
+    double cycles = 2.0, row_cycles = 0;
     bool wraps = false, groups = false;
     for (const Chain<T>& chain : chains) {
         int64_t chain_halo = 0, chain_warmup = 0;
@@ -198,14 +198,15 @@ bool run_chains(const std::vector<Chain<T>>& chains, Combine combine, const View
             chain_warmup += stage.rows.size - 1;
             wraps |= stage.columns.size > 1 && stage.columns.mode == SM_NDIMAGE_WRAP;
             cycles += (stage.rows.size > 1 ? 2.5 : 0.7) + (stage.columns.size > 1 ? 3.5 : 0.0) + (stage.group_length > 1 ? 3.0 : 0.0);
+            row_cycles += 10;
             groups |= stage.group_length > 1;
         }
         halo = std::max(halo, chain_halo);
         warmup = std::max(warmup, chain_warmup);
     }
     const int64_t rows = view.planes * view.height;
-    const uint64_t vectors = static_cast<uint64_t>(rows * view.width) / simd::Lanes<T>::count + 1;
-    const unsigned lanes = parallel::choose_lanes(static_cast<uint64_t>(static_cast<double>(vectors) * cycles), 60000);
+    const double vectors = static_cast<double>(rows * view.width) / static_cast<double>(simd::Lanes<T>::count);
+    const unsigned lanes = parallel::choose_lanes(static_cast<uint64_t>(vectors * cycles + static_cast<double>(rows) * row_cycles) + 1, 60000);
 
     // Whole rows stream best from memory. Cut them only if the held rows would
     // outgrow a lane's share of the L2 cache, or there are too few rows for the lanes.

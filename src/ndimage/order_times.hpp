@@ -16,8 +16,14 @@ namespace sm::detail::ndimage {
 // `resident`: the input lies in device memory (see find_owned).
 bool is_resident(sm_context*, const sm_array& input, const array::Shape&);
 
-// Rectangular windows on minmax_simd.cpp and minmax_tiles.cpp.
-router::Times rectangle_times(const array::Shape&, uint32_t dtype, const std::vector<std::vector<Pass>>& chains, bool resident);
+// Whether one of some samples from all over a floating-point array is a NaN, or a NaN or an infinity.
+enum class Special { nan, nonfinite };
+bool seems_to_hold(Special, const sm_array& input, uint64_t elements);
+
+// Rectangular windows on minmax_simd.cpp and minmax_tiles.cpp, or the general kernels unless `tiles`.
+// `nans`: the array holds a good few.
+router::Times rectangle_times(const array::Shape&, uint32_t dtype, const std::vector<std::vector<Pass>>& chains, bool resident,
+                              bool tiles, bool nans);
 // Any footprint, on dense_simd.cpp, or rank_simd.cpp, and the selection networks of the
 // GPU. Those are compiled for the calls they win, which the general kernels rarely do:
 // a call waits only if the CPU would take longer than that. `second`: of a composite.

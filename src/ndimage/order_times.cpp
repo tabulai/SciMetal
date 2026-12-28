@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 
 namespace sm::detail::ndimage {
 namespace {
@@ -25,26 +26,55 @@ bool is_resident(sm_context* context, const sm_array& input, const array::Shape&
     return shape.elements && find_owned(context, input.data, shape.elements * array::dtype_size(input.dtype));
 }
 
-router::Times rectangle_times(const array::Shape& shape, uint32_t dtype, const std::vector<std::vector<Pass>>& chains, bool resident) {
+bool seems_to_hold(Special special, const sm_array& input, uint64_t elements) {
+    constexpr uint64_t blocks = 64, length = 16;
+    if (elements < length) return false;
+    const auto look = [&]<class T>(const T* samples) {
+        const T most = special == Special::nan ? std::numeric_limits<T>::infinity() : std::numeric_limits<T>::max();
+        bool ordinary = true;
+        for (uint64_t i = 0; i < blocks; ++i) {  // at multiples of the golden ratio, modulo 1
+            const double part = static_cast<double>(static_cast<uint32_t>(i * 2654435769u)) * 0x1p-32;
+            const T* const at = samples + static_cast<uint64_t>(part * static_cast<double>(elements - length));
+            for (uint64_t k = 0; k < length; ++k) ordinary &= std::fabs(at[k]) <= most;
+        }
+        return !ordinary;
+    };
+    if (input.dtype == SM_FLOAT32) return look(static_cast<const float*>(input.data));
+    return input.dtype == SM_FLOAT64 && look(static_cast<const double*>(input.data));
+}
+
+router::Times rectangle_times(const array::Shape& shape, uint32_t dtype, const std::vector<std::vector<Pass>>& chains, bool resident,
+                              bool tiles, bool nans) {
     int axes = 0;
+    bool difference = false; // from the input itself, as in a top-hat
     for (uint32_t d = 0; d < shape.ndim; ++d) axes += shape.dims[d] >= 8;
+    for (const auto& chain : chains) difference |= std::all_of(chain.begin(), chain.end(), minmax_identity);
     const bool volume = axes > 2; // with planes between neighbours
-    double cpu = volume ? 6 : 5, gpu = loading(dtype, resident), overhanging = 0;
+    const bool line = shape.dims[shape.ndim - 1] == shape.elements;
+    const double bytes = static_cast<double>(array::dtype_size(dtype));
+    double cpu = volume ? 6 : line ? 8.5 : 5, gpu = loading(dtype, resident), rows = 0;
+    if (difference) cpu += volume ? 24 : 12, gpu += volume ? 8 : 12;
     for (const auto& chain : chains) {
-        const bool original = std::all_of(chain.begin(), chain.end(), minmax_identity); // the input itself, as in a top-hat
-        if (original) cpu += volume ? 24 : 12, gpu += volume ? 8 : 12;
+        double passes = 0;
         for (const Pass& given : chain) {
             if (minmax_identity(given)) continue;
             const Pass pass = shortened(given);
             const double window = static_cast<double>(pass.size), most = std::min(window, 128.0);
+            ++passes;
             cpu += volume ? 7.3 + 0.24 * window : 4 + (pass.inner == 1 ? 0.045 : 0.175) * window;
             gpu += volume ? 8.5 + 0.3 * most : 4 + 0.19 * most;
-            // The colours of an image, say, under a window that is wider than there are any.
-            if (pass.length < 16 && pass.size > pass.length) overhanging += 2.4 * static_cast<double>(shape.elements / pass.length);
+            if (!tiles && gpu_minmax_use_vanherk(pass)) gpu += 1500;
+            if (pass.inner != 1 || line) continue;
+            // The cores begin every row anew, unless it is short enough for many in one go, such as
+            // the colours of a pixel. The GPU's kernels want rows of 64 samples or more.
+            if (pass.length > 4)
+                rows += (static_cast<double>(pass.length) * bytes < 16 ? 5 : 2.4) * (difference ? 2 : 1) * static_cast<double>(shape.elements / pass.length);
+            if (pass.length < 48) gpu += 40 + 9 * window;
         }
+        // The cores take NaNs out of the samples of every pass, and put some back into its results.
+        if (nans) cpu += passes > 1 ? 8 * passes * passes : 12;
     }
-    return {nanoseconds(35, shape.elements, cpu * static_cast<double>(array::dtype_size(dtype))) + overhanging,
-            nanoseconds(volume ? 400 : 360, shape.elements, gpu)};
+    return {nanoseconds(35, shape.elements, cpu * bytes) + rows, nanoseconds(volume ? 400 : 360, shape.elements, gpu)};
 }
 
 namespace {

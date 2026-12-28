@@ -23,6 +23,8 @@
 
 namespace sm::detail::ndimage {
 namespace {
+constexpr const char nonfinite_reason[] = "NaN and infinities do not spread like in the exact engine; re-routed to CPU";
+
 // One kernel per summation order (ndimage_kernels.h) and destination type.
 constexpr const char* kernels[2][3] = {
     {"sm_ndimage_correlate1d_any_f32", "sm_ndimage_correlate1d_even_f32", "sm_ndimage_correlate1d_odd_f32"},
@@ -392,8 +394,7 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
         const auto check = [&](const array::ConvertReport& report) -> std::string {
             const char* error = report.filter_input_range_error();
             bad_input = error != nullptr;
-            if (!error && finite_only && report.has_nonfinite)
-                return "NaN and infinities do not spread like in double precision; re-routed to CPU";
+            if (!error && finite_only && report.has_nonfinite) return nonfinite_reason;
             return error ? error : check_gain_range(plan, report, input_is_double, allow_cpu_fallback);
         };
         BufferPtr result = run_gpu_fir(context, plan, input, check, overflow_reason, dense_safe, engine);
@@ -551,6 +552,7 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
     const auto check_values = [&](const array::ConvertReport& values) -> std::string {
         const char* error = values.filter_input_range_error();
         bad_input = error != nullptr;
+        if (!error && finite_only && values.has_nonfinite) return nonfinite_reason;
         return error ? error : check_gain_range(plan, values, input_is_double, allow_cpu_fallback);
     };
     overflow_reason = direct ? direct->run(*batches.back(), check_values) : check_values(report);
@@ -598,8 +600,7 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
         const auto check = [&](const array::ConvertReport& report) -> std::string {
             const char* error = report.filter_input_range_error();
             bad_input = error != nullptr;
-            if (!error && finite_only && report.has_nonfinite)
-                return "NaN and infinities do not spread like in double precision; re-routed to CPU";
+            if (!error && finite_only && report.has_nonfinite) return nonfinite_reason;
             return error ? error : check_composite_gain_range(plan, report, input_is_double, allow_cpu_fallback);
         };
         BufferPtr result = run_gpu_fir(context, plan, input, check, overflow_reason, engine);
@@ -785,6 +786,7 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
     overflow_reason = single_in.run(batch, [&](const array::ConvertReport& values) -> std::string {
         const char* error = values.filter_input_range_error();
         bad_input = error != nullptr;
+        if (!error && finite_only && values.has_nonfinite) return nonfinite_reason;
         return error ? error : check_composite_gain_range(plan, values, input_is_double, allow_cpu_fallback);
     });
     if (!overflow_reason.empty()) {

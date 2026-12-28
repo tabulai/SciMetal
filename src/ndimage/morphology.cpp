@@ -43,23 +43,6 @@ bool holds_special(const sm_array& input, uint64_t elements, bool zeros) {
     return found.load();
 }
 
-// Whether one of some samples from all over a floating-point array is a NaN or an infinity.
-bool seems_nonfinite(const sm_array& input, uint64_t elements) {
-    constexpr uint64_t blocks = 64, length = 16;
-    if (elements < length) return false;
-    const auto look = [&]<class T>(const T* samples) {
-        bool finite = true;
-        for (uint64_t i = 0; i < blocks; ++i) {  // at multiples of the golden ratio, modulo 1
-            const double part = static_cast<double>(static_cast<uint32_t>(i * 2654435769u)) * 0x1p-32;
-            const T* const at = samples + static_cast<uint64_t>(part * static_cast<double>(elements - length));
-            for (uint64_t k = 0; k < length; ++k) finite &= std::fabs(at[k]) <= std::numeric_limits<T>::max();
-        }
-        return !finite;
-    };
-    if (input.dtype == SM_FLOAT32) return look(static_cast<const float*>(input.data));
-    return input.dtype == SM_FLOAT64 && look(static_cast<const double*>(input.data));
-}
-
 constexpr uint64_t gpu_max_morph_work = uint64_t{1} << 37;
 constexpr double float32_overflow_threshold = 0x1.ffffffp127;
 
@@ -298,7 +281,7 @@ static BufferPtr run_in_single(const sm_array& input, uint64_t elements, const r
                                uint32_t& engine, auto&& by_gpu, auto&& by_cpu) {
     engine = SM_EXECUTION_CPU;
     if (decision.engine == SM_EXECUTION_CPU && !decision.stands_in) return nullptr;
-    if (finite_only && seems_nonfinite(input, elements)) return nullptr;
+    if (finite_only && seems_to_hold(Special::nonfinite, input, elements)) return nullptr;
     if (decision.stands_in) {
         bool nonfinite = false;
         if (BufferPtr result = by_cpu(nonfinite)) return result;
@@ -325,7 +308,7 @@ static BufferPtr run_rank_in_single(sm_context* context, const RankPlan& plan, c
         });
     };
     const bool doubtful = specials && ((plan.mode == SM_NDIMAGE_CONSTANT && std::isnan(plan.cval)) ||
-                                       (decision.compiling && seems_nonfinite(input, plan.shape.elements)));
+                                       (decision.compiling && seems_to_hold(Special::nonfinite, input, plan.shape.elements)));
     if (decision.stands_in || doubtful)
         if (BufferPtr result = by_cpu()) return result;
     BufferPtr result = run_gpu_rank(context, plan, input, {allow_fallback, loose, specials}, reason);

@@ -102,6 +102,12 @@ inline Pass shortened(Pass pass) noexcept {
     pass.size = pass.before + pass.after + 1;
     return pass;
 }
+// Whether that changes some window, and with it perhaps the sample it begins with.
+inline bool shortens(const std::vector<Pass>& passes) noexcept {
+    return std::any_of(passes.begin(), passes.end(), [](const Pass& pass) {
+        return (pass.kind == SM_NDIMAGE_MINIMUM || pass.kind == SM_NDIMAGE_MAXIMUM) && shortened(pass).size != pass.size;
+    });
+}
 
 // True when a 1-D min/max pass is eligible for the 2-pass van Herk GPU path
 // (window > 64, enough blocks for GPU occupancy, and extended buffer fits 32-bit indices).
