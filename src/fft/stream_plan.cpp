@@ -833,6 +833,8 @@ private:
                 if (edge > edges.back()) edges.push_back(edge);
             }
             load.inner = band_inner();
+            // Whole rows of a padded inverse real transform: H points and the overlap.
+            if (load.overlap && band_ < static_cast<int32_t>(first_row_digit_)) load.inner = load.inner / in_row_ * load.row;
             load.extent = extent;
             load.outer = load.rows * load.row / (load.extent * load.inner);
         } else {
