@@ -134,6 +134,7 @@ struct Stage {
     Layout layout;
     std::vector<Chain> chains;
     std::vector<Combine> combine;
+    rows::CombineRows combine_rows = nullptr;  // null: store_combined does it
     uint32_t out_dtype = 0;
     RowOps in, out;
     const uint8_t* source = nullptr;
@@ -372,10 +373,7 @@ void Lane::finish(uint8_t* out, int64_t count, size_t row) {
     }
     const double* sources[most_chains];
     for (size_t c = 0; c < chains; ++c) sources[c] = values(c, row);
-    if (st_.out_dtype == SM_FLOAT64)
-        rows::combine_rows<double>(st_.combine.data(), sources, chains, reinterpret_cast<double*>(out), n, st_.stream);
-    else if (st_.out_dtype == SM_FLOAT32)
-        rows::combine_rows<float>(st_.combine.data(), sources, chains, reinterpret_cast<float*>(out), n, st_.stream);
+    if (st_.combine_rows) st_.combine_rows(st_.combine.data(), sources, chains, out, n, st_.stream);
     else
         for (size_t c = 0; c < chains; ++c) store_combined(st_.out_dtype, st_.combine[c], sources[c], out, n);
 }
@@ -604,6 +602,7 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
     st.chains = std::move(chains);
     st.combine = std::move(combine);
     st.out_dtype = out_dtype;
+    st.combine_rows = rows::combine_rows_for(out_dtype);
     st.in = cpu::ops_of(in_dtype);
     st.out = cpu::ops_of(out_dtype);
     st.source = static_cast<const uint8_t*>(input);
