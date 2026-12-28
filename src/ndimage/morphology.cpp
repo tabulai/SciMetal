@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <type_traits>
 
 namespace sm::detail::ndimage {
 namespace {
@@ -239,21 +240,31 @@ static router::Decision decide(sm_context* context, const sm_route_options& rout
 }
 
 #if defined(SM_ENABLE_METAL)
-// Whether zeros of both signs may meet in a window: engines pick either.
-bool has_both_zeros(const float* samples, uint64_t elements, uint32_t mode, double cval) {
+// Whether zeros of both signs may meet in a window: engines pick either. Doubles count as single precision takes them.
+template<class T> static bool has_both_zeros(const T* samples, uint64_t elements, uint32_t mode, double cval) {
+    using Bits = std::conditional_t<sizeof(T) == 8, uint64_t, uint32_t>;
+    constexpr Bits sign = Bits{1} << (8 * sizeof(T) - 1), most = sizeof(T) == 8 ? std::bit_cast<Bits>(T(0x1p-150)) : 0;
     std::atomic<uint32_t> seen{mode != SM_NDIMAGE_CONSTANT || static_cast<float>(cval) != 0 ? 0u : std::signbit(cval) ? 2u : 1u};
     parallel::parallel_for(elements, uint64_t{1} << 16, [&](unsigned, uint64_t begin, uint64_t end) {
         constexpr uint64_t block = 1 << 14;
         for (uint64_t i = begin; i < end && seen.load(std::memory_order_relaxed) != 3; i += block) {
-            uint32_t plus = 0, minus = 0;
+            Bits plus = 0, minus = 0;
             for (uint64_t k = i; k < std::min(i + block, end); ++k) {
-                const uint32_t bits = std::bit_cast<uint32_t>(samples[k]);
-                plus |= bits == 0, minus |= bits == 0x80000000u;
+                const Bits bits = std::bit_cast<Bits>(samples[k]);
+                plus |= bits <= most, minus |= Bits(bits - sign) <= most;
             }
-            if (plus | minus) seen.fetch_or(plus | minus << 1, std::memory_order_relaxed);
+            if (plus | minus) seen.fetch_or(uint32_t(plus) | uint32_t(minus) << 1, std::memory_order_relaxed);
         }
     });
     return seen.load() == 3;
+}
+
+// Whether the general kernels, which serve until the network for a call is compiled, may give other signs of zero than it will.
+static bool signs_may_change(const router::Decision& decision, const sm_array& input, uint64_t elements, uint32_t mode, double cval) {
+    if (!decision.compiling || decision.engine != SM_EXECUTION_GPU) return false;
+    return input.dtype == SM_FLOAT32   ? has_both_zeros(static_cast<const float*>(input.data), elements, mode, cval)
+           : input.dtype == SM_FLOAT64 ? has_both_zeros(static_cast<const double*>(input.data), elements, mode, cval)
+                                       : false;
 }
 
 // What the GPU will give for a call, by `run(plan, samples)` of a CPU engine. Null for
@@ -274,15 +285,15 @@ template<class Plan> static BufferPtr stand_in(sm_context* context, Plan plan, c
 }
 
 // Runs a call in single precision if that has been decided: by `by_gpu()`, or `by_cpu(nonfinite)`, which
-// stands in for it. Null if the CPU is to take the array as it is, as all with NaNs or infinities if
+// stands in for it, also if `signs_may_change`. Null if the CPU is to take the array as it is, as all with NaNs or infinities if
 // `finite_only`: its engines are quicker with them than the GPU's general kernels. Whether they are taken
 // here or turned down later must not show in the results.
 static BufferPtr run_in_single(const sm_array& input, uint64_t elements, const router::Decision& decision, bool finite_only,
-                               uint32_t& engine, auto&& by_gpu, auto&& by_cpu) {
+                               bool signs_may_change, uint32_t& engine, auto&& by_gpu, auto&& by_cpu) {
     engine = SM_EXECUTION_CPU;
     if (decision.engine == SM_EXECUTION_CPU && !decision.stands_in) return nullptr;
     if (finite_only && seems_to_hold(Special::nonfinite, input, elements)) return nullptr;
-    if (decision.stands_in) {
+    if (decision.stands_in || signs_may_change) {
         bool nonfinite = false;
         if (BufferPtr result = by_cpu(nonfinite)) return result;
         if (nonfinite && finite_only) return nullptr;
@@ -309,7 +320,7 @@ static BufferPtr run_rank_in_single(sm_context* context, const RankPlan& plan, c
     };
     const bool doubtful = specials && ((plan.mode == SM_NDIMAGE_CONSTANT && std::isnan(plan.cval)) ||
                                        (decision.compiling && seems_to_hold(Special::nonfinite, input, plan.shape.elements)));
-    if (decision.stands_in || doubtful)
+    if (decision.stands_in || doubtful || signs_may_change(decision, input, plan.shape.elements, plan.mode, plan.cval))
         if (BufferPtr result = by_cpu()) return result;
     BufferPtr result = run_gpu_rank(context, plan, input, {allow_fallback, loose, specials}, reason);
     if (result) engine = SM_EXECUTION_GPU;
@@ -323,7 +334,8 @@ static BufferPtr run_dense_minmax(sm_context* context, const DenseMinMaxPlan& pl
                                   bool allow_fallback, bool loose, uint32_t& engine, uint32_t& compute_dtype, std::string& reason) {
 #if defined(SM_ENABLE_METAL)
     const bool finite_only = loose && cpu_filters_dense_rows(plan);
-    BufferPtr result = run_in_single(input, plan.shape.elements, decision, finite_only, engine,
+    BufferPtr result = run_in_single(input, plan.shape.elements, decision, finite_only,
+        signs_may_change(decision, input, plan.shape.elements, plan.mode, plan.cval), engine,
         [&] { return run_gpu_dense_minmax(context, plan, input, {allow_fallback, loose, finite_only}, reason); },
         [&](bool& nonfinite) {
             return stand_in(context, plan, input, loose, /*specials=*/false, nonfinite, [&](const DenseMinMaxPlan& single, const void* samples) {
@@ -444,7 +456,8 @@ sm_status sm_ndimage_dense_composite_filter(sm_context* context, const sm_array*
                 if (a && chained) next.data = sm::detail::mutable_data(a.get());
                 return a ? filtered(second, next) : nullptr;
             };
-            b = ndimage::run_in_single(*input, shape.elements, decision, gpu.finite_only, engine,
+            b = ndimage::run_in_single(*input, shape.elements, decision, gpu.finite_only,
+                ndimage::signs_may_change(decision, *input, shape.elements, first.mode, first.cval), engine,
                 [&] {
                     return both([&](const ndimage::DenseMinMaxPlan& plan, const sm_array& x) {
                         return ndimage::run_gpu_dense_minmax(context, plan, x, gpu, reason);

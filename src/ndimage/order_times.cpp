@@ -158,18 +158,19 @@ SelectionTimes footprint_times(sm_context* context, const sm_array& input, const
 
 SelectionTimes rank_times(sm_context* context, const sm_array& input, const RankPlan& plan) {
     const double taps = static_cast<double>(plan.taps.taps.size());
+    const bool own = prefers_median_kernel(plan);
     double cpu = cpu_rank_time(plan) + row_ends(plan.shape, plan.taps, 0, 2.2);
     // Both engines select the same samples, whichever has time for it, unless the GPU has to round them first.
-    if (plan.in_dtype == SM_FLOAT32 || array::is_small_int(plan.in_dtype)) cpu *= parallel::Crowding::factor();
+    if (!own && (plan.in_dtype == SM_FLOAT32 || array::is_small_int(plan.in_dtype))) cpu *= parallel::Crowding::factor();
     // The kernels take the input in as it arrives, which hides some of the loading.
     const double bytes = static_cast<double>(array::dtype_size(plan.in_dtype));
     const double load = bytes == 8 ? 40 : is_resident(context, input, plan.shape) ? bytes : 13 + 2.2 * bytes;
-    return with_networks(
-        [&](bool compiled) {
-            const int side = compiled ? 0 : gpu_median_side(plan);
-            const double kernel = compiled ? 0.9 * taps : side == 3 ? 5 : side == 5 ? 35 : side == 7 ? 130 : 45 * taps;
-            return router::Times{cpu, nanoseconds(430, plan.shape.elements, load + kernel)};
-        },
-        [&](std::chrono::microseconds patience) { return gpu_network_ready(plan, patience); });
+    const auto estimate = [&](bool compiled) {
+        const int side = compiled ? 0 : gpu_median_side(plan);
+        const double kernel = compiled ? 0.9 * taps : side == 3 ? 5 : side == 5 ? 35 : side == 7 ? 130 : 45 * taps;
+        return router::Times{cpu, nanoseconds(430, plan.shape.elements, load + kernel)};
+    };
+    if (own) return {estimate(false)};
+    return with_networks(estimate, [&](std::chrono::microseconds patience) { return gpu_network_ready(plan, patience); });
 }
 } // namespace sm::detail::ndimage
