@@ -357,9 +357,10 @@ private:
 // Costs are in picoseconds per element, fitted to calls on an M1 Ultra (16
 // performance cores, 64 GPU cores).
 struct Balance {
-    static constexpr double lead_ns = 700e3;   // what the GPU loses over the cores on starting and reporting
+    static constexpr double lead_ns = 545e3;   // what the GPU loses over the cores on starting and reporting
+    static constexpr double start_ns = 80e3;   // of it, what the GPU is busy with whatever it filters
     static constexpr double round_trip_ns = 350e3; // the same if its input is there from the start
-    static constexpr double margin_ns = 50e3;  // a division has to gain more than this
+    static constexpr double margin_ns = 170e3; // a division has to gain more than this
 
     // The GPU's clock follows its load, and other machines have other GPUs:
     // the observed ratio of its time to the nominal one, over the last calls.
@@ -370,7 +371,7 @@ struct Balance {
     static void observe(double nominal_ns, double busy_ns) {
         if (!(nominal_ns > 0.0) || !(busy_ns > 0.0)) return;
         const float before = pace().load(std::memory_order_relaxed);
-        const float now = static_cast<float>(std::clamp(busy_ns / nominal_ns, 0.5, 8.0));
+        const float now = static_cast<float>(std::clamp(busy_ns / (start_ns + nominal_ns), 0.5, 8.0));
         pace().store(before + (now - before) * 0.25f, std::memory_order_relaxed);
     }
     static double gpu_cost(const Program& program) {
@@ -384,9 +385,20 @@ struct Balance {
         return cost;
     }
     // The part of the elements that is best left to the GPU, 0 to 1, and what the call then takes.
+    //
+    // Fitted to the shares that were best for filters of 3 to 81 taps on 1024^2 to
+    // 4096^2 elements, where the two get in each other's way at the memory: a GPU that
+    // works beside the cores is slower than one alone, most of all with few taps.
     struct Division { double part, nanoseconds; };
-    static Division divide(double elements, double load, double lanes, double gpu) {
-        gpu *= static_cast<double>(pace().load(std::memory_order_relaxed));
+    static Division divide(double elements, double load, double lanes, const Program& program) {
+        double gpu = 0.0;
+        for (const Stage& stage : program.stages)
+            for (const Pass* filter : {stage.f, stage.g})
+                if (filter) gpu += 46.0 + 0.46 * std::max(9.0, static_cast<double>(filter->size));
+        // Its clock rises with its share, so a leisurely pace is no reason to give it
+        // less. Only a GPU that is slower than that gets less.
+        gpu *= std::max(1.0, static_cast<double>(pace().load(std::memory_order_relaxed)) / 1.6);
+        lanes *= 1.1;
         const double n = elements * 1e-3; // cost to nanoseconds
         const double part = std::clamp((lanes - lead_ns / n) / (gpu + lanes - load), 0.0, 1.0);
         const double alone = n * lanes, divided = std::max(lead_ns + n * gpu * part, n * (load * part + lanes * (1.0 - part)));
@@ -460,15 +472,16 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
     const uint64_t elements = call.shape.elements;
     const bool separable = Runner::separable(program, rows);
 
+    // Volumes are the GPU's alone: along three axes the cores are too slow to be of help.
     std::unique_ptr<LaneFilter> filter;
     uint64_t limit = rows.count; // rows for the GPU
-    if (call.engine) filter = LaneFilter::make(program, call.input, call.out_dtype, call.dense_safe);
+    if (call.engine && program.stages.size() < 3) filter = LaneFilter::make(program, call.input, call.out_dtype, call.dense_safe);
     const double load_cost = call.input.dtype == SM_FLOAT64 ? 48.0 : 31.0; // copying for the GPU
     const unsigned lanes = lanes_for(static_cast<double>(elements) * 16e-3 * (filter ? filter->cost() : load_cost));
     const double slower = 16.0 / static_cast<double>(lanes);
     Balance::Division division{1.0, 0.0};
     if (filter)
-        division = Balance::divide(static_cast<double>(elements), load_cost * slower, filter->cost() * slower, Balance::gpu_cost(program));
+        division = Balance::divide(static_cast<double>(elements), load_cost * slower, filter->cost() * slower, program);
     // An earlier result is in the GPU's reach already.
     if (separable && !Runner::wants_gap(program, rows) &&
         (!filter || Balance::in_place(static_cast<double>(elements), call.input.dtype, Balance::gpu_cost(program)) < division.nanoseconds) &&

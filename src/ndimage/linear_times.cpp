@@ -17,10 +17,10 @@ double exact_cost(const Pass& pass, uint64_t elements, double width) {
     const double taps = static_cast<double>(pass.size);
     double cost = 0;
     if (pass.kind == SM_NDIMAGE_UNIFORM) {
-        // A running sum: every step waits for the one before, so that each line
-        // is the work of one lane, at a nanosecond per element.
-        const double lines = static_cast<double>(elements / pass.length);
-        cost = std::max(45.0, 1010.0 / std::min(lines, 16.0));
+        // A running sum: every step waits for the one before, so that a single line
+        // is the work of one lane, at a nanosecond per element. Many go side by side.
+        const uint64_t lines = elements / pass.length;
+        cost = lines >= 64 ? 50.0 : 1010.0 / static_cast<double>(std::min<uint64_t>(lines, 16));
     } else if (pass.symmetry == Symmetry::none) {
         cost = 22 + 2.8 * taps;
     } else {
@@ -29,10 +29,34 @@ double exact_cost(const Pass& pass, uint64_t elements, double width) {
     if (pass.inner > 1) cost += (width - 4) * 2.5 + (pass.inner >= 16384 ? 20 : 0); // long rows outgrow the caches
     return cost;
 }
+
+// Filters along the axes of a volume, whose long strides cost both engines more.
+bool is_volume(const LinearPlan& plan) {
+    int axes = 0;
+    for (uint32_t d = 0; d < plan.shape.ndim; ++d) axes += plan.shape.dims[d] > 1;
+    if (axes <= 2) return false;
+    // Two passes along the last two axes filter images, however many there are.
+    const uint64_t row = plan.shape.dims[plan.shape.ndim - 1];
+    return !std::all_of(plan.chains.begin(), plan.chains.end(), [&](const std::vector<Pass>& chain) {
+        return chain.size() == 2 && std::all_of(chain.begin(), chain.end(), [&](const Pass& pass) { return pass.inner == 1 || pass.inner == row; });
+    });
+}
 } // namespace
 
 double exact_time(const LinearPlan& plan) {
     const Widths width(plan);
+    if (is_volume(plan)) {
+        double cost = 0;
+        for (const auto& chain : plan.chains) {
+            for (const Pass& pass : chain) {
+                const double taps = static_cast<double>(pass.size);
+                const double sums = pass.symmetry == Symmetry::none ? taps / 2 : std::floor(taps / 2 + 1);
+                cost += pass.kind == SM_NDIMAGE_UNIFORM ? 40 + 4 * (width.mean - 4)
+                                                        : 18 + 7.5 * sums + (1.5 + 0.3 * sums) * (width.mean - 4);
+            }
+        }
+        return 60e3 + static_cast<double>(plan.shape.elements) * 1e-3 * cost;
+    }
     double cost = 15.0 * static_cast<double>(plan.chains.size() - 1);
     for (const auto& chain : plan.chains)
         for (const Pass& pass : chain) cost += exact_cost(pass, plan.shape.elements, width.mean);
@@ -52,13 +76,11 @@ double single_time(const LinearPlan& plan, bool covered, bool resident) {
         }
     }
     const double n = static_cast<double>(plan.shape.elements) * 1e-3; // picoseconds to nanoseconds
-    int axes = 0;
-    for (uint32_t d = 0; d < plan.shape.ndim; ++d) axes += plan.shape.dims[d] > 1;
     if (!covered) {
         const double load = in == 8 ? 60 : in == 4 ? (resident ? 12 : 42) : resident ? 5 : 20;
         return 360e3 + n * (load + 11 * passes + 0.65 * taps);
     }
-    if (axes > 2) return 500e3 + n * (35 + 5 * passes + 0.85 * taps + 5 * (wide - 4));
+    if (is_volume(plan)) return 500e3 + n * (51 + 5.2 * passes + 0.76 * taps + 6.8 * (wide - 4)); // all on the GPU
     // The best division, as filters_gpu_fir.cpp makes it. The GPU starts 0.7 ms late.
     constexpr double late = 700e3;
     lanes += 11 * (wide - 4);
