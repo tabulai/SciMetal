@@ -1,11 +1,10 @@
 // Minimum and maximum passes over floating-point arrays that hold NaNs or
 // zeros of both signs, where a result depends on SciPy's order of comparisons.
 //
-// With NaNs the queues of candidates are followed step by step, for many lines
-// at once (minmax_heads.hpp). Without, only the signs of zeros are in doubt:
-// the extremes are computed in bulk, and zeros get their signs afterwards.
-// SciPy keeps the last of equal values, so that is the sign of the last zero in
-// the window.
+// Without NaNs only the signs of zeros are in doubt: SciPy keeps the last of equal
+// values, and so do the ordered kernels. Where a window holds a NaN, SciPy's queue
+// of candidates is followed step by step: line by line around the NaNs if there
+// are few of them, and for many lines at once (minmax_heads.hpp) otherwise.
 #include "minmax_heads.hpp"
 #include "minmax_rows.hpp"
 #include "sm/detail/parallel.hpp"
@@ -41,16 +40,17 @@ template<class T> void merge(int sign, T* __restrict to, const T* __restrict fro
     else for (int64_t i = 0; i < n; ++i) to[i] = to[i] + from[i];
 }
 
-template<class T> bool any_nan(const T* in, uint64_t n) {
-    std::atomic<bool> found{false};
+// How many NaNs there are; stops at the first unless they are `all` to be counted.
+template<class T> uint64_t count_nans(const T* in, uint64_t n, bool all) {
+    std::atomic<uint64_t> found{0};
     parallel::run_lanes(parallel::choose_lanes(n, (uint64_t{1} << 20) / sizeof(T)), [&, next = std::make_shared<std::atomic<uint64_t>>(0)](unsigned) {
         constexpr uint64_t block = 16384;
-        while (!found.load(std::memory_order_relaxed)) {
+        while (all || !found.load(std::memory_order_relaxed)) {
             const uint64_t begin = next->fetch_add(block, std::memory_order_relaxed);
             if (begin >= n) return;
-            uint32_t numbers = 1;
-            for (uint64_t i = begin; i < std::min(begin + block, n); ++i) numbers &= in[i] == in[i];
-            if (!numbers) found.store(true, std::memory_order_relaxed);
+            uint32_t nans = 0;
+            for (uint64_t i = begin; i < std::min(begin + block, n); ++i) nans += in[i] != in[i];
+            if (nans) found.fetch_add(nans, std::memory_order_relaxed);
         }
     });
     return found.load();
@@ -85,34 +85,6 @@ template<class T, bool Max> void follow_down(const Pass& pass, const T* in, T* o
     });
 }
 
-// The signs of zeros among the results of one line without NaNs.
-template<class T> class SignedZeros {
-public:
-    explicit SignedZeros(const Pass& pass) : pass_(pass), size_(static_cast<int64_t>(pass.size)) {}
-    // For results first .. last - 1, which `out` holds. The line is in[0], in[stride], ...
-    void repair(const T* in, int64_t stride, int64_t first, int64_t last, T* out, int64_t out_stride) {
-        const int64_t end = last + size_ - 1, before = static_cast<int64_t>(pass_.before), inside = std::min(end, before + static_cast<int64_t>(pass_.length));
-        samples_.resize(static_cast<size_t>(end - first));
-        T* const x = samples_.data();  // from sample `first` on
-        for (int64_t t = first; t < end; ++t) {
-            const int64_t r = t >= before && t < inside ? t - before : source(pass_, t);
-            x[t - first] = r < 0 ? static_cast<T>(pass_.cval) : in[r * stride];
-        }
-        if (!simd::has_negative_zero(x, samples_.size())) return;
-        T zero = 0;
-        for (int64_t t = 0; t < size_ - 1; ++t) zero = x[t] == 0 ? x[t] : zero;
-        for (int64_t y = 0; y < last - first; ++y, out += out_stride) {
-            zero = x[y + size_ - 1] == 0 ? x[y + size_ - 1] : zero;
-            if (*out == 0) *out = zero;
-        }
-    }
-
-private:
-    const Pass& pass_;
-    int64_t size_;
-    std::vector<T> samples_;
-};
-
 // Arrays with NaNs, whose lines run along the rows: several of these at a time, with
 // their samples side by side.
 template<class T, bool Max> void follow_along(const Pass& pass, const T* in, T* out, int sign) {
@@ -146,69 +118,8 @@ template<class T, bool Max> void follow_along(const Pass& pass, const T* in, T* 
     });
 }
 
-// Columns [left, right) of a pass down the rows of its planes, without NaNs.
-template<class T> class Down {
-public:
-    Down(const Pass& pass, bool is_max, int64_t left, int64_t right)
-        : pass_(pass), stage_(plan(pass, is_max), static_cast<int64_t>(pass.length), static_cast<int64_t>(pass.inner), 1, left, right),
-          left_(left), n_(right - left), negative_(pass.length), zeros_(static_cast<size_t>(n_)) {}
-    void begin(const T* plane) {
-        plane_ = plane;
-        stage_.begin(plane);
-        std::fill(negative_.begin(), negative_.end(), int8_t{-1});
-        time_ = -1;
-    }
-    void row(int64_t y, T* __restrict out) {
-        stage_.row(y, out);
-        if (simd::all_nonzero_numbers(out, static_cast<size_t>(n_)) || !negative_zero(y)) return;
-        // The last zero of every column, kept from row to row.
-        T* const __restrict zeros = zeros_.data();
-        const int64_t last = y + static_cast<int64_t>(pass_.size) - 1;
-        for (int64_t t = time_ == last - 1 ? last : y; t <= last; ++t) {
-            const int64_t r = source(pass_, t);
-            if (r < 0) {
-                if (pass_.cval == 0) std::fill(zeros_.begin(), zeros_.end(), static_cast<T>(pass_.cval));
-                continue;
-            }
-            const T* const __restrict x = row_of(r);
-            for (int64_t c = 0; c < n_; ++c) zeros[c] = x[c] == 0 ? x[c] : zeros[c];
-        }
-        time_ = last;
-        for (int64_t c = 0; c < n_; ++c) out[c] = out[c] == 0 ? zeros[c] : out[c];
-    }
-
-private:
-    static StagePlan<T> plan(const Pass& pass, bool is_max) {
-        StagePlan<T> plan;
-        plan.is_max = is_max;
-        plan.rows = window_of<T>(pass);
-        return plan;
-    }
-    const T* row_of(int64_t r) const noexcept { return plane_ + r * static_cast<int64_t>(pass_.inner) + left_; }
-    // Whether the samples of a row of results hold a -0.0.
-    bool negative_zero(int64_t y) noexcept {
-        for (int64_t t = y; t < y + static_cast<int64_t>(pass_.size); ++t) {
-            const int64_t r = source(pass_, t);
-            if (r < 0) {
-                if (pass_.cval == 0 && std::signbit(pass_.cval)) return true;
-                continue;
-            }
-            int8_t& negative = negative_[static_cast<size_t>(r)];
-            if (negative < 0) negative = simd::has_negative_zero(row_of(r), static_cast<size_t>(n_));
-            if (negative) return true;
-        }
-        return false;
-    }
-
-    const Pass& pass_;
-    Stage<T> stage_;
-    int64_t left_, n_;
-    const T* plane_ = nullptr;
-    std::vector<int8_t> negative_;  // per source row; -1 is not known yet
-    std::vector<T> zeros_;          // up to sample time_
-    int64_t time_ = -1;
-};
-
+// Arrays without NaNs. Where there are some after all, results whose window holds one are
+// to be replaced.
 template<class T> void run_down(const Pass& pass, bool is_max, const T* in, T* out, int sign) {
     const int64_t width = static_cast<int64_t>(pass.inner), length = static_cast<int64_t>(pass.length), rows = static_cast<int64_t>(pass.outer) * length;
     const unsigned lanes = parallel::choose_lanes(elements(pass), 65536 / sizeof(T));
@@ -217,11 +128,14 @@ template<class T> void run_down(const Pass& pass, bool is_max, const T* in, T* o
     if (rows < 2 * static_cast<int64_t>(lanes)) strip = std::min(strip, std::max<int64_t>(width * rows / (4 * static_cast<int64_t>(lanes)) + 1, 512));
     strip = (strip + 63) / 64 * 64;
     if (strip * 5 / 4 >= width) strip = width;
+    StagePlan<T> plan;
+    plan.is_max = is_max;
+    plan.rows = window_of<T>(pass);
     const int64_t items = (width + strip - 1) / strip * rows, most = std::clamp<int64_t>((int64_t{1} << 20) / (strip * static_cast<int64_t>(sizeof(T))), 8, 64);
     const unsigned used = static_cast<unsigned>(std::min<int64_t>(lanes, items));
     parallel::Shares shares(static_cast<uint64_t>(items), used, 4 + 4 * pass.size);
     parallel::run_lanes(used, [&](unsigned lane) {
-        std::unique_ptr<Down<T>> down;
+        std::unique_ptr<Stage<T>> stage;
         std::vector<T> results(sign ? static_cast<size_t>(strip) : 0);
         int64_t current = -1;
         uint64_t item = 0, end = 0;
@@ -229,10 +143,14 @@ template<class T> void run_down(const Pass& pass, bool is_max, const T* in, T* o
         while (shares.next(lane, static_cast<uint64_t>(most), item, end, fresh))
             for (; item < end; ++item) {
                 const int64_t left = static_cast<int64_t>(item) / rows * strip, row = static_cast<int64_t>(item) % rows, y = row % length, right = std::min(width, left + strip);
-                if (left != current) down = std::make_unique<Down<T>>(pass, is_max, left, right), current = left, fresh = true;
-                if (std::exchange(fresh, false) || y == 0) down->begin(in + (row - y) * width);
+                if (left != current) {
+                    stage = std::make_unique<Stage<T>>(plan, length, width, 1, left, right);
+                    stage->keep_order();
+                    current = left, fresh = true;
+                }
+                if (std::exchange(fresh, false) || y == 0) stage->begin(in + (row - y) * width);
                 T* const target = out + row * width + left;
-                down->row(y, sign ? results.data() : target);
+                stage->row(y, sign ? results.data() : target);
                 if (sign) merge(sign, target, results.data(), right - left);
             }
     });
@@ -257,41 +175,164 @@ template<class T> void run_along(const Pass& pass, bool is_max, const T* in, T* 
     parallel::Shares shares(static_cast<uint64_t>(items), used, 2);
     parallel::run_lanes(used, [&](unsigned lane) {
         std::unique_ptr<Stage<T>> stage;
-        SignedZeros<T> zeros(pass);
         std::vector<T> results(sign ? static_cast<size_t>(strip) : 0);
         int64_t current = -1;
         uint64_t item = 0, end = 0;
         bool fresh = false;
         while (shares.next(lane, 1, item, end, fresh)) for (; item < end; ++item) {
             const int64_t r = static_cast<int64_t>(item) / strips, left = static_cast<int64_t>(item) % strips * strip, n = std::min(strip, all - left);
-            const T* const x = in + r * width;
             T* const target = out + r * width + left;
             T* const made = sign ? results.data() : target;
-            if (left != current) stage = std::make_unique<Stage<T>>(plan, 1, all, channels, left, left + n), current = left;
-            stage->begin(x);
-            stage->row(0, made);
-            if (!simd::all_nonzero_numbers(made, static_cast<size_t>(n))) {
-                if (groups) {
-                    for (int64_t i = 0; i < n; i += length)
-                        if (!simd::all_nonzero_numbers(made + i, static_cast<size_t>(length))) zeros.repair(x + left + i, 1, 0, length, made + i, 1);
-                } else {
-                    for (int64_t c = 0; c < channels; ++c) {
-                        const int64_t first = (left - c + channels - 1) / channels, last = (left + n - c + channels - 1) / channels;
-                        if (first < last) zeros.repair(x + c, channels, first, last, made + (first * channels + c - left), channels);
-                    }
-                }
+            if (left != current) {
+                stage = std::make_unique<Stage<T>>(plan, 1, all, channels, left, left + n);
+                stage->keep_order();
+                current = left;
             }
+            stage->begin(in + r * width);
+            stage->row(0, made);
             if (sign) merge(sign, target, made, n);
         }
     });
 }
 
+// The results of one line that a NaN may affect, by SciPy's own steps. A queue of candidates
+// without NaNs is that of the samples in the window, whatever came before: so it is enough to
+// start `size` samples before a NaN. While one is in the queue, a sample that is as good as the
+// head throws out better ones behind the NaN, and results are off until these would have left:
+// at most 2 size - 2 samples after it. A longer gap to the next NaN allows a new start.
+template<class T, bool Max> class Follower {
+public:
+    explicit Follower(const Pass& pass)
+        : pass_(pass), size_(static_cast<int64_t>(pass.size)), before_(static_cast<int64_t>(pass.before)), length_(static_cast<int64_t>(pass.length)),
+          samples_(length_ + size_ - 1), queue_(static_cast<size_t>(size_)) {}
+    int64_t samples() const noexcept { return samples_; }
+    // For the NaNs from extended sample `from` on, before sample `to`, that begin a stretch;
+    // the stretches may end later. The line is in[0], in[stride], ..., and out likewise.
+    void line(const T* in, T* out, int64_t stride, int64_t from, int64_t to) {
+        in_ = in, stride_ = stride;
+        int64_t nan = from;
+        if (from > 0) {  // one that has begun before is not ours
+            int64_t last = previous_nan(from, std::max<int64_t>(from - 2 * size_, 0));
+            while (last >= 0) {
+                nan = next_nan(last + 1, std::min(last + 2 * size_ + 1, samples_));
+                if (nan == std::min(last + 2 * size_ + 1, samples_)) break;
+                last = nan;
+            }
+        }
+        for (nan = next_nan(nan, to); nan < to; nan = next_nan(nan, to)) {
+            int64_t last = nan;
+            for (;;) {
+                const int64_t limit = std::min(last + 2 * size_ + 1, samples_), next = next_nan(last + 1, limit);
+                if (next == limit) break;
+                last = next;
+            }
+            follow(std::max<int64_t>(nan - size_, 0), std::max(nan, size_ - 1), std::min(last + 2 * size_ - 1, samples_), out);
+            nan = last + 1;
+        }
+    }
+
+private:
+    struct Candidate {
+        double value;
+        int64_t death;
+    };
+    bool is_nan(int64_t t) const noexcept { return std::isnan(sample(t)); }
+    double sample(int64_t t) const noexcept {
+        int64_t position = t - before_;
+        if (position < 0 || position >= length_) position = extend(position, length_, pass_.mode);
+        return position < 0 ? pass_.cval : static_cast<double>(in_[position * stride_]);
+    }
+    // The first sample from t on that is a NaN, or `end`.
+    int64_t next_nan(int64_t t, int64_t end) const noexcept {
+        for (; t < end; ++t) {
+            const int64_t position = t - before_, some = 64 / stride_;
+            if (position >= 0 && some > 0 && t + some <= end && position + some <= length_ && !simd::has_nan(in_ + position * stride_, static_cast<size_t>((some - 1) * stride_ + 1))) t += some - 1;
+            else if (is_nan(t)) return t;
+        }
+        return end;
+    }
+    // The last one before t, not before `begin`, or -1.
+    int64_t previous_nan(int64_t t, int64_t begin) const noexcept {
+        while (--t >= begin) if (is_nan(t)) return t;
+        return -1;
+    }
+    static bool as_good(double a, double b) noexcept { return Max ? a >= b : a <= b; }
+    void follow(int64_t from, int64_t write, int64_t end, T* out) noexcept {
+        Candidate *const first = queue_.data(), *const past = first + size_, *head = first, *tail = first;
+        *head = {sample(from), from + size_};
+        if (from >= write) out[(from - size_ + 1) * stride_] = static_cast<T>(head->value);
+        for (int64_t t = from + 1; t < end; ++t) {
+            const double value = sample(t);
+            if (head->death == t && ++head == past) head = first;
+            if (as_good(value, head->value)) {
+                tail = head;
+            } else {
+                while (as_good(value, tail->value)) {
+                    if (tail == first) tail = past;
+                    --tail;
+                }
+                if (++tail == past) tail = first;
+            }
+            *tail = {value, t + size_};
+            if (t >= write) out[(t - size_ + 1) * stride_] = static_cast<T>(head->value);
+        }
+    }
+
+    const Pass& pass_;
+    int64_t size_, before_, length_, samples_;  // samples of an extended line
+    std::vector<Candidate> queue_;
+    const T* in_ = nullptr;
+    int64_t stride_ = 1;
+};
+
+template<class T, bool Max> void follow_lines(const Pass& pass, const T* in, T* out) {
+    const int64_t stride = static_cast<int64_t>(pass.inner), length = static_cast<int64_t>(pass.length), lines = static_cast<int64_t>(pass.outer) * stride;
+    const int64_t samples = length + static_cast<int64_t>(pass.size) - 1, part = std::max<int64_t>(16384, 4 * static_cast<int64_t>(pass.size));
+    const int64_t parts = std::max<int64_t>(1, samples / part), items = lines * parts;  // the last part takes the rest
+    const unsigned used = static_cast<unsigned>(std::min<int64_t>(parallel::choose_lanes(elements(pass), 65536 / sizeof(T)), items));
+    parallel::Shares shares(static_cast<uint64_t>(items), used, 2);
+    parallel::run_lanes(used, [&](unsigned lane) {
+        Follower<T, Max> follower(pass);
+        const bool every = pass.mode == SM_NDIMAGE_CONSTANT && std::isnan(pass.cval);
+        uint64_t item = 0, end = 0;
+        bool fresh = false;
+        while (shares.next(lane, 1, item, end, fresh)) for (; item < end; ++item) {
+            const int64_t line = static_cast<int64_t>(item) / parts, k = static_cast<int64_t>(item) % parts;
+            const int64_t first = line / stride * length * stride + line % stride;
+            if (parts == 1 && stride == 1 && !every && !simd::has_nan(in + first, static_cast<size_t>(length))) continue;
+            follower.line(in + first, out + first, stride, k * part, k + 1 == parts ? samples : (k + 1) * part);
+        }
+    });
+}
+
+// Whether to go line by line: how long that takes on so many lanes, and how long it takes many
+// lines at once, in nanoseconds. NaNs in one cluster are taken for spread out ones.
+bool few_nans(const Pass& pass, uint64_t nans, size_t width) {
+    const double size = static_cast<double>(pass.size), length = static_cast<double>(pass.length), lines = static_cast<double>(pass.outer * pass.inner);
+    const double count = static_cast<double>(elements(pass)), lanes = parallel::choose_lanes(elements(pass), 65536 / width);
+    const double ends = pass.mode == SM_NDIMAGE_CONSTANT && std::isnan(pass.cval) ? 5.0 * size * lines : 0.0;
+    const double covered = std::min(1.0, (3.0 * size * static_cast<double>(nans) + ends) / count);
+    const double looked = pass.inner == 1 ? 0.15 : 0.15 * static_cast<double>(pass.inner);
+    const double line = count * (7.0 * covered + looked) / std::min(lanes, covered > 0.5 ? lines : lanes);
+    const double together = 128.0 / static_cast<double>(width), groups = std::ceil(lines / together);
+    return line < 34.0 * length * std::ceil(groups / lanes);
+}
+
 template<class T> bool run(const Pass& pass, const T* in, T* out, int sign) {
-    const bool is_max = pass.kind == SM_NDIMAGE_MAXIMUM, along = pass.inner < 8, constant = pass.mode == SM_NDIMAGE_CONSTANT;
-    if (any_nan(in, elements(pass)) || (constant && std::isnan(pass.cval))) {
+    const bool is_max = pass.kind == SM_NDIMAGE_MAXIMUM, along = pass.inner < 8, narrow = pass.inner <= 64, constant = pass.mode == SM_NDIMAGE_CONSTANT;
+    const uint64_t nans = count_nans(in, elements(pass), narrow);
+    if (nans || (constant && std::isnan(pass.cval))) {
         // SciPy compares the constant in double.
         if (constant && !std::isnan(pass.cval) && static_cast<double>(static_cast<T>(pass.cval)) != pass.cval) return false;
-        if (along) is_max ? follow_along<T, true>(pass, in, out, sign) : follow_along<T, false>(pass, in, out, sign);
+        if (narrow && few_nans(pass, nans, sizeof(T))) {
+            std::unique_ptr<T[]> results(sign ? new T[elements(pass)] : nullptr);
+            T* const made = sign ? results.get() : out;
+            along ? run_along(pass, is_max, in, made, 0) : run_down(pass, is_max, in, made, 0);
+            is_max ? follow_lines<T, true>(pass, in, made) : follow_lines<T, false>(pass, in, made);
+            if (sign) parallel::parallel_for(elements(pass), 65536, [&](unsigned, uint64_t begin, uint64_t end) {
+                merge(sign, out + begin, made + begin, static_cast<int64_t>(end - begin));
+            });
+        } else if (along) is_max ? follow_along<T, true>(pass, in, out, sign) : follow_along<T, false>(pass, in, out, sign);
         else is_max ? follow_down<T, true>(pass, in, out, sign) : follow_down<T, false>(pass, in, out, sign);
         return true;
     }

@@ -3,7 +3,9 @@
 //
 // Floating-point kernels use FMIN and FMAX: a NaN in the window gives NaN and
 // a tie between zeros gives the sign those instructions prefer. Callers look
-// for both in the results and redo such windows in SciPy's order.
+// for both in the results and redo such windows in SciPy's order, which the
+// ordered kernels keep: inputs come in the order of the window, and the last of
+// equal values wins. They must not meet a NaN.
 #include "order_simd.hpp"
 
 #include <algorithm>
@@ -15,11 +17,14 @@ namespace sm::detail::ndimage::extreme {
 
 inline constexpr int max_inputs = 8;
 
-template<class T, bool Max> struct Kernels {
+template<class T, bool Max, bool Ordered = false> struct Kernels {
     using L = simd::Lanes<T>;
     using V = typename L::V;
+    static constexpr bool ordered = Ordered;
     static SM_SIMD_INLINE V best(V a, V b) noexcept {
-        if constexpr (Max) return L::max(a, b);
+        if constexpr (Ordered && Max) return L::pick_gt(a, b, a, b);
+        else if constexpr (Ordered) return L::pick_lt(a, b, a, b);
+        else if constexpr (Max) return L::max(a, b);
         else return L::min(a, b);
     }
 
@@ -155,22 +160,45 @@ template<class T, bool Max> struct Kernels {
         }
     }
 
-    // next[x] = best(carry[x], row[x]) and out[x] = best(next[x], suffix[x]).
+    // The same where the order counts: member s of sample j is order[j][s], and N stands for the padding.
+    template<int N> static void mix_in_order(T* row, size_t n, const int8_t (*order)[5], T padding) noexcept {
+        const auto group = [&](T* p) __attribute__((always_inline)) {
+            V v[N + 1], out[N];
+            simd::Interleaved<N>::load(p, v);
+            v[N] = L::splat(padding);
+            for (int j = 0; j < N; ++j) {
+                out[j] = v[order[j][0]];
+                for (int s = 1; s <= N; ++s) out[j] = best(out[j], v[order[j][s]]);
+            }
+            simd::Interleaved<N>::store(p, out);
+        };
+        size_t x = 0;
+        for (; x + N * L::count <= n; x += N * L::count) group(row + x);
+        if (x < n) {
+            T rest[N * L::count] = {};
+            std::memcpy(rest, row + x, (n - x) * sizeof(T));
+            group(rest);
+            std::memcpy(row + x, rest, (n - x) * sizeof(T));
+        }
+    }
+
+    // next[x] = best(carry[x], row[x]) and out[x] = best(suffix[x], next[x]): the
+    // rows of the suffix come first in the window.
     static void advance(const T* carry, const T* row, const T* suffix, T* next, T* out, size_t n) noexcept {
         if (n < L::count) {
             const T* two[2] = {carry, row};
             T sum[L::count];
             reduce<2>(two, sum, n);
             std::memcpy(next, sum, n * sizeof(T));
-            two[0] = sum;
-            two[1] = suffix;
+            two[0] = Ordered ? suffix : sum;
+            two[1] = Ordered ? sum : suffix;
             reduce<2>(two, out, n);
             return;
         }
         sweep(n, [&](size_t x) __attribute__((always_inline)) {
             const V v = best(L::load(carry + x), L::load(row + x));
             L::store(next + x, v);
-            L::store(out + x, best(v, L::load(suffix + x)));
+            L::store(out + x, Ordered ? best(L::load(suffix + x), v) : best(v, L::load(suffix + x)));
         });
     }
 };

@@ -105,7 +105,8 @@ inline Pass shortened(Pass pass) noexcept {
 // Whether that changes some window, and with it perhaps the sample it begins with.
 inline bool shortens(const std::vector<Pass>& passes) noexcept {
     return std::any_of(passes.begin(), passes.end(), [](const Pass& pass) {
-        return (pass.kind == SM_NDIMAGE_MINIMUM || pass.kind == SM_NDIMAGE_MAXIMUM) && shortened(pass).size != pass.size;
+        const Pass less = shortened(pass);
+        return (pass.kind == SM_NDIMAGE_MINIMUM || pass.kind == SM_NDIMAGE_MAXIMUM) && (less.size != pass.size || less.before != pass.before);
     });
 }
 

@@ -6,6 +6,8 @@
 //
 // A NaN in the window makes a result NaN here, until expect_nans(): from then on every
 // pass gives the NaN a window begins with and ignores all others, as the GPU's kernels do.
+// Zeros come out with either sign, until keep_order(): then with SciPy's, that of the
+// last zero in the window, as long as there is no NaN.
 #include "core/lane_memory.hpp"
 #include "extreme_kernels.hpp"
 #include "filters.hpp"
@@ -116,6 +118,14 @@ public:
                 if (i == 0) leader_[j] = static_cast<int8_t>(source);
                 if (source < 0) extra_[j] = plan.group.fill;
                 else members_[j] |= static_cast<uint8_t>(1 << source);
+                // The members by their last places in the window, the first of them repeated.
+                const int8_t member = static_cast<int8_t>(source < 0 ? plan.group_length : source);
+                int8_t* const order = order_of_[j];
+                if (i == 0) std::fill_n(order, 5, member);
+                int64_t from = plan.group_length;
+                while (from > 0 && order[from] != member) --from;
+                std::copy(order + from + 1, order + plan.group_length + 1, order + from);
+                order[plan.group_length] = member;
             }
         }
         if (by_blocks()) {
@@ -142,6 +152,11 @@ public:
         if (plan_.group.size > 1) raw_group_.reserve(static_cast<size_t>(right_ - left_));
         if (below_) below_->expect_nans();
     }
+    // To be followed by begin().
+    void keep_order() {
+        ordered_ = true;
+        if (below_) below_->keep_order();
+    }
     // Starts on a new array.
     void begin(const T* input) {
         input_ = input;
@@ -152,6 +167,8 @@ public:
 
     // Writes output row r. Consecutive rows are cheap; others start afresh.
     void row(int64_t r, T* out) {
+        if constexpr (std::is_floating_point_v<T>)
+            if (ordered_) return plan_.is_max ? whole_row<Kernels<T, true, true>>(r, out) : whole_row<Kernels<T, false, true>>(r, out);
         if (plan_.is_max) whole_row<Kernels<T, true>>(r, out);
         else whole_row<Kernels<T, false>>(r, out);
     }
@@ -160,6 +177,13 @@ private:
     template<class K> void whole_row(int64_t r, T* out) {
         row_of<K>(r, out);
         const size_t n = static_cast<size_t>(right_ - left_);
+        if constexpr (K::ordered) {
+            if (plan_.group.size < 2) return;
+            if (plan_.group_length == 2) K::template mix_in_order<2>(out, n, order_of_, plan_.group.fill);
+            else if (plan_.group_length == 3) K::template mix_in_order<3>(out, n, order_of_, plan_.group.fill);
+            else if (plan_.group_length == 4) K::template mix_in_order<4>(out, n, order_of_, plan_.group.fill);
+            return;
+        }
         const bool nans = nans_ && plan_.group.size > 1 && take_nans<K>(out, raw_group_.get(), n);
         if (plan_.group_length == 2) K::template mix<2>(out, n, members_, extra_);
         else if (plan_.group_length == 3) K::template mix<3>(out, n, members_, extra_);
@@ -235,7 +259,7 @@ private:
         const int64_t i = top - block_;
         const T* row = input_row(block_ + size + i - 1);
         if (i == 1) {
-            const T* two[2] = {row, suffix(1)};
+            const T* two[2] = {K::ordered ? suffix(1) : row, K::ordered ? row : suffix(1)};
             K::reduces[2](two, out, n);
             std::memcpy(carry_.get(), row, n * sizeof(T));
         } else {
@@ -367,11 +391,12 @@ private:
     uint8_t members_[4] = {};                     // of the window over a group, per sample
     T extra_[4] = {};
     int8_t leader_[4] = {};                       // its first member, -1 for the padding
+    int8_t order_of_[4][5] = {};                  // see Kernels::mix_in_order
     size_t pitch_ = 0;                            // between stored input rows
     Scratch<T> extended_, runs_[2], constant_, suffixes_, carry_, ring_;
     Scratch<T> raw_, raw_line_, raw_group_;       // rows with NaNs before those were taken out
     std::vector<uint8_t> nan_rows_;               // per row of the ring
-    bool nans_ = false;
+    bool nans_ = false, ordered_ = false;
     std::vector<int64_t> tags_, order_;
     std::vector<uint64_t> stamps_;
     uint64_t clock_ = 0;

@@ -3,10 +3,11 @@
 // lane streams once over its rows, holding intermediate rows in its L2 cache,
 // and dilation and erosion of a gradient or Laplacian share that sweep.
 //
-// NaNs, and zeros of both signs, make a result depend on SciPy's order of
-// comparisons. A lane that meets one stops the call, and the caller repeats it
-// with the exact passes of filters_cpu.cpp. Calls that need only be like the
-// GPU's go on: a zero may be of either sign, and NaNs are treated as the GPU does.
+// Zeros of both signs, and NaNs, make a result depend on SciPy's order of
+// comparisons. A lane that meets such zeros goes on with kernels that keep it.
+// One that meets a NaN stops the call, and the caller repeats it with the exact
+// passes of minmax_exact.cpp. Calls that need only be like the GPU's go on
+// either way: a zero may be of either sign, and NaNs are treated as the GPU does.
 #include "combine_rows.hpp"
 #include "minmax_rows.hpp"
 #include "sm/detail/parallel.hpp"
@@ -74,11 +75,15 @@ template<class T> bool make_chain(const Pass* passes, size_t count, const View& 
     return true;
 }
 
+// What to do about zeros of both signs and NaNs: as the GPU does; as SciPy does; or leave them to
+// the exact passes, because shortened windows do not have the samples in the same order.
+enum class Order { like_gpu, scipy, none };
+
 // One lane's stages for one strip of columns.
 template<class T> class Pipeline {
 public:
-    Pipeline(const std::vector<Chain<T>>& chains, Combine combine, const View& view, int64_t left, int64_t right, bool like_gpu)
-        : combine_(combine), view_(view), like_gpu_(like_gpu), left_(left), count_(static_cast<size_t>(right - left)), input_left_(left), input_right_(right) {
+    Pipeline(const std::vector<Chain<T>>& chains, Combine combine, const View& view, int64_t left, int64_t right, Order order)
+        : combine_(combine), view_(view), like_gpu_(order == Order::like_gpu), can_order_(order == Order::scipy), left_(left), count_(static_cast<size_t>(right - left)), input_left_(left), input_right_(right) {
         stages_.resize(chains.size());
         inputs_.resize(chains.size());
         for (size_t c = 0; c < chains.size(); ++c) {
@@ -111,16 +116,22 @@ public:
         begin();
         if constexpr (std::is_floating_point_v<T>) scanned_.assign(like_gpu_ ? 0 : static_cast<size_t>(view_.height) * stages_.size(), 0);
     }
-    // Writes row r of the result; false if it needs SciPy's order of comparisons.
+    // Writes row r of the result; false if a NaN has turned up that SciPy's order of comparisons matters for.
     bool row(int64_t r, T* out) {
+        if constexpr (std::is_floating_point_v<T>)
+            if (ordered_ && !none_around(r, no_nan)) return false;
         combined_row(r, out);
         if constexpr (std::is_floating_point_v<T>) {
-            if (nans_ || simd::all_nonzero_numbers(out, count_)) return true;
-            if (!like_gpu_) return settled(r, out);
-            if (!simd::has_nan(out, count_)) return true;
-            nans_ = true;
-            for (auto& chain : stages_)
-                if (!chain.empty()) chain.front().expect_nans();
+            if (nans_ || ordered_ || simd::all_nonzero_numbers(out, count_)) return true;
+            const bool nan = simd::has_nan(out, count_);
+            if (like_gpu_ ? !nan : !nan && !negative_zero_ && none_around(r, no_negative_zero)) return true;
+            if (!like_gpu_ && (nan || !can_order_ || !none_around(r, no_nan))) return false;
+            (like_gpu_ ? nans_ : ordered_) = true;
+            for (auto& chain : stages_) {
+                if (chain.empty()) continue;
+                if (like_gpu_) chain.front().expect_nans();
+                else chain.front().keep_order();
+            }
             begin();
             combined_row(r, out);
         }
@@ -151,18 +162,19 @@ private:
         if constexpr (std::is_integral_v<T> && sizeof(T) == 8)  // SciPy compares in double
             for (size_t i = 0; i < count_; ++i) out[i] = array::cast_double_ndimage<T>(static_cast<double>(out[i]));
     }
-    // The row holds a zero or a NaN. Zeros are safe unless a -0.0 went in.
-    bool settled(int64_t r, const T* out) {
-        if (negative_zero_ || simd::has_nan(out, count_)) return false;
-        // No boundary mode moves a row further from r than it was, except wrap,
-        // which moves it around the array.
+    // Whether the inputs of result row r are free of NaNs or of -0.0. No boundary mode moves a row
+    // further from r than it was, except wrap, which moves it around the array.
+    static constexpr uint8_t no_negative_zero = 1, no_nan = 2;
+    bool none_around(int64_t r, uint8_t what) {
         for (int64_t t = r - reach_; t <= r + reach_; ++t) {
             const int64_t source = extend(t, view_.height, SM_NDIMAGE_WRAP);
             for (size_t c = 0; c < inputs_.size(); ++c) {
-                uint8_t& seen = scanned_[c * static_cast<size_t>(view_.height) + static_cast<size_t>(source)];
-                if (!seen && simd::has_negative_zero(inputs_[c] + source * view_.width + input_left_, static_cast<size_t>(input_right_ - input_left_)))
-                    return false;
-                seen = 1;
+                uint8_t& known = scanned_[c * static_cast<size_t>(view_.height) + static_cast<size_t>(source)];
+                if (known & what) continue;
+                const T* const samples = inputs_[c] + source * view_.width + input_left_;
+                const size_t n = static_cast<size_t>(input_right_ - input_left_);
+                if (what == no_nan ? simd::has_nan(samples, n) : simd::has_negative_zero(samples, n)) return false;
+                known |= what;
             }
         }
         return true;
@@ -171,8 +183,8 @@ private:
     std::vector<std::vector<Stage<T>>> stages_;  // per chain, last stage first
     Combine combine_;
     View view_;
-    const bool like_gpu_;
-    bool nans_ = false;
+    const bool like_gpu_, can_order_;
+    bool nans_ = false, ordered_ = false;
     int64_t left_;
     size_t count_;
     int64_t input_left_, input_right_, reach_ = 0;
@@ -185,7 +197,7 @@ private:
 
 template<class T>
 bool run_chains(const std::vector<Chain<T>>& chains, Combine combine, const View& view, const std::vector<const T*>& inputs,
-                const T* original, T* output, bool like_gpu) {
+                const T* original, T* output, Order order) {
     // Rows a lane holds at a time, extra columns a strip has to compute, and rough cycles per vector and per row.
     int64_t held = 1, halo = 0, warmup = 0;
     double cycles = 2.0, row_cycles = 0;
@@ -231,7 +243,7 @@ bool run_chains(const std::vector<Chain<T>>& chains, Combine combine, const View
             for (int64_t item = static_cast<int64_t>(begin); item < static_cast<int64_t>(end); ++item) {
                 const int64_t at = item / rows * strip, r = item % rows;
                 if (at != current) {
-                    pipeline = std::make_unique<Pipeline<T>>(chains, combine, view, at, std::min(view.width, at + strip), like_gpu);
+                    pipeline = std::make_unique<Pipeline<T>>(chains, combine, view, at, std::min(view.width, at + strip), order);
                     current = at;
                 }
                 if (fresh || r % view.height == 0) pipeline->begin(inputs, original, r / view.height * view.height * view.width);
@@ -297,7 +309,7 @@ bool supported(const std::vector<Pass>& passes) {
 
 template<class T>
 bool run_typed(sm_context* context, const array::Shape& shape, const std::vector<std::vector<Pass>>& chains, Combine combine,
-               const void* input, void* output, bool like_gpu) {
+               const void* input, void* output, Order order) {
     const View main = main_view(shape, chains, sizeof(T));
     if (main.width > main.channels && static_cast<size_t>(main.width) * sizeof(T) < 8) return false;  // hardly a vector per row
     std::vector<std::vector<Piece>> pieces;
@@ -333,11 +345,11 @@ bool run_typed(sm_context* context, const array::Shape& shape, const std::vector
                 scratch.push_back(array::allocate(context, shape.elements * sizeof(T)));
                 to = reinterpret_cast<T*>(mutable_data(scratch.back().get()));
             }
-            if (!run_chains<T>({before[c][i]}, Combine::none, pieces[c][i].view, {inputs[c]}, source, to, like_gpu)) return false;
+            if (!run_chains<T>({before[c][i]}, Combine::none, pieces[c][i].view, {inputs[c]}, source, to, order)) return false;
             inputs[c] = to;
         }
     }
-    return run_chains(last, combine, *final_view, inputs, source, target, like_gpu);
+    return run_chains(last, combine, *final_view, inputs, source, target, order);
 }
 
 bool run(sm_context* context, const array::Shape& shape, uint32_t dtype, const std::vector<std::vector<Pass>>& all,
@@ -345,24 +357,26 @@ bool run(sm_context* context, const array::Shape& shape, uint32_t dtype, const s
     if (!shape.elements) return false;
     // Passes that only copy drop out. (They round 64-bit integers, which matters if nothing else does.)
     std::vector<std::vector<Pass>> chains = all;
+    Order order = like_gpu ? Order::like_gpu : Order::scipy;
     for (size_t c = 0; c < chains.size(); ++c) {
         std::erase_if(chains[c], minmax_identity);
+        if (order == Order::scipy && shortens(chains[c])) order = Order::none;
         for (Pass& pass : chains[c]) pass = shortened(pass);
         if (chains[c].empty() && !all[c].empty() && (dtype == SM_INT64 || dtype == SM_UINT64)) return false;
         if (!supported(chains[c])) return false;
     }
     switch (dtype) {
-    case SM_FLOAT64: return run_typed<double>(context, shape, chains, combine, input, output, like_gpu);
-    case SM_FLOAT32: return run_typed<float>(context, shape, chains, combine, input, output, like_gpu);
+    case SM_FLOAT64: return run_typed<double>(context, shape, chains, combine, input, output, order);
+    case SM_FLOAT32: return run_typed<float>(context, shape, chains, combine, input, output, order);
     case SM_BOOL:
-    case SM_UINT8: return run_typed<uint8_t>(context, shape, chains, combine, input, output, false);
-    case SM_UINT16: return run_typed<uint16_t>(context, shape, chains, combine, input, output, false);
-    case SM_UINT32: return run_typed<uint32_t>(context, shape, chains, combine, input, output, false);
-    case SM_UINT64: return run_typed<uint64_t>(context, shape, chains, combine, input, output, false);
-    case SM_INT8: return run_typed<int8_t>(context, shape, chains, combine, input, output, false);
-    case SM_INT16: return run_typed<int16_t>(context, shape, chains, combine, input, output, false);
-    case SM_INT32: return run_typed<int32_t>(context, shape, chains, combine, input, output, false);
-    case SM_INT64: return run_typed<int64_t>(context, shape, chains, combine, input, output, false);
+    case SM_UINT8: return run_typed<uint8_t>(context, shape, chains, combine, input, output, order);
+    case SM_UINT16: return run_typed<uint16_t>(context, shape, chains, combine, input, output, order);
+    case SM_UINT32: return run_typed<uint32_t>(context, shape, chains, combine, input, output, order);
+    case SM_UINT64: return run_typed<uint64_t>(context, shape, chains, combine, input, output, order);
+    case SM_INT8: return run_typed<int8_t>(context, shape, chains, combine, input, output, order);
+    case SM_INT16: return run_typed<int16_t>(context, shape, chains, combine, input, output, order);
+    case SM_INT32: return run_typed<int32_t>(context, shape, chains, combine, input, output, order);
+    case SM_INT64: return run_typed<int64_t>(context, shape, chains, combine, input, output, order);
     default: return false;
     }
 }
