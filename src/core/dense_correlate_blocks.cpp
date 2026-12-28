@@ -26,7 +26,6 @@ namespace sm::detail::dense_correlate {
 #if defined(__aarch64__) && defined(__ARM_NEON)
 namespace {
 using cpu::RowOps;
-using cpu::tune;
 
 // ---- vectors of the sums' type ------------------------------------------------
 template<class T> struct Simd;
@@ -246,7 +245,6 @@ struct Stage {
     int64_t widest = 0;                 // tile
     size_t entries = 0;                 // of the table
     int64_t prefetch_rows = 0;
-    int kind = tune("LF_DENSE_KIND", 2);
 };
 template<class T> constexpr int64_t unit = 4 * Simd<T>::N;  // outputs a kernel makes at once
 template<class T> constexpr int64_t whole_units(int64_t n) noexcept { return n - n % unit<T>; }
@@ -360,7 +358,7 @@ private:
                 const int64_t left = std::max<int64_t>(from, 0), right = std::min(to, st_.in_columns);
                 if (left < right)
                     cpu::prefetch(images_[g] + static_cast<size_t>((position + st_.prefetch_rows) * st_.in_columns + left) *
-                                                   st_.in.size, static_cast<size_t>(right - left) * st_.in.size, st_.kind);
+                                                   st_.in.size, static_cast<size_t>(right - left) * st_.in.size);
             }
             T* copy = reinterpret_cast<T*>(reinterpret_cast<double*>(copies_) + slot * pitch_);
             copy_row(row, from, to, copy);
@@ -465,9 +463,8 @@ bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* o
 
     // Tiles whose rows stay in the L1 cache, of a width that all blocks of the kernels divide.
     constexpr int64_t step = 96;
-    const int64_t budget = (static_cast<int64_t>(tune("LF_DENSE_KB", 96)) << 10) / static_cast<int64_t>(sizeof(T));
-    const int64_t tile = std::clamp<int64_t>(budget / static_cast<int64_t>(st.entries) / step * step, step,
-                                             tune("LF_DENSE_TILE", 960));
+    constexpr int64_t budget = (96 << 10) / static_cast<int64_t>(sizeof(T));
+    const int64_t tile = std::clamp<int64_t>(budget / static_cast<int64_t>(st.entries) / step * step, step, 960);
     // One tile for a remainder of up to half a tile more.
     for (int64_t begin = 0; begin < st.columns;) {
         const int64_t left = st.columns - begin, end = left <= tile + tile / 2 ? st.columns : begin + tile;
@@ -476,7 +473,7 @@ bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* o
         begin = end;
     }
     if (st.entries * static_cast<size_t>(st.widest + st.most - st.least) > size_t{1} << 27) return false;
-    st.prefetch_rows = std::clamp<int64_t>(tune("LF_DENSE_PF", 8192) / (st.widest * static_cast<int64_t>(st.in.size)), 1, 32);
+    st.prefetch_rows = cpu::rows_ahead(st.widest * static_cast<int64_t>(st.in.size));
 
     uint64_t work = 0, taps = 0;
     for (const Run<T>& run : st.runs) taps += run.count;
@@ -551,7 +548,7 @@ bool run_taps(const StencilSpec& spec, const TapTable& table, const void* input,
 
 bool run_blocks(const StencilSpec& spec, const TapTable& table, const void* input, void* output) {
     if (!spec.in_shape.elements || !spec.out_shape.elements || table.taps.empty() || table.is_complex_weights ||
-        !array::is_real(spec.in_dtype) || !array::is_real(spec.out_dtype) || tune("LF_OFF", 0))
+        !array::is_real(spec.in_dtype) || !array::is_real(spec.out_dtype))
         return false;
     // Taps that skip the outside rather than read a constant there.
     if (spec.omit_oob && !table.all_interior) return false;
@@ -588,7 +585,7 @@ static bool run_fir(const StencilSpec& spec, const void* input, void* output, bo
 }
 
 bool run_fir_blocks(const StencilSpec& spec, const void* input, void* output, bool correlate, void (*enter_lane)()) {
-    if (!spec.in_shape.elements || !spec.out_shape.elements || tune("LF_OFF", 0)) return false;
+    if (!spec.in_shape.elements || !spec.out_shape.elements) return false;
     return spec.out_dtype == SM_FLOAT32 ? run_fir<float>(spec, input, output, correlate, enter_lane)
                                         : run_fir<double>(spec, input, output, correlate, enter_lane);
 }

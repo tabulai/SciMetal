@@ -799,7 +799,7 @@ size_t uniform_stages(const array::Shape& shape, const std::vector<Pass>& passes
     // The pass by pass engine is as good for small images, unless it has to
     // convert: it takes integers one by one.
     const uint64_t least = uint64_t{1} << (array::is_float(in_dtype) && array::is_float(out_dtype) ? 16 : 14);
-    if (shape.elements < (tune("LF_UNI_LEAST", 1) ? least : 0) || passes.empty() || tune("LF_OFF", 0)) return 0;
+    if (shape.elements < least || passes.empty()) return 0;
     const unsigned lanes = parallel::hardware_lanes();
     size_t stages = 0;
     for (size_t i = 0; i < passes.size(); ++stages) {

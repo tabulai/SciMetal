@@ -13,19 +13,16 @@
 
 namespace sm::detail::cpu {
 
-inline int tune(const char* name, int fallback) {
-    const char* v = std::getenv(name);
-    return v ? std::atoi(v) : fallback;
-}
-
-// Rows are read tile by tile, a pattern the hardware prefetchers lose at every tile's edge.
-inline void prefetch(const void* p, size_t bytes, int kind = 2) noexcept {
+// Brings a block of memory into the L2 cache. Engines that read rows tile by
+// tile need it: the hardware prefetchers lose the pattern at every tile's edge.
+inline void prefetch(const void* p, size_t bytes) noexcept {
     const char* line = static_cast<const char*>(p);
-    if (kind == 0) for (size_t offset = 0; offset < bytes; offset += 128) __builtin_prefetch(line + offset, 0, 0);
-    else if (kind == 1) for (size_t offset = 0; offset < bytes; offset += 128) __asm__("prfm pldl2strm, [%0]" : : "r"(line + offset));
-    else if (kind == 2) for (size_t offset = 0; offset < bytes; offset += 128) __builtin_prefetch(line + offset, 0, 2);
-    else if (kind == 3) for (size_t offset = 0; offset < bytes; offset += 128) __builtin_prefetch(line + offset, 0, 3);
+    for (size_t offset = 0; offset < bytes; offset += 128) __builtin_prefetch(line + offset, 0, 2);
 }
+// How many rows ahead, for tiles of `row_bytes`: far enough for the memory's
+// latency, and no further because rows a power of two apart compete for the
+// few ways of a cache set.
+constexpr int64_t rows_ahead(int64_t row_bytes) noexcept { return std::clamp<int64_t>(4096 / row_bytes, 2, 32); }
 
 // Output bytes from which stores go around the caches. Lanes would only push
 // each other's lines out of them, and whoever reads the result next finds it

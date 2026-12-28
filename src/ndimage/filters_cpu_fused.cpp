@@ -30,7 +30,6 @@ namespace {
 using namespace kernels;
 using cpu::prefetch;
 using cpu::RowOps;
-using cpu::tune;
 
 // ---- kernels by weights and destination -------------------------------------
 using OneRow = void (*)(const Taps&, const double* const*, size_t, void*, size_t) noexcept;
@@ -154,7 +153,6 @@ struct Stage {
     size_t ring_rows = 0, pitch = 0;
     int64_t max_run = 0;
     int64_t prefetch_rows = 0;
-    int kind = tune("LF_PF_KIND", 2);
 };
 
 constexpr int64_t up8(int64_t n) noexcept { return (n + 7) & ~int64_t{7}; }
@@ -410,7 +408,7 @@ void Lane::down_then_across(int64_t y0, int64_t y1, size_t k0, size_t k1) {
             const uint8_t* row = source_row(y);
             if (y + st_.prefetch_rows < down.length && ahead < ahead_end)
                 prefetch(source_row(y + st_.prefetch_rows) + static_cast<size_t>(ahead) * st_.in.size,
-                         static_cast<size_t>(ahead_end - ahead) * st_.in.size, st_.kind);
+                         static_cast<size_t>(ahead_end - ahead) * st_.in.size);
             if (!partly) return load_columns(row, lo, p1, slot);
             if (fresh_begin) load_columns(row, lo, lo + static_cast<int64_t>(fresh_begin), slot);
             if (fresh_end < width) load_columns(row, lo + static_cast<int64_t>(fresh_end), p1, slot + fresh_end);
@@ -503,7 +501,7 @@ void Lane::ring_then_down(int64_t y0, int64_t y1, size_t k0, size_t k1) {
             }
             const uint8_t* row = source_row(y);
             if (y + st_.prefetch_rows < down.length)
-                prefetch(source_row(y + st_.prefetch_rows) + start, width * st_.in.size, st_.kind);
+                prefetch(source_row(y + st_.prefetch_rows) + start, width * st_.in.size);
             if (chain.has_across) return across_row(chain, row, o0, o1, slot);
             if (!partly) return load_inside(row + start, slot, width);
             if (fresh_end < width)
@@ -630,7 +628,7 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
         else if (out_dtype == SM_FLOAT64)
             chain.last = st.stream ? kernels_of<DoublesStreamed>(last) : kernels_of<Doubles>(last);
         else chain.last = st.stream ? kernels_of<FloatsStreamed>(last) : kernels_of<Floats>(last);
-        if (in_dtype == SM_FLOAT32 && out_dtype == SM_FLOAT32 && !tune("LF_EXACT", 0)) {
+        if (in_dtype == SM_FLOAT32 && out_dtype == SM_FLOAT32) {
             const auto bound = [&](Axis& axis, bool is_last) {
                 Kernels& kernels = is_last ? chain.last : chain.middle;
                 if (!is_last) kernels = with_bounded<BoundedDoubles<DoublesViaFloat>>(kernels, axis.taps);
@@ -675,30 +673,30 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
     st.ring_rows = st.down ? st.down->taps.size + 1 : 0;
     st.cuts = {0};
     if (st.down) {
-        const int64_t ring_bytes = static_cast<int64_t>(tune("LF_RING_KB", 96)) << 10;
+        // The ring should leave some room in the 128 KB of L1.
+        constexpr int64_t ring_bytes = 96 << 10;
         const int64_t fit = ring_bytes / static_cast<int64_t>(8 * st.ring_rows) & ~int64_t{15};
-        const int64_t tile = std::clamp<int64_t>(fit, tune("LF_TILE_MIN", 64), tune("LF_TILE_MAX", 2048));
+        const int64_t tile = std::clamp<int64_t>(fit, 64, 2048);
         int64_t next = tile;
         // The first tile also computes the columns before the row.
         if (overlap) next = std::max<int64_t>(16, (tile - st.before - st.after) & ~int64_t{15});
         for (; next + 8 < layout.columns; next += tile) st.cuts.push_back(next);
     } else {
-        const int64_t segment = tune("LF_SEGMENT", 4096);
+        constexpr int64_t segment = 4096;
         for (int64_t next = segment; next + segment / 4 < layout.columns; next += segment) st.cuts.push_back(next);
     }
     st.cuts.push_back(layout.columns);
     for (size_t k = 0; k + 1 < st.cuts.size(); ++k) st.widest = std::max(st.widest, st.cuts[k + 1] - st.cuts[k]);
     st.pitch = static_cast<size_t>(up8(st.widest + (overlap ? st.before + st.after : 0)) + 8);
-    st.prefetch_rows = std::clamp<int64_t>((static_cast<int64_t>(tune("LF_PREFETCH_KB", 8)) << 10) / (st.widest * static_cast<int64_t>(st.in.size)), 2, 32);
+    st.prefetch_rows = cpu::rows_ahead(st.widest * static_cast<int64_t>(st.in.size));
 
     // Rows handled in one go: the carries of so many rows should stay in the L2 cache.
-    st.max_run = overlap ? tune("LF_MAX_RUN", static_cast<int>(std::clamp<int64_t>((int64_t{1} << 16) / keep, 64, 1024)))
-                         : layout.rows;
+    st.max_run = overlap ? std::clamp<int64_t>((int64_t{1} << 16) / keep, 64, 1024) : layout.rows;
 
     uint64_t work = 0;
     if (sm_checked_mul(shape.elements, work_per_element, &work) != SM_OK) work = UINT64_MAX;
-    const unsigned lanes = static_cast<unsigned>(std::clamp<uint64_t>(
-        work / min_work_per_lane, 1, static_cast<uint64_t>(tune("LF_LANES", static_cast<int>(parallel::hardware_lanes())))));
+    const unsigned lanes =
+        static_cast<unsigned>(std::clamp<uint64_t>(work / min_work_per_lane, 1, parallel::hardware_lanes()));
     cpu::Grid grid;
     grid.sections = layout.sections;
     grid.rows = static_cast<uint64_t>(layout.rows);
@@ -724,7 +722,7 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
 } // namespace
 
 size_t fused_stages(const array::Shape& shape, const std::vector<Pass>& passes) {
-    if (!shape.elements || passes.empty() || tune("LF_OFF", 0)) return 0;
+    if (!shape.elements || passes.empty()) return 0;
     size_t stages = 0;
     for (size_t i = 0; i < passes.size(); ++stages) {
         if (!covers(passes[i])) return 0;
@@ -786,7 +784,7 @@ bool one_trip(const std::vector<std::vector<Pass>>& tails) {
 bool run_fused_composite(const array::Shape& shape, const std::vector<std::vector<Pass>>& chains,
                          const std::vector<Combine>& combine, uint32_t in_dtype, uint32_t out_dtype, const void* input,
                          void* output, const std::function<void*(size_t)>& scratch) {
-    if (!shape.elements || chains.empty() || tune("LF_OFF", 0)) return false;
+    if (!shape.elements || chains.empty()) return false;
     for (const auto& chain : chains)
         if (chain.empty() || !std::all_of(chain.begin(), chain.end(), covers)) return false;
     for (size_t k = 0; k < chains.size();) {
