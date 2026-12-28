@@ -319,14 +319,16 @@ BufferPtr run_cpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan,
     return result;
 }
 
-BufferPtr run_cpu_rank(sm_context* context, const RankPlan& plan, const void* input) {
+BufferPtr run_cpu_rank(sm_context* context, const RankPlan& plan, const void* input, uint64_t patience) {
     uint64_t bytes = 0;
     if (sm_checked_mul(plan.shape.elements, array::dtype_size(plan.out_dtype), &bytes) != SM_OK)
         throw Error(SM_EOVERFLOW, "output array byte size overflows");
     BufferPtr result = array::allocate(context, bytes);
     if (!plan.shape.elements) return result;
     void* out_ptr = mutable_data(result.get());
-    if (run_cpu_rank_sliding(plan, input, out_ptr) || run_cpu_rank_network(plan, input, out_ptr)) return result;
+    if (run_cpu_rank_sliding(plan, input, out_ptr)) return result;
+    const RankOutcome outcome = run_cpu_rank_network(plan, input, out_ptr, patience);
+    if (outcome != RankOutcome::declined) return outcome == RankOutcome::done ? std::move(result) : nullptr;
     switch (plan.in_dtype) {
     case SM_FLOAT64: rank_typed<double>(plan, input, out_ptr); break;
     case SM_FLOAT32: rank_typed<float>(plan, input, out_ptr); break;

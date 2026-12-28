@@ -7,19 +7,19 @@ Covers 15 functions:
   ``morphological_gradient``, ``morphological_laplace``, ``white_tophat``,
   ``black_tophat``
 
-Separable rectangular operations (including multi-stage ``grey_opening``,
-``grey_closing``, ``morphological_gradient``, ``morphological_laplace``,
-``white_tophat``, and ``black_tophat`` when output dtype matches input dtype)
-fuse into a single Metal command buffer on the GPU in ``fast`` / ``refined``
-modes and run via threaded van Herk / Gil-Werman on the P-cores in ``strict``
-mode (bit-identical to SciPy 1.18.1 arm64).
+The CPU engines work in the array's own dtype, many pixels to an instruction, and
+return what SciPy 1.18.1 returns on arm64 in every precision mode. Separable
+rectangular operations, and those made of two dense filters, take a single sweep
+over the array when the output dtype matches the input dtype. Rank filters run
+selection networks planned for their window; for long windows along one axis they
+keep the samples of a line sorted instead.
 
-Dense non-separable footprints, non-flat structuring elements, and N-D
-rank/median/percentile filters run via Metal compute kernels (with dedicated
-tiled register-only sorting/Forgetful-Selection networks for 2-D 3x3, 5x5,
-and 7x7 medians and general Forgetful Selection up to buffer size 64) in
-``fast`` / ``refined`` modes and via threaded P-core CPU engines in ``strict``
-mode.
+In ``fast`` / ``refined`` modes the GPU takes the calls it wins: separable
+operations on large float64 arrays, fused into a single Metal command buffer,
+2-D 3x3, 5x5 and 7x7 medians of large float arrays (tiled register-only
+sorting/Forgetful-Selection networks), and large float arrays with a structuring
+element. It has kernels for the other footprints and ranks too, which run when it
+is chosen with ``set_device("gpu")``.
 """
 from __future__ import annotations
 

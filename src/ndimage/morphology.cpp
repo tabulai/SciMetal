@@ -3,6 +3,7 @@
 #include "morphology.hpp"
 #include "morphology_kernels.h"
 #include "core/router.hpp"
+#include "sm/detail/parallel.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -22,6 +23,10 @@ namespace {
 constexpr router::Family dense_minmax_family{"ndimage.minmax_filter", uint64_t{440} << 20};
 constexpr router::Family rank_family{"ndimage.rank_filter", uint64_t{72} << 20};
 constexpr uint64_t single_rank_advantage = 8;  // of the CPU for float32 over float64
+// Many windows with NaNs, or with zeros of both signs, hold the CPU up. From this size on the GPU,
+// which pays no regard to them, takes over once they have cost every lane about 0.3 ms.
+constexpr router::Family special_rank_family{"ndimage.rank_filter", uint64_t{1} << 20};
+constexpr uint64_t special_rank_samples = 20000;  // per lane
 
 constexpr uint64_t gpu_max_morph_work = uint64_t{1} << 37;
 constexpr double float32_overflow_threshold = 0x1.ffffffp127;
@@ -479,21 +484,25 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
         std::string reason;
         if (!shape.elements) {
             result = array::allocate(context, 0);
-        } else if (decision.engine == SM_EXECUTION_GPU) {
+        } else {
 #if defined(SM_ENABLE_METAL)
-            const bool allow_fallback = options->execution == SM_EXECUTION_AUTO;
-            result = ndimage::run_gpu_rank(context, plan, *input, allow_fallback, reason);
-            if (result) {
-                compute_dtype = SM_FLOAT32;
-            } else {
-                engine = SM_EXECUTION_CPU;
-                result = ndimage::run_cpu_rank(context, plan, input->data);
+            if (engine == SM_EXECUTION_CPU && sm::detail::array::is_float(input->dtype) &&
+                router::decide(context, ndimage::special_rank_family, route, input->dtype,
+                               ndimage::routing_work(shape, plan.taps)).engine == SM_EXECUTION_GPU) {
+                result = ndimage::run_cpu_rank(context, plan, input->data,
+                                               ndimage::special_rank_samples * sm::detail::parallel::hardware_lanes());
+                if (!result) engine = SM_EXECUTION_GPU;
+            }
+            if (engine == SM_EXECUTION_GPU) {
+                const bool allow_fallback = options->execution == SM_EXECUTION_AUTO;
+                result = ndimage::run_gpu_rank(context, plan, *input, allow_fallback, reason);
+                if (result) compute_dtype = SM_FLOAT32;
+                else engine = SM_EXECUTION_CPU;
             }
 #else
-            throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
+            if (engine == SM_EXECUTION_GPU) throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
 #endif
-        } else {
-            result = ndimage::run_cpu_rank(context, plan, input->data);
+            if (!result) result = ndimage::run_cpu_rank(context, plan, input->data);
         }
         array::publish(out, std::move(result), out_dtype, shape);
         array::report(info, engine, compute_dtype, reason.c_str());

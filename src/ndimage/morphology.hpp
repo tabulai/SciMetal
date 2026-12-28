@@ -56,11 +56,14 @@ struct RankPlan {
 
 // CPU engines (threaded across P-cores, bit-identical to SciPy 1.18.1 arm64).
 BufferPtr run_cpu_dense_minmax(sm_context*, const DenseMinMaxPlan&, const void* input);
-BufferPtr run_cpu_rank(sm_context*, const RankPlan&, const void* input);
+// Windows that mix NaNs with numbers, or zeros of both signs, are selected from one by one: null
+// if the vectorized engine meets more than `patience` samples in such windows.
+BufferPtr run_cpu_rank(sm_context*, const RankPlan&, const void* input, uint64_t patience = UINT64_MAX);
 
-// Vectorized rank engine (rank_simd.cpp) and the one for long windows along one axis (rank_sliding.cpp).
-// They return false for windows they leave to another.
-bool run_cpu_rank_network(const RankPlan&, const void* input, void* output);
+// The vectorized rank engine (rank_simd.cpp), and the one for long windows along one axis
+// (rank_sliding.cpp), which returns false for windows it leaves to another.
+enum class RankOutcome { declined, done, gave_up /* the output is incomplete */ };
+RankOutcome run_cpu_rank_network(const RankPlan&, const void* input, void* output, uint64_t patience);
 bool run_cpu_rank_sliding(const RankPlan&, const void* input, void* output);
 
 // Vectorized dense min/max engine (dense_simd.cpp). Returns false for footprints it leaves to the scalar one.
