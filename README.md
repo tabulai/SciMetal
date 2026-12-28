@@ -124,6 +124,61 @@ in the current context. Functions exposed directly from SciPy leave that record 
 `precision(...)` and `device(...)` apply within a `with` block in the current thread or
 task. The setters `set_precision`, `set_device`, and `set_small_inputs` change process-wide defaults.
 
+## Unreleased: new engines
+
+Median times on an M1 Ultra (16 performance cores, 64-core GPU, macOS 26.5.1, SciPy 1.18.1),
+version 0.1.2 and this one in alternating bursts:
+
+| Workload | 0.1.2 `fast` | now | 0.1.2 `strict` | now |
+|---|---:|---:|---:|---:|
+| `gaussian_filter` 4096², σ=3 (`float64`) | 3.66 ms | 1.81 ms (2.0×) | 7.27 ms | 3.91 ms (1.9×) |
+| `gaussian_laplace` 4096², σ=3 (`float64`) | 6.03 ms | 2.68 ms (2.3×) | 14.9 ms | 7.68 ms (1.9×) |
+| `sobel` 4096² (`float64`) | 1.99 ms | 1.44 ms (1.4×) | 4.12 ms | 1.47 ms (2.8×) |
+| `sobel` 1024² (`float64`) | 0.94 ms | 0.10 ms (9×) | 0.80 ms | 0.22 ms (3.7×) |
+| `minimum_filter` 4096², size 15 (`uint8`) | 3.60 ms | 0.30 ms (12×) | 5.51 ms | 0.34 ms (16×) |
+| `median_filter` 4096², 5×5 (`float64`) | 2.99 ms | 1.34 ms (2.2×) | 406 ms | 5.19 ms (78×) |
+| `percentile_filter` 4096², p=25, 5×5 (`float64`) | 16.3 ms | 1.31 ms (12×) | 419 ms | 6.09 ms (69×) |
+| `median_filter` 256³, 3×3×3 (`float32`) | 21.2 ms | 1.49 ms (14×) | 454 ms | 4.43 ms (103×) |
+| `grey_opening` 4096², size 15 (`float64`) | 3.36 ms | 1.73 ms (2.0×) | 12.5 ms | 4.32 ms (2.9×) |
+| `distance_transform_edt` 2048², solid square | 5.90 ms | 0.39 ms (15×) | 5.93 ms | 0.39 ms (15×) |
+| `label` 2048², random mask | 0.78 ms | 0.26 ms (3.0×) | 0.78 ms | 0.29 ms (2.7×) |
+| `fft2` 4096² (`complex128`) | 6.45 ms | 3.17 ms (2.0×) | 201 ms | 17.8 ms (11×) |
+| `fft` 4096 × 4096 (`complex64`) | 2.03 ms | 1.63 ms (1.2×) | 2.01 ms | 1.65 ms (1.2×) |
+| `fftconvolve` 4096² × 4096² (`float64`) | 24.1 ms | 8.43 ms (2.9×) | 184 ms | 179 ms (1.0×) |
+| `convolve` 2^24 × 1025 (`float64`) | 3.83 ms | 1.69 ms (2.3×) | 128 ms | 132 ms (1.0×) |
+| `savgol_filter` 4096², window 31 (`float32`) | 8.82 ms | 1.13 ms (7.8×) | 118 ms | 8.27 ms (14×) |
+| `freqz_sos` 24 sections × 65,536 | 1.46 ms | 0.19 ms (7.9×) | 23.0 ms | 0.19 ms (125×) |
+| `voigt_profile` 2^20 (`float32`) | 0.54 ms | 0.083 ms (6.5×) | 64.8 ms | 4.40 ms (15×) |
+
+What gains least: complex64 and float32 transforms, linear filters on volumes of more than
+about 160³ samples, and strict FFT convolutions, which SciPy computes.
+
+New helpers:
+
+- `scimetal.asarray(x)` copies an array into memory that the CPU and the GPU share. Calls read
+  such arrays where they are, as they do the results of earlier calls: worthwhile for an image
+  that several filters start from.
+- `scimetal.batch_map(function, items, workers=4)` yields `function(item)` for many arrays, with
+  several calls overlapping.
+- `scimetal.warm_up()` starts Metal in the background, which otherwise takes the first call 50 to
+  100 ms. Not for programs that `fork()` afterwards.
+
+What to know:
+
+- The engine is chosen per call by the times expected of the CPU and the GPU. More `fast` calls
+  than before run on the cores, many of them in double precision; `last_route()` tells.
+- Rank filters and footprints of a new shape get a GPU kernel compiled for them in the
+  background. Until it is ready, 0.1 to 0.6 s the first time, the engines that are there answer,
+  with the same results.
+- NaNs, infinities and zeros of both signs: `strict` calls and small `fast` calls follow SciPy
+  bit for bit. Large `fast` calls on floating-point arrays follow the GPU's conventions: a zero
+  may have either sign where a window holds both; NaN ranks above every number in rank, median and
+  percentile filters, as in `numpy.sort`; a minimum or maximum is NaN if the first sample of the
+  window is, taken axis by axis for rectangular windows, and passes over NaNs elsewhere.
+- One call keeps up to 16 cores busy. Linear and rank filters leave more to the GPU while other
+  threads or processes want the cores. If many of them filter large arrays at the same time,
+  `scimetal.set_device("gpu")` gives the highest total throughput.
+
 ## New in 0.1.2
 
 | Public SciMetal function | Native workload |
@@ -147,8 +202,8 @@ use `scipy.special.voigt_profile`.
 
 To time all five public calls against SciPy on your Mac, run
 `.venv/bin/python bench/segmentation_signal_voigt.py` after building the Metal
-preset. On the M1 Ultra with SciPy 1.18.1, median times over five warm calls
-were 1.84 ms for a 2048² random-mask distance transform (10.73 ms for a
+preset. On the M1 Ultra with SciPy 1.18.1, the median times of version 0.1.2 over five
+warm calls were 1.84 ms for a 2048² random-mask distance transform (10.73 ms for a
 solid square), 1.30 ms for labeling the same random mask, and 0.73 ms for
 1,048,576 fixed-width Voigt samples. A batch of 64 × 65,536 samples with a
 31-point cubic Savitzky–Golay filter took 1.63 ms on the native CPU route.
@@ -192,10 +247,11 @@ run `cmake --preset metal -U SM_FAMILIES` before rebuilding to pick up
   `laplace` and their relatives) divide the rows of an array between the GPU and the
   performance cores, or leave a medium-sized array to the cores alone. `last_route()` then
   reports `engine="cpu"` with `compute_dtype="float32"`. The result is the same bit for bit,
-  however the rows were divided. Below the crossover (for a Gaussian of sigma 3 about 512 ×
-  512, or 1500 × 1500 if the output is an integer type) they compute in double precision,
-  and at any size if all values are too small for the digits of single precision (below about
-  1e-28; about 1e-12 for `gaussian_gradient_magnitude`, which squares them).
+  however the rows were divided. Smaller arrays are computed in double precision: for a Gaussian
+  of sigma 3 below about 512 × 512, or 1500 × 1500 for `float64`, 32- and 64-bit integer input
+  and for results of an integer type. So are arrays of any size if all values are too small for
+  the digits of single precision (below about 1e-28; about 1e-12 for
+  `gaussian_gradient_magnitude`, which squares them).
 - **`refined`**: single-precision compute plus a double-precision correction where one
   exists; otherwise behaves as `fast`.
 - **`strict`** keeps double-precision work on the CPU. `signal.convolve2d` and

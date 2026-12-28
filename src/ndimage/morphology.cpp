@@ -220,12 +220,13 @@ static uint64_t routing_work(const array::Shape& shape, const MorphTapTable& tap
     return sm_checked_mul(shape.elements, taps.taps.size(), &work) == SM_OK ? work : UINT64_MAX;
 }
 
-// The engine for a call by what `times` expects of both, if there is a choice. The CPU is
-// to answer in single precision (see stand_in) while the GPU, which gets such calls from
+// The engine for a call by what `times` expects of both, if there is a choice: floating-point
+// arrays that are too small to be `loose` keep their digits, and SciPy's results, on the CPU.
+// It is to answer in single precision (see stand_in) while the GPU, which gets such calls from
 // then on, is not ready yet: the same call has to give the same bits every time.
-static router::Decision decide(sm_context* context, const sm_route_options& route, uint32_t dtype, auto&& times) {
+static router::Decision decide(sm_context* context, const sm_route_options& route, uint32_t dtype, bool loose, auto&& times) {
 #if defined(SM_ENABLE_METAL)
-    if (route.execution == SM_EXECUTION_AUTO) {
+    if (route.execution == SM_EXECUTION_AUTO && (loose || !array::is_float(dtype))) {
         const SelectionTimes expected = times();
         router::Decision decision = router::decide(context, expected, route, dtype);
         decision.compiling = expected.compiling;
@@ -234,7 +235,7 @@ static router::Decision decide(sm_context* context, const sm_route_options& rout
         return decision;
     }
 #else
-    (void)times;
+    (void)times, (void)loose;
 #endif
     return router::decide(context, router::Times{}, route, dtype);
 }
@@ -386,9 +387,9 @@ sm_status sm_ndimage_minmax_filter(sm_context* context, const sm_array* input,
             out_dtype != SM_FLOAT32)
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
 
-        const router::Decision decision =
-            ndimage::decide(context, route, input->dtype, [&] { return ndimage::footprint_times(context, *input, plan); });
         const bool loose = ndimage::is_loose(context, ndimage::loose_minmax_family, route, input->dtype, ndimage::routing_work(shape, plan.taps));
+        const router::Decision decision =
+            ndimage::decide(context, route, input->dtype, loose, [&] { return ndimage::footprint_times(context, *input, plan); });
 
         sm::detail::BufferPtr result;
         uint32_t engine = SM_EXECUTION_CPU, compute_dtype = input->dtype;
@@ -433,10 +434,10 @@ sm_status sm_ndimage_dense_composite_filter(sm_context* context, const sm_array*
             route.execution = SM_EXECUTION_CPU;
         if (route.precision == SM_PRECISION_STRICT && route.execution == SM_EXECUTION_GPU && dtype != SM_FLOAT32)
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
-        const router::Decision decision =
-            ndimage::decide(context, route, dtype, [&] { return ndimage::footprint_times(context, *input, first, &second); });
         const bool loose = ndimage::is_loose(context, ndimage::loose_minmax_family, route, dtype,
                                              std::min(ndimage::routing_work(shape, first.taps), ndimage::routing_work(shape, second.taps)));
+        const router::Decision decision =
+            ndimage::decide(context, route, dtype, loose, [&] { return ndimage::footprint_times(context, *input, first, &second); });
         const uint64_t bytes = shape.elements * array::dtype_size(dtype);
         const bool chained = op != ndimage::DenseComposite::gradient && op != ndimage::DenseComposite::laplace;
 
@@ -573,9 +574,9 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
                 out_dtype != SM_FLOAT32)
                 throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
 
-            const router::Decision decision =
-                ndimage::decide(context, route, input->dtype, [&] { return ndimage::footprint_times(context, *input, mm); });
             const bool loose = ndimage::is_loose(context, ndimage::loose_minmax_family, route, input->dtype, ndimage::routing_work(shape, mm.taps));
+            const router::Decision decision =
+                ndimage::decide(context, route, input->dtype, loose, [&] { return ndimage::footprint_times(context, *input, mm); });
 
             sm::detail::BufferPtr result;
             uint32_t engine = SM_EXECUTION_CPU, compute_dtype = input->dtype;
@@ -599,9 +600,9 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
             out_dtype != SM_FLOAT32)
             throw Error(SM_ENOTSUP, "strict precision keeps non-float32 outputs on the CPU");
 
-        const router::Decision decision =
-            ndimage::decide(context, route, input->dtype, [&] { return ndimage::rank_times(context, *input, plan); });
         const bool loose = ndimage::is_loose(context, ndimage::loose_rank_family, route, input->dtype, ndimage::routing_work(shape, plan.taps));
+        const router::Decision decision =
+            ndimage::decide(context, route, input->dtype, loose, [&] { return ndimage::rank_times(context, *input, plan); });
         if (!loose && shape.ndim == 1 && out_dtype == input->dtype &&
             ndimage::holds_special(*input, shape.elements, route.precision == SM_PRECISION_STRICT))
             throw Error(SM_ENOTSUP, "SciPy has an algorithm of its own for 1-D arrays, with its own order of NaNs and zeros of both signs");

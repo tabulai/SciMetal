@@ -65,7 +65,7 @@ BufferPtr run_cpu_rank(sm_context*, const RankPlan&, const void* input, bool loo
 // (rank_sliding.cpp). They return false for windows they leave to another.
 bool run_cpu_rank_network(const RankPlan&, const void* input, void* output, bool loose);
 bool cpu_ranks_by_network(const RankPlan&);
-bool run_cpu_rank_sliding(const RankPlan&, const void* input, void* output);
+bool run_cpu_rank_sliding(const RankPlan&, const void* input, void* output, bool loose);
 // Roughly what a call takes, in nanoseconds: of the network's program, or about that of the scalar
 // engine where there is none.
 double cpu_rank_time(const RankPlan&);

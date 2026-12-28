@@ -82,6 +82,30 @@ def test_windows_longer_than_a_line_follow_scipy():
         np.testing.assert_array_equal(actual, getattr(scipy_ndimage, name)(x, size=(3, 19)), strict=True)
 
 
+@pytest.mark.parametrize("dtype", ["f", "d"])
+@pytest.mark.parametrize("size", [(91, 1), (1, 251)])
+def test_long_windows_along_one_axis(size, dtype):
+    # These have an algorithm of their own. Strictly, zeros have SciPy's signs; in large calls NaNs come last.
+    x = special((400, 500), dtype, 8, nans=0)
+    with scimetal.precision("strict"):
+        assert_same_bits(ndimage.median_filter(x, size), scipy_ndimage.median_filter(x, size))
+    if size[0] > 1:
+        x[np.random.default_rng(9).random(x.shape) < .05] = np.nan
+        ordered = np.sort(windows(x, size).reshape(*x.shape, -1), axis=-1)
+        for rank in (45, 80, 89):
+            np.testing.assert_array_equal(ndimage.rank_filter(x, rank, size=size), ordered[..., rank], strict=True)
+
+
+@pytest.mark.parametrize("shape", [(100_000, 3), (200_000, 2), (300, 300, 3)])
+def test_footprints_on_narrow_arrays_keep_their_digits(shape):
+    x = np.random.default_rng(10).standard_normal(shape)
+    footprint = CROSS if len(shape) == 2 else np.stack([CROSS] * 2, axis=-1)
+    heights = np.random.default_rng(11).standard_normal(footprint.shape)
+    for name, options in (("minimum_filter", {}), ("morphological_gradient", {}), ("grey_erosion", dict(structure=heights))):
+        actual = getattr(ndimage, name)(x, footprint=footprint, **options)
+        np.testing.assert_array_equal(actual, getattr(scipy_ndimage, name)(x, footprint=footprint, **options), strict=True)
+
+
 def test_first_and_later_calls_give_the_same_bits():
     # The GPU gets such a footprint once its kernel is compiled; until then others answer.
     random = np.random.default_rng()

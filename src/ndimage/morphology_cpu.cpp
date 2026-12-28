@@ -196,7 +196,7 @@ void dispatch_dense_minmax_in(const DenseMinMaxPlan& plan, const void* input_raw
 }
 
 template<class InT>
-void rank_typed(const RankPlan& plan, const void* input_raw, void* output_raw) {
+void rank_typed(const RankPlan& plan, const void* input_raw, void* output_raw, bool loose) {
     using MemT = std::conditional_t<std::is_same_v<InT, BoolTag>, uint8_t, InT>;
     const MemT* src = static_cast<const MemT*>(input_raw);
     const uint32_t ndim = plan.shape.ndim;
@@ -221,9 +221,10 @@ void rank_typed(const RankPlan& plan, const void* input_raw, void* output_raw) {
         std::vector<double> buf(num_taps);
         int64_t coord[SM_MAX_NDIM] = {};
 
-        auto select_buf = [&](bool ordered) -> double {
+        auto select_buf = [&](bool special) -> double {
+            const Order order = !special ? Order::any : loose ? Order::nans_last : Order::scipy;
             // SciPy CASE_RANK_POINT casts selected double back to input's _type before CASE_FILTER_OUT[_SAFE].
-            return static_cast<double>(cast_cval_to_in<InT>(select_rank(buf.data(), num_taps, rank, ordered)));
+            return static_cast<double>(cast_cval_to_in<InT>(select_rank(buf.data(), num_taps, rank, order)));
         };
 
         for (uint64_t row = begin / last_len; row <= (end - 1) / last_len; ++row) {
@@ -244,7 +245,7 @@ void rank_typed(const RankPlan& plan, const void* input_raw, void* output_raw) {
             const uint64_t row_base = row * last_len;
             const auto eval_boundary = [&](int64_t x) -> double {
                 coord[ndim - 1] = x;
-                bool ordered = false;
+                bool special = false;
                 for (size_t t = 0; t < num_taps; ++t) {
                     uint64_t idx = 0;
                     bool in_bounds = true;
@@ -259,10 +260,10 @@ void rank_typed(const RankPlan& plan, const void* input_raw, void* output_raw) {
                         idx += static_cast<uint64_t>(q) * strides[d];
                     }
                     const double v = in_bounds ? static_cast<double>(src[idx]) : cval_d;
-                    if (is_float_in && (std::isnan(v) || (v == 0 && std::signbit(v)))) ordered = true;
+                    if (is_float_in && (std::isnan(v) || (v == 0 && std::signbit(v)))) special = true;
                     buf[t] = v;
                 }
-                return select_buf(ordered);
+                return select_buf(special);
             };
 
             int64_t x = static_cast<int64_t>(std::max(begin, row_base) - row_base);
@@ -273,13 +274,13 @@ void rank_typed(const RankPlan& plan, const void* input_raw, void* output_raw) {
             }
             for (; x < std::min(end_x, x_hi); ++x) {
                 const int64_t base = static_cast<int64_t>(row_base) + x;
-                bool ordered = false;
+                bool special = false;
                 for (size_t t = 0; t < num_taps; ++t) {
                     const double v = static_cast<double>(src[base + taps[t].linear_offset]);
-                    if (is_float_in && (std::isnan(v) || (v == 0 && std::signbit(v)))) ordered = true;
+                    if (is_float_in && (std::isnan(v) || (v == 0 && std::signbit(v)))) special = true;
                     buf[t] = v;
                 }
-                store_dense_output(plan.out_dtype, output_raw, static_cast<uint64_t>(base), select_buf(ordered));
+                store_dense_output(plan.out_dtype, output_raw, static_cast<uint64_t>(base), select_buf(special));
             }
             for (; x < end_x; ++x) {
                 store_dense_output(plan.out_dtype, output_raw, row_base + static_cast<uint64_t>(x), eval_boundary(x));
@@ -326,20 +327,20 @@ BufferPtr run_cpu_rank(sm_context* context, const RankPlan& plan, const void* in
     BufferPtr result = array::allocate(context, bytes);
     if (!plan.shape.elements) return result;
     void* out_ptr = mutable_data(result.get());
-    if (run_cpu_rank_sliding(plan, input, out_ptr)) return result;
+    if (run_cpu_rank_sliding(plan, input, out_ptr, loose)) return result;
     if (run_cpu_rank_network(plan, input, out_ptr, loose)) return result;
     switch (plan.in_dtype) {
-    case SM_FLOAT64: rank_typed<double>(plan, input, out_ptr); break;
-    case SM_FLOAT32: rank_typed<float>(plan, input, out_ptr); break;
-    case SM_BOOL: rank_typed<BoolTag>(plan, input, out_ptr); break;
-    case SM_UINT8: rank_typed<uint8_t>(plan, input, out_ptr); break;
-    case SM_UINT16: rank_typed<uint16_t>(plan, input, out_ptr); break;
-    case SM_UINT32: rank_typed<uint32_t>(plan, input, out_ptr); break;
-    case SM_UINT64: rank_typed<uint64_t>(plan, input, out_ptr); break;
-    case SM_INT8: rank_typed<int8_t>(plan, input, out_ptr); break;
-    case SM_INT16: rank_typed<int16_t>(plan, input, out_ptr); break;
-    case SM_INT32: rank_typed<int32_t>(plan, input, out_ptr); break;
-    case SM_INT64: rank_typed<int64_t>(plan, input, out_ptr); break;
+    case SM_FLOAT64: rank_typed<double>(plan, input, out_ptr, loose); break;
+    case SM_FLOAT32: rank_typed<float>(plan, input, out_ptr, loose); break;
+    case SM_BOOL: rank_typed<BoolTag>(plan, input, out_ptr, loose); break;
+    case SM_UINT8: rank_typed<uint8_t>(plan, input, out_ptr, loose); break;
+    case SM_UINT16: rank_typed<uint16_t>(plan, input, out_ptr, loose); break;
+    case SM_UINT32: rank_typed<uint32_t>(plan, input, out_ptr, loose); break;
+    case SM_UINT64: rank_typed<uint64_t>(plan, input, out_ptr, loose); break;
+    case SM_INT8: rank_typed<int8_t>(plan, input, out_ptr, loose); break;
+    case SM_INT16: rank_typed<int16_t>(plan, input, out_ptr, loose); break;
+    case SM_INT32: rank_typed<int32_t>(plan, input, out_ptr, loose); break;
+    case SM_INT64: rank_typed<int64_t>(plan, input, out_ptr, loose); break;
     default: throw Error(SM_EINVAL, "unsupported input dtype");
     }
     return result;

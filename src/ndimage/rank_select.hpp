@@ -85,10 +85,21 @@ inline double median9_finite(double* b) noexcept {
     return f[1];
 }
 
-// `ordered`: the window holds NaNs or zeros of both signs, whose order shows in the result.
-inline double select_rank(double* buffer, size_t count, size_t rank, bool ordered) {
-    if (ordered)
+// The order of NaNs and zeros of both signs, if the window holds any: it shows in the result.
+enum class Order {
+    any,       // it holds none
+    scipy,     // as SciPy's selection happens to meet them
+    nans_last  // as numpy.sort has it; zeros in any order
+};
+inline double select_rank(double* buffer, size_t count, size_t rank, Order order) {
+    if (order == Order::scipy)
         return scipy_ni_select(buffer, 0, static_cast<int64_t>(count) - 1, static_cast<int64_t>(rank));
+    if (order == Order::nans_last) {
+        double* const numbers = std::partition(buffer, buffer + count, [](double x) { return x == x; });
+        if (rank >= static_cast<size_t>(numbers - buffer)) return buffer[rank];
+        std::nth_element(buffer, buffer + rank, numbers);
+        return buffer[rank];
+    }
     if (count == 9 && rank == 4) return median9_finite(buffer);
     std::nth_element(buffer, buffer + rank, buffer + count);
     return buffer[rank];

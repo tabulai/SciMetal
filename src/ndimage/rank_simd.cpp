@@ -354,7 +354,7 @@ private:
                     continue;
                 }
                 for (size_t t = 0; t < taps.size(); ++t) window_[t] = static_cast<double>(samples_of_[t][i]);
-                value = static_cast<T>(select_rank(window_.data(), window_.size(), plan_.rank, true));
+                value = static_cast<T>(select_rank(window_.data(), window_.size(), plan_.rank, Order::scipy));
             }
         }
     }
@@ -396,12 +396,12 @@ private:
         if (nan) {  // the payload tells
             constexpr uint64_t pattern = uint64_t{0x7ff8} << 48;
             for (size_t t = 0; t < n; ++t) window_[t] = std::bit_cast<double>(pattern | t);
-            return tap = static_cast<size_t>(std::bit_cast<uint64_t>(select_rank(window_.data(), n, plan_.rank, true)) & ~pattern);
+            return tap = static_cast<size_t>(std::bit_cast<uint64_t>(select_rank(window_.data(), n, plan_.rank, Order::scipy)) & ~pattern);
         }
         size_t found = 0;  // bit by bit from the sign
         for (size_t bit = 1; bit < n; bit *= 2) {
             for (size_t t = 0; t < n; ++t) window_[t] = t & bit ? -0.0 : 0.0;
-            if (std::signbit(select_rank(window_.data(), n, plan_.rank, true))) found |= bit;
+            if (std::signbit(select_rank(window_.data(), n, plan_.rank, Order::scipy))) found |= bit;
         }
         return tap = found;
     }

@@ -8,7 +8,8 @@
 // equivalent to sorting", 2014). The blocks of many windows are sorted at once,
 // by radix: the sorted samples are dealt out to their blocks in order.
 // Windows with NaNs, and zeros where the window has a -0.0, whose results
-// depend on SciPy's order of comparisons, are recomputed one at a time.
+// depend on SciPy's order of comparisons, are recomputed one at a time, unless
+// the call is `loose`: then NaNs come last and a zero may have either sign.
 #include "core/lane_memory.hpp"
 #include "filters.hpp"
 #include "morphology.hpp"
@@ -25,12 +26,14 @@
 namespace sm::detail::ndimage {
 namespace {
 
-// Unsigned integers in the order of the samples (NaNs at either end).
+// Unsigned integers in the order of the samples, NaNs behind them all.
 inline uint64_t sort_key(double x) noexcept {
+    if (x != x) return UINT64_MAX;
     const uint64_t bits = std::bit_cast<uint64_t>(x);
     return bits ^ (static_cast<uint64_t>(static_cast<int64_t>(bits) >> 63) | uint64_t{1} << 63);
 }
 inline uint32_t sort_key(float x) noexcept {
+    if (x != x) return UINT32_MAX;
     const uint32_t bits = std::bit_cast<uint32_t>(x);
     return bits ^ (static_cast<uint32_t>(static_cast<int32_t>(bits) >> 31) | uint32_t{1} << 31);
 }
@@ -118,8 +121,8 @@ private:
 template<class T> class Slider {
 public:
     // At most `most` samples in all lines of a run.
-    Slider(size_t width, size_t rank, size_t most)
-        : width_(width), rank_(rank), sorter_(most), samples_(most), nodes_(most + 2 * (most / width) + 2),
+    Slider(size_t width, size_t rank, size_t most, bool loose)
+        : width_(width), rank_(rank), loose_(loose), sorter_(most), samples_(most), nodes_(most + 2 * (most / width) + 2),
           window_(width) {}
 
     // The samples of a line, which has outputs + width - 1 of them.
@@ -157,7 +160,7 @@ public:
         for (size_t t = total; t < total + lines * blocks; ++t) nodes[nodes[t].previous].next = static_cast<uint32_t>(t);
 
         bool special = false;
-        if constexpr (std::is_floating_point_v<T>) special = has_special(samples, total);
+        if constexpr (std::is_floating_point_v<T>) special = !loose_ && has_special(samples, total);
         for (size_t i = 0; i < lines; ++i) {
             slide(static_cast<uint32_t>(i * size), static_cast<uint32_t>(total + i * blocks), outputs, out + i * outputs);
             if constexpr (std::is_floating_point_v<T>)
@@ -235,20 +238,21 @@ private:
             count(i + width_ - 1, 1);
             if (nans || (zeros && out[i] == 0)) {
                 std::copy_n(samples + i, width_, window_.begin());
-                out[i] = static_cast<T>(select_rank(window_.data(), width_, rank_, nans > 0));
+                out[i] = static_cast<T>(select_rank(window_.data(), width_, rank_, Order::scipy));
             }
             count(i, SIZE_MAX);
         }
     }
 
     size_t width_, rank_, lines_ = 0, outputs_ = 0;
+    bool loose_;
     Sorter<std::conditional_t<sizeof(T) == 8, Wide, Packed>> sorter_;
     cpu::LaneArray<T> samples_;
     std::vector<Node> nodes_;
     std::vector<double> window_;
 };
 
-template<class In> void filter(const RankPlan& plan, uint32_t axis, const void* input_raw, void* output_raw) {
+template<class In> void filter(const RankPlan& plan, uint32_t axis, const void* input_raw, void* output_raw, bool loose) {
     using T = typename Samples<In>::T;
     const In* const input = static_cast<const In*>(input_raw);
     const T cval = Samples<In>::load(array::cast_double_ndimage<In>(plan.cval));
@@ -272,7 +276,7 @@ template<class In> void filter(const RankPlan& plan, uint32_t axis, const void* 
         uint64_t task, end;
         bool fresh;
         if (!shares.next(lane, 1, task, end, fresh)) return;
-        Slider<T> slider(width, plan.rank, together * (outputs + width - 1));
+        Slider<T> slider(width, plan.rank, together * (outputs + width - 1), loose);
         const cpu::LaneArray<T> results(together * outputs);
         do for (; task < end; ++task) {
             const uint64_t first_line = task / parts * together, count = std::min(together, lines - first_line);
@@ -318,7 +322,7 @@ template<class In> void filter(const RankPlan& plan, uint32_t axis, const void* 
 
 } // namespace
 
-bool run_cpu_rank_sliding(const RankPlan& plan, const void* input, void* output) {
+bool run_cpu_rank_sliding(const RankPlan& plan, const void* input, void* output, bool loose) {
     if (!plan.all_true_footprint) return false;
     uint32_t axis = plan.shape.ndim;
     for (uint32_t d = 0; d < plan.shape.ndim; ++d) {
@@ -334,17 +338,17 @@ bool run_cpu_rank_sliding(const RankPlan& plan, const void* input, void* output)
                                                           : (bytes == 8 ? 64 : bytes == 4 ? 80 : bytes == 2 ? 120 : 160);
     if (width < shortest || width > 65536) return false;
     switch (plan.in_dtype) {
-    case SM_FLOAT64: filter<double>(plan, axis, input, output); break;
-    case SM_FLOAT32: filter<float>(plan, axis, input, output); break;
+    case SM_FLOAT64: filter<double>(plan, axis, input, output, loose); break;
+    case SM_FLOAT32: filter<float>(plan, axis, input, output, loose); break;
     case SM_BOOL:
-    case SM_UINT8: filter<uint8_t>(plan, axis, input, output); break;
-    case SM_UINT16: filter<uint16_t>(plan, axis, input, output); break;
-    case SM_UINT32: filter<uint32_t>(plan, axis, input, output); break;
-    case SM_UINT64: filter<uint64_t>(plan, axis, input, output); break;
-    case SM_INT8: filter<int8_t>(plan, axis, input, output); break;
-    case SM_INT16: filter<int16_t>(plan, axis, input, output); break;
-    case SM_INT32: filter<int32_t>(plan, axis, input, output); break;
-    case SM_INT64: filter<int64_t>(plan, axis, input, output); break;
+    case SM_UINT8: filter<uint8_t>(plan, axis, input, output, loose); break;
+    case SM_UINT16: filter<uint16_t>(plan, axis, input, output, loose); break;
+    case SM_UINT32: filter<uint32_t>(plan, axis, input, output, loose); break;
+    case SM_UINT64: filter<uint64_t>(plan, axis, input, output, loose); break;
+    case SM_INT8: filter<int8_t>(plan, axis, input, output, loose); break;
+    case SM_INT16: filter<int16_t>(plan, axis, input, output, loose); break;
+    case SM_INT32: filter<int32_t>(plan, axis, input, output, loose); break;
+    case SM_INT64: filter<int64_t>(plan, axis, input, output, loose); break;
     default: return false;
     }
     return true;
