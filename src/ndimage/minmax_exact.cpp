@@ -5,9 +5,7 @@
 // at once (minmax_heads.hpp). Without, only the signs of zeros are in doubt:
 // the extremes are computed in bulk, and zeros get their signs afterwards.
 // SciPy keeps the last of equal values, so that is the sign of the last zero in
-// the window. The passes of filters_cpu.cpp, whose results these reproduce,
-// split the windows of lines along the innermost axes at multiples of the size:
-// there it is the last zero before the split, or else the first one after it.
+// the window.
 #include "minmax_heads.hpp"
 #include "minmax_rows.hpp"
 #include "sm/detail/parallel.hpp"
@@ -32,14 +30,6 @@ template<class T> extreme::Window<T> window_of(const Pass& pass) {
 int64_t source(const Pass& pass, int64_t t) noexcept {
     const int64_t position = t - static_cast<int64_t>(pass.before), length = static_cast<int64_t>(pass.length);
     return position >= 0 && position < length ? position : extend(position, length, pass.mode);
-}
-// Whether filters_cpu.cpp splits the windows of a line without NaNs: not if each of
-// them covers the whole line, nor if the constant beside the line is a NaN.
-bool splits_windows(const Pass& pass) noexcept {
-    if (pass.mode == SM_NDIMAGE_CONSTANT && std::isnan(pass.cval)) return false;
-    if (pass.size / 2 < pass.length) return true;
-    if (pass.mode != SM_NDIMAGE_NEAREST && pass.mode != SM_NDIMAGE_CONSTANT) return false;
-    return pass.before + 1 < pass.length || pass.after + 1 < pass.length;
 }
 uint64_t elements(const Pass& pass) noexcept { return pass.outer * pass.length * pass.inner; }
 
@@ -98,8 +88,7 @@ template<class T, bool Max> void follow_down(const Pass& pass, const T* in, T* o
 // The signs of zeros among the results of one line without NaNs.
 template<class T> class SignedZeros {
 public:
-    explicit SignedZeros(const Pass& pass) : pass_(pass), size_(static_cast<int64_t>(pass.size)), split_(splits_windows(pass)) {}
-    bool split() const noexcept { return split_; }
+    explicit SignedZeros(const Pass& pass) : pass_(pass), size_(static_cast<int64_t>(pass.size)) {}
     // For results first .. last - 1, which `out` holds. The line is in[0], in[stride], ...
     void repair(const T* in, int64_t stride, int64_t first, int64_t last, T* out, int64_t out_stride) {
         const int64_t end = last + size_ - 1, before = static_cast<int64_t>(pass_.before), inside = std::min(end, before + static_cast<int64_t>(pass_.length));
@@ -110,37 +99,17 @@ public:
             x[t - first] = r < 0 ? static_cast<T>(pass_.cval) : in[r * stride];
         }
         if (!simd::has_negative_zero(x, samples_.size())) return;
-        split_ ? by_halves(first, last - first, out, out_stride) : by_last(last - first, out, out_stride);
-    }
-
-private:
-    void by_last(int64_t n, T* out, int64_t out_stride) const noexcept {
-        const T* const x = samples_.data();
         T zero = 0;
         for (int64_t t = 0; t < size_ - 1; ++t) zero = x[t] == 0 ? x[t] : zero;
-        for (int64_t y = 0; y < n; ++y, out += out_stride) {
+        for (int64_t y = 0; y < last - first; ++y, out += out_stride) {
             zero = x[y + size_ - 1] == 0 ? x[y + size_ - 1] : zero;
             if (*out == 0) *out = zero;
         }
     }
-    // Windows that begin in one block share its end as the place where they are split.
-    void by_halves(int64_t first, int64_t n, T* out, int64_t out_stride) const noexcept {
-        const T* const x = samples_.data();
-        for (int64_t from = 0, split = size_ - first % size_; from < n; from = split, split += size_) {
-            const int64_t to = std::min(split, n), middle = std::min(split, n + size_ - 1), end = std::min(split, n) + size_ - 1;
-            int64_t before = middle - 1, after = middle;
-            while (before >= from && x[before] != 0) --before;
-            while (after < end && x[after] != 0) ++after;
-            for (int64_t y = from; y < to; ++y) {
-                T& result = out[y * out_stride];
-                if (result == 0 && (y <= before || after < end)) result = x[y <= before ? before : after];
-            }
-        }
-    }
 
+private:
     const Pass& pass_;
     int64_t size_;
-    bool split_;
     std::vector<T> samples_;
 };
 
@@ -154,7 +123,6 @@ template<class T, bool Max> void follow_along(const Pass& pass, const T* in, T* 
     parallel::Shares shares(static_cast<uint64_t>(items), used, 2);
     parallel::run_lanes(used, [&](unsigned lane) {
         Heads<T, Max> heads(static_cast<int64_t>(pass.size), static_cast<size_t>(pitch));
-        SignedZeros<T> zeros(pass);
         const std::unique_ptr<T[]> samples(new T[static_cast<size_t>(length * pitch)]()), results(new T[static_cast<size_t>(length * pitch)]);
         std::vector<T> fill(static_cast<size_t>(pitch), static_cast<T>(pass.cval)), some(sign ? static_cast<size_t>(batch * width) : 0);
         uint64_t item = 0, end = 0;
@@ -173,17 +141,7 @@ template<class T, bool Max> void follow_along(const Pass& pass, const T* in, T* 
             if (channels == 1) extreme::transpose(results.get(), pitch, length, count, made, width);
             else for (int64_t r = 0; r < count; ++r)
                 for (int64_t t = 0; t < length; ++t) std::copy_n(results.get() + t * pitch + r * channels, channels, made + r * width + t * channels);
-            for (int64_t r = 0; r < count; ++r) {
-                // Lines without a NaN have the signs of their zeros by the other rule.
-                if (zeros.split() && !simd::all_nonzero_numbers(made + r * width, static_cast<size_t>(width)))
-                    for (int64_t c = 0; c < channels; ++c) {
-                        const T* const line = x + r * width + c;
-                        bool numbers = true;
-                        for (int64_t t = 0; t < length && numbers; ++t) numbers = line[t * channels] == line[t * channels];
-                        if (numbers) zeros.repair(line, channels, 0, length, made + r * width + c, channels);
-                    }
-                if (sign) merge(sign, target + r * width, made + r * width, width);
-            }
+            if (sign) merge(sign, target, made, count * width);
         }
     });
 }

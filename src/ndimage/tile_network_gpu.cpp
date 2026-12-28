@@ -269,7 +269,7 @@ std::optional<bool> run_in_place(sm_context* context, const NetworkFilter& filte
         params.row = static_cast<int32_t>(row);
         params.plane = static_cast<int32_t>(plane);
         params.base = static_cast<int32_t>(base);
-        params.negative_zero = 1; // unknown
+        params.negative_zero = filter.loose ? 0 : 1; // unknown
         return params;
     };
 
@@ -318,7 +318,7 @@ bool gpu_network_ready(const NetworkFilter& filter, std::chrono::microseconds pa
     return true;
 }
 
-BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, const sm_array& input) {
+BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, const sm_array& input, bool* refused) {
     trace_mark("enter");
     const int setting = network_setting();
     const uint64_t elements = filter.shape.elements;
@@ -360,6 +360,7 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
     const auto finish = [&](bool ordinary) -> BufferPtr {
         if (!ordinary || *reinterpret_cast<const uint32_t*>(read(mixed.get(), context).data)) {
             kernel->refusals.fetch_add(1, std::memory_order_relaxed);
+            if (refused) *refused = true;
             return {};
         }
         kernel->refusals.store(0, std::memory_order_relaxed);
@@ -394,7 +395,7 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
         Params band = params;
         band.first[slow] = static_cast<int32_t>(done * tile);
         band.tiles[slow] = end - done;
-        band.negative_zero = negative_zero;
+        band.negative_zero = negative_zero && !filter.loose;
         done = end;
         batches.push_back(std::make_unique<gpu::Batch>(context));
         encode(context, *batches.back(), *kernel, band, source.get(), output.get(), mixed.get());

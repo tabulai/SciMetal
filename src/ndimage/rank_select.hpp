@@ -85,8 +85,9 @@ inline double median9_finite(double* b) noexcept {
     return f[1];
 }
 
-inline double select_rank(double* buffer, size_t count, size_t rank, bool has_nan) {
-    if (has_nan)
+// `ordered`: the window holds NaNs or zeros of both signs, whose order shows in the result.
+inline double select_rank(double* buffer, size_t count, size_t rank, bool ordered) {
+    if (ordered)
         return scipy_ni_select(buffer, 0, static_cast<int64_t>(count) - 1, static_cast<int64_t>(rank));
     if (count == 9 && rank == 4) return median9_finite(buffer);
     std::nth_element(buffer, buffer + rank, buffer + count);

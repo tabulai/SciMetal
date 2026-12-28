@@ -320,7 +320,10 @@ router::Decision decide(sm_context* context, const auto& plan, const sm_array& i
             router::Times times = rectangle_times(plan.shape, input.dtype, chains, is_resident(context, input, plan.shape));
             for (const auto& chain : chains)
                 if (!native(chain)) times.cpu *= 2; // the engine in double precision
-            if (!fits_single && work < family.gpu_min_work) times.gpu = HUGE_VAL;
+            const bool nan_outside = std::any_of(chains.begin(), chains.end(), [](const std::vector<Pass>& chain) {
+                return std::any_of(chain.begin(), chain.end(), [](const Pass& pass) { return pass.mode == SM_NDIMAGE_CONSTANT && std::isnan(pass.cval); });
+            });
+            if ((!fits_single || nan_outside) && work < family.gpu_min_work) times.gpu = HUGE_VAL;
             return router::decide(context, times, route, input.dtype);
         }
         if (std::all_of(chains.begin(), chains.end(), native)) {
@@ -352,12 +355,19 @@ router::Decision decide(sm_context* context, const auto& plan, const sm_array& i
     return router::decide(context, family, route, input.dtype, work);
 }
 
+// Whether a call is the GPU's by the rule that chose engines before their times were known. Such
+// calls have never matched SciPy where zeros of both signs or NaNs are; smaller ones still do.
+bool is_like_gpu(sm_context* context, const sm_route_options& route, uint32_t dtype, uint64_t work) {
+    return array::is_float(dtype) && router::decide(context, family, route, dtype, work).engine == SM_EXECUTION_GPU;
+}
+
 // Whether NaN and infinities come out in other places than from the double-
 // precision engine. A uniform filter's running sum carries them to the end of the
-// line; and a weight that vanishes in float32 turns an infinity into NaN.
+// line; a weight that vanishes in float32 turns an infinity into NaN; and minimum
+// and maximum depend on the order in which NaNs are compared.
 bool nonfinite_differs(const std::vector<Pass>& passes) {
     return std::any_of(passes.begin(), passes.end(), [](const Pass& pass) {
-        if (pass.kind != SM_NDIMAGE_CORRELATE) return pass.kind == SM_NDIMAGE_UNIFORM;
+        if (pass.kind != SM_NDIMAGE_CORRELATE) return true;
         return std::any_of(pass.weights, pass.weights + pass.size, [](double w) {
             return w != 0.0 && std::fabs(w) < static_cast<double>(std::numeric_limits<float>::min());
         });
@@ -580,7 +590,7 @@ sm_status sm_ndimage_separable_filter_to(sm_context* context, const sm_array* in
             throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
 #endif
         } else {
-            result = ndimage::run_cpu(context, plan, input->data);
+            result = ndimage::run_cpu(context, plan, input->data, ndimage::is_like_gpu(context, route, input->dtype, work));
         }
         array::publish(out, std::move(result), plan.out_dtype, plan.shape);
         array::report(info, engine, compute_dtype, reason.c_str());
@@ -804,7 +814,7 @@ sm_status sm_ndimage_composite_filter(sm_context* context, const sm_array* input
             throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
 #endif
         } else {
-            result = ndimage::run_cpu_composite(context, plan, input->data);
+            result = ndimage::run_cpu_composite(context, plan, input->data, ndimage::is_like_gpu(context, route, input->dtype, work));
         }
         array::publish(out, std::move(result), plan.out_dtype, plan.shape);
         array::report(info, engine, compute_dtype, reason.c_str());

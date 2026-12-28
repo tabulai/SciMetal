@@ -5,8 +5,11 @@
 // lengths are made once for every source row, and an output row then joins one
 // or two such rows per run of its footprint, instead of one per tap.
 //
-// NaNs, and zeros of both signs, make a result depend on SciPy's order of
-// comparisons. Blocks that meet one are done again, tap by tap in that order.
+// SciPy starts with the first tap and takes every later one that compares better:
+// a window that begins with a NaN gives that NaN, and others are ignored. Rows with
+// NaNs therefore get the neutral value in their places, and those of the first tap
+// are put back at the end. Of zeros with different signs the first in SciPy's order
+// is the result: blocks that may hold one are done again tap by tap, unless `loose`.
 #include "combine_rows.hpp"
 #include "extreme_kernels.hpp"
 #include "minmax_rows.hpp"
@@ -218,8 +221,8 @@ template<class T, bool Max> class Lane final : public Rows {
     using K = Kernels<T, Max>;
 
 public:
-    Lane(const Filter<T>& filter, const T* input, Rows* below, int64_t strip)
-        : plan_(filter.plan), layout_(filter.layout), recipe_(filter.recipe), input_(input), below_(below),
+    Lane(const Filter<T>& filter, const T* input, Rows* below, int64_t strip, bool loose)
+        : plan_(filter.plan), layout_(filter.layout), recipe_(filter.recipe), input_(input), below_(below), loose_(loose),
           fill_(array::cast_double_ndimage<T>(plan_.cval, false)), slots_(layout_.sources.size()),
           at_(slots_.size()), wanted_(slots_.size()), inputs_(filter.terms), reach_(filter.reach), terms_(filter.terms) {
         pitch_ = (static_cast<size_t>(strip + reach_) * sizeof(T) + 127) / 128 * 128 / sizeof(T) + 64 / sizeof(T);
@@ -237,20 +240,26 @@ public:
 
     void row(int64_t r, int64_t x, size_t n, void* out) override {
         prepare(r, x, n);
-        size_t next = 0;
-        for (const auto& group : recipe_.groups)
-            for (const auto& term : group.terms) inputs_[next++] = level(at_[term.source], term.level) + term.column;
+        connect();
         const bool direct = plan_.in_dtype == plan_.out_dtype && !recipe_.first_apart && sizeof(T) * std::is_integral_v<T> != 8;
         for (size_t i = 0; i < n; i += block_) {
             const size_t m = std::min(block_, n - i);
             T* const joined = direct ? static_cast<T*>(out) + i : joined_.get();
             if (!inputs_.empty()) join(i, m, joined);
             if constexpr (std::is_floating_point_v<T>) {
-                if (!inputs_.empty() && !simd::all_nonzero_numbers(joined, m) && order_matters(joined, m)) {
+                bool ordinary = inputs_.empty() || simd::all_nonzero_numbers(joined, m);
+                if (!ordinary && simd::has_nan(joined, m) && ignore_nans()) {
+                    connect();
+                    join(i, m, joined);
+                    ordinary = simd::all_nonzero_numbers(joined, m);
+                }
+                // NaNs that are left come from adding the structuring element.
+                if (!ordinary && (any_negative_zero() || simd::has_nan(joined, m))) {
                     in_order(i, m);
                     store_dense_row(plan_.out_dtype, out, i, wide_.get(), m);
                     continue;
                 }
+                if (!inputs_.empty() && !recipe_.first_apart && slots_[first_slot()].nans > 0) simd::put_nans(tap(0) + i, joined, m);
             }
             if (direct) continue;
             finish(i, m, joined);
@@ -267,7 +276,35 @@ private:
         uint64_t used = 0;
         size_t made = 0;            // levels, in order
         int8_t negative_zero = -1;  // not known yet
+        int8_t nans = -1;           // nor this; > 0: the row is in raw_, and its levels leave them out
     };
+    size_t first_slot() const noexcept { return at_[static_cast<size_t>(layout_.taps[0].source)]; }
+    T* raw(size_t slot) const noexcept { return raw_.get() + slot * pitch_; }
+    void connect() {
+        size_t next = 0;
+        for (const auto& group : recipe_.groups)
+            for (const auto& term : group.terms) inputs_[next++] = level(at_[term.source], term.level) + term.column;
+    }
+    // Takes the NaNs out of a row, if it has any.
+    bool ignore_nans(size_t s) {
+        Slot& slot = slots_[s];
+        if (slot.nans >= 0) return false;
+        T* const values = stored(s, 0);
+        slot.nans = simd::has_nan(values, length_);
+        if (!slot.nans) return false;
+        raw_.reserve(pitch_ * slots_.size());
+        std::memcpy(raw(s), values, length_ * sizeof(T));
+        simd::replace_nans(values, length_, K::neutral());
+        slot.made = 1;
+        return true;
+    }
+    // The same for all rows of the window, and for every row loaded from now on.
+    bool ignore_nans() {
+        expect_nans_ = true;
+        bool any = false;
+        for (size_t s : at_) any |= ignore_nans(s);
+        return any;
+    }
     T* stored(size_t slot, size_t level) const noexcept { return store_.get() + (slot * recipe_.levels.size() + level) * pitch_; }
 
     // Finds the source rows of an output row among the slots, or loads them.
@@ -294,8 +331,10 @@ private:
             if (at_[s] == SIZE_MAX) {
                 while (slots_[next].used == clock_ || is_wanted(slots_[next], x)) ++next;
                 at_[s] = next;
-                slots_[next] = {wanted_[s], x, clock_, 1, -1};
+                slots_[next] = {wanted_[s], x, clock_, 1, -1, -1};
                 load(wanted_[s], x + layout_.left * layout_.channels, stored(next, 0));
+                if constexpr (std::is_floating_point_v<T>)
+                    if (expect_nans_) ignore_nans(next);
             }
             slots_[at_[s]].used = clock_;
             hint_[static_cast<size_t>(wanted_[s]) & mask] = at_[s];
@@ -387,20 +426,17 @@ private:
     }
     const T* tap(size_t t) const noexcept {
         const RowLayout::Tap& tap = layout_.taps[t];
-        return stored(at_[static_cast<size_t>(tap.source)], 0) + (tap.column - layout_.left) * layout_.channels;
+        const size_t slot = at_[static_cast<size_t>(tap.source)];
+        return (slots_[slot].nans > 0 ? raw(slot) : stored(slot, 0)) + (tap.column - layout_.left) * layout_.channels;
     }
 
-    // Whether values, some of them zero or NaN, may differ from SciPy's.
-    bool order_matters(const T* values, size_t n) {
-        for (size_t k = 0; k < n; ++k)
-            if (std::isnan(values[k])) return true;
-        return any_negative_zero();
-    }
+    // Whether zeros among the results may differ from SciPy's.
     bool needs_order(size_t n) {
         const double* const wide = wide_.get();
         return !simd::all_nonzero_numbers(wide, n) && any_negative_zero();
     }
     bool any_negative_zero() {
+        if (loose_) return false;
         for (size_t s : at_) {
             Slot& slot = slots_[s];
             if (slot.negative_zero < 0) slot.negative_zero = simd::has_negative_zero(stored(s, 0), length_);
@@ -435,6 +471,8 @@ private:
     const Recipe<T>& recipe_;
     const T* input_;
     Rows* below_;
+    const bool loose_;
+    bool expect_nans_ = false;
     T fill_;
     std::vector<Slot> slots_;
     std::vector<size_t> at_, hint_;      // slot of each source; slot by row number, unless overwritten
@@ -443,14 +481,14 @@ private:
     std::vector<T> added_;               // per tap
     int64_t reach_ = 0;
     size_t pitch_ = 0, terms_ = 0, block_ = 0, length_ = 0;
-    Scratch<T> store_, joined_, part_, made_;
+    Scratch<T> store_, raw_, joined_, part_, made_;
     Scratch<double> wide_;
     uint64_t clock_ = 0;
 };
 
-template<class T> std::unique_ptr<Rows> make_lane(const Filter<T>& filter, const T* input, Rows* below, int64_t strip) {
-    if (filter.plan.is_max) return std::make_unique<Lane<T, true>>(filter, input, below, strip);
-    return std::make_unique<Lane<T, false>>(filter, input, below, strip);
+template<class T> std::unique_ptr<Rows> make_lane(const Filter<T>& filter, const T* input, Rows* below, int64_t strip, bool loose) {
+    if (filter.plan.is_max) return std::make_unique<Lane<T, true>>(filter, input, below, strip, loose);
+    return std::make_unique<Lane<T, false>>(filter, input, below, strip, loose);
 }
 
 // How the lanes divide an array: rows, cut into strips where the rows a lane
@@ -490,7 +528,7 @@ template<class Make> void for_rows(const RowLayout& layout, const Division& divi
     });
 }
 
-template<class T> bool run(const DenseMinMaxPlan& plan, const void* input, void* output) {
+template<class T> bool run(const DenseMinMaxPlan& plan, const void* input, void* output, bool loose) {
     if (!Filter<T>::supports(plan)) return false;
     const Filter<T> filter(plan);
     const size_t sources = filter.layout.sources.size(), item = array::dtype_size(plan.out_dtype);
@@ -498,7 +536,7 @@ template<class T> bool run(const DenseMinMaxPlan& plan, const void* input, void*
     const Division division = divide<T>(filter.layout, filter.cycles, filter.held(), sources, filter.reach);
     if (!division.affordable(filter.held(), filter.reach)) return false;
     for_rows(filter.layout, division, sources, [&] {
-        return [&, lane = make_lane<T>(filter, static_cast<const T*>(input), nullptr, division.strip)](int64_t r, int64_t x, size_t n) {
+        return [&, lane = make_lane<T>(filter, static_cast<const T*>(input), nullptr, division.strip, loose)](int64_t r, int64_t x, size_t n) {
             lane->row(r, x, n, static_cast<uint8_t*>(output) + static_cast<size_t>(r * width + x) * item);
         };
     });
@@ -507,7 +545,7 @@ template<class T> bool run(const DenseMinMaxPlan& plan, const void* input, void*
 
 // One row at a time through both filters and the combination.
 template<class T>
-bool run_composite(const DenseMinMaxPlan& first, const DenseMinMaxPlan& second, DenseComposite op, const void* input_, void* output_) {
+bool run_composite(const DenseMinMaxPlan& first, const DenseMinMaxPlan& second, DenseComposite op, const void* input_, void* output_, bool loose) {
     if (!Filter<T>::supports(first) || !Filter<T>::supports(second)) return false;
     const Filter<T> a(first), b(second);
     const RowLayout& layout = a.layout;
@@ -525,8 +563,8 @@ bool run_composite(const DenseMinMaxPlan& first, const DenseMinMaxPlan& second, 
     if (!division.affordable(a.held() + b.held(), std::max(a.reach, b.reach))) return false;
     const Combine combine = first.in_dtype == SM_BOOL ? Combine::exclusive_or : op == DenseComposite::laplace ? Combine::laplace : Combine::subtract;
     for_rows(layout, division, sources, [&] {
-        auto one = make_lane<T>(a, input, nullptr, division.strip);
-        auto two = make_lane<T>(b, input, chained ? one.get() : nullptr, division.strip);
+        auto one = make_lane<T>(a, input, nullptr, division.strip, loose);
+        auto two = make_lane<T>(b, input, chained ? one.get() : nullptr, division.strip, loose);
         auto rows = std::make_unique<Scratch<T>>();
         T* const p = rows->reserve(2 * static_cast<size_t>(division.strip) + 64);
         T* const q = p + division.strip + 32;
@@ -563,12 +601,16 @@ template<class F> bool with_type(uint32_t dtype, F&& f) {
 
 } // namespace
 
-bool run_cpu_dense_rows(const DenseMinMaxPlan& plan, const void* input, void* output) {
-    return with_type(plan.in_dtype, [&](auto t) { return run<decltype(t)>(plan, input, output); });
+bool cpu_filters_dense_rows(const DenseMinMaxPlan& plan) {
+    return with_type(plan.in_dtype, [&](auto t) { return Filter<decltype(t)>::supports(plan); });
 }
 
-bool run_cpu_dense_composite(const DenseMinMaxPlan& first, const DenseMinMaxPlan& second, DenseComposite op, const void* input, void* output) {
-    return with_type(first.in_dtype, [&](auto t) { return run_composite<decltype(t)>(first, second, op, input, output); });
+bool run_cpu_dense_rows(const DenseMinMaxPlan& plan, const void* input, void* output, bool loose) {
+    return with_type(plan.in_dtype, [&](auto t) { return run<decltype(t)>(plan, input, output, loose); });
+}
+
+bool run_cpu_dense_composite(const DenseMinMaxPlan& first, const DenseMinMaxPlan& second, DenseComposite op, const void* input, void* output, bool loose) {
+    return with_type(first.in_dtype, [&](auto t) { return run_composite<decltype(t)>(first, second, op, input, output, loose); });
 }
 
 void combine_dense(uint32_t dtype, DenseComposite op, const void* a, const void* b, const void* input, void* output, uint64_t elements) {

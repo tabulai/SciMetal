@@ -3,6 +3,9 @@
 // the array's own type. Stages chain: the rows of one are the input of the
 // next, made as they are needed, so that the intermediate arrays of an opening
 // never leave the L2 cache.
+//
+// A NaN in the window makes a result NaN here, until expect_nans(): from then on every
+// pass gives the NaN a window begins with and ignores all others, as the GPU's kernels do.
 #include "core/lane_memory.hpp"
 #include "extreme_kernels.hpp"
 #include "filters.hpp"
@@ -110,6 +113,7 @@ public:
             for (int64_t i = 0; i < plan.group.size; ++i) {
                 const int64_t k = j - plan.group.before + i;
                 const int64_t source = k >= 0 && k < plan.group_length ? k : extend(k, plan.group_length, plan.group.mode);
+                if (i == 0) leader_[j] = static_cast<int8_t>(source);
                 if (source < 0) extra_[j] = plan.group.fill;
                 else members_[j] |= static_cast<uint8_t>(1 << source);
             }
@@ -124,10 +128,19 @@ public:
 
     void connect(Stage* below) {
         below_ = below;
-        if (!below) return;
-        tags_.assign(static_cast<size_t>(std::min(plan_.rows.size, height_)) + 2, -1);
-        stamps_.assign(tags_.size(), 0);
-        ring_.reserve(pitch_ * tags_.size());
+        if (below) hold_rows();
+    }
+    // To be followed by begin().
+    void expect_nans() {
+        nans_ = true;
+        if (plan_.rows.size > 1) {
+            hold_rows();
+            nan_rows_.assign(tags_.size(), 0);
+            raw_.reserve(pitch_ * tags_.size());
+        }
+        if (plan_.columns.size > 1) raw_line_.reserve(static_cast<size_t>(last_ - first_));
+        if (plan_.group.size > 1) raw_group_.reserve(static_cast<size_t>(right_ - left_));
+        if (below_) below_->expect_nans();
     }
     // Starts on a new array.
     void begin(const T* input) {
@@ -147,9 +160,33 @@ private:
     template<class K> void whole_row(int64_t r, T* out) {
         row_of<K>(r, out);
         const size_t n = static_cast<size_t>(right_ - left_);
+        const bool nans = nans_ && plan_.group.size > 1 && take_nans<K>(out, raw_group_.get(), n);
         if (plan_.group_length == 2) K::template mix<2>(out, n, members_, extra_);
         else if (plan_.group_length == 3) K::template mix<3>(out, n, members_, extra_);
         else if (plan_.group_length == 4) K::template mix<4>(out, n, members_, extra_);
+        if (!nans) return;
+        const size_t length = static_cast<size_t>(plan_.group_length);
+        for (size_t x = 0; x < n; ++x) {
+            const int leader = leader_[x % length];
+            if (leader < 0) continue;
+            const T first = raw_group_[x - x % length + static_cast<size_t>(leader)];
+            if (first != first) out[x] = first + first;
+        }
+    }
+    // Moves the NaNs of a row out of the way, if it has any.
+    template<class K> static bool take_nans(T* row, T* raw, size_t n) {
+        if constexpr (std::is_floating_point_v<T>) {
+            if (!simd::has_nan(row, n)) return false;
+            std::memcpy(raw, row, n * sizeof(T));
+            simd::replace_nans(row, n, K::neutral());
+            return true;
+        } else return false;
+    }
+    void hold_rows() {
+        if (!tags_.empty()) return;
+        tags_.assign(static_cast<size_t>(std::min(plan_.rows.size, height_)) + 2, -1);
+        stamps_.assign(tags_.size(), 0);
+        ring_.reserve(pitch_ * tags_.size());
     }
     bool by_blocks() const noexcept { return plan_.rows.size > max_inputs; }
     T* suffix(int64_t i) const noexcept { return suffixes_.get() + static_cast<size_t>(i) * pitch_; }
@@ -162,7 +199,7 @@ private:
         if (size == 1) {
             const T* const row = input_row(top);
             next_row_ = r + 1;
-            if (sideways && across_in_place<K>(row - input_left_, out)) return;
+            if (sideways && !nans_ && across_in_place<K>(row - input_left_, out)) return;
             std::memcpy(down, row, count * sizeof(T));
         } else if (by_blocks()) {
             blocks<K>(r, top, down, count);
@@ -172,6 +209,8 @@ private:
             for (int64_t i = 0; i < size; ++i) rows[i] = input_row(top + i);
             K::reduces[static_cast<size_t>(size)](rows, down, count);
         }
+        if constexpr (std::is_floating_point_v<T>)
+            if (nans_ && size > 1) put_nans_of(top, down, count);
         next_row_ = r + 1;
         if (sideways) across<K>(out);
     }
@@ -189,6 +228,8 @@ private:
                 const T* two[2] = {input_row(top + i), suffix(i + 1)};
                 K::reduces[2](two, i ? suffix(i) : out, n);
             }
+            // The rows that windows begin with are needed again: let the ring drop them in that order.
+            for (int64_t i = 0; nans_ && i < size; ++i) input_row(top + i);
             return;
         }
         const int64_t i = top - block_;
@@ -206,7 +247,10 @@ private:
     template<class K> void across(T* out) {
         T* const at = extended_.get() - base_;
         extend_row(at, at, first_, last_);
+        const bool nans = nans_ && take_nans<K>(at + first_, raw_line_.get(), static_cast<size_t>(last_ - first_));
         join_runs<K>(0, at + first_, out);
+        if constexpr (std::is_floating_point_v<T>)
+            if (nans) simd::put_nans(raw_line_.get(), out, static_cast<size_t>(right_ - left_));
     }
     // The same without copying the row: only the first runs near its ends need extended copies.
     template<class K> bool across_in_place(const T* row, T* out) {
@@ -266,21 +310,38 @@ private:
             t = extend(t, height_, plan_.rows.mode);
             if (t < 0) return constant_.get();
         }
-        if (!below_) return input_ + t * width_ + input_left_;
+        if (!below_ && !(nans_ && plan_.rows.size > 1)) return input_ + t * width_ + input_left_;
+        return ring_.get() + held_row(t) * pitch_;
+    }
+    // Where the ring holds input row t; makes it if it does not.
+    size_t held_row(int64_t t) {
         ++clock_;
         size_t oldest = 0;
         for (size_t k = 0; k < tags_.size(); ++k) {
             if (tags_[k] == t) {
                 stamps_[k] = clock_;
-                return ring_.get() + k * pitch_;
+                return k;
             }
             if (stamps_[k] < stamps_[oldest]) oldest = k;
         }
         T* const row = ring_.get() + oldest * pitch_;
         tags_[oldest] = t;
         stamps_[oldest] = clock_;
-        below_->row(t, row);
-        return row;
+        const size_t count = static_cast<size_t>(input_right_ - input_left_);
+        if (below_) below_->row(t, row);
+        else std::memcpy(row, input_ + t * width_ + input_left_, count * sizeof(T));
+        if (nans_ && plan_.rows.size > 1) {
+            T* const raw = raw_.get() + oldest * pitch_;
+            nan_rows_[oldest] = plan_.is_max ? take_nans<Kernels<T, true>>(row, raw, count) : take_nans<Kernels<T, false>>(row, raw, count);
+        }
+        return oldest;
+    }
+    // The windows that begin in row t, if it holds a NaN there.
+    void put_nans_of(int64_t t, T* out, size_t n) {
+        if (t < 0 || t >= height_) t = extend(t, height_, plan_.rows.mode);
+        if (t < 0) return;
+        const size_t k = held_row(t);
+        if (nan_rows_[k]) simd::put_nans(raw_.get() + k * pitch_, out, n);
     }
     // Has the rows of a window made in ascending order, which is the cheap one
     // for the stage below. (With wrap, the window's own order is.)
@@ -305,8 +366,12 @@ private:
     std::vector<int64_t> before_, after_;         // sources of the columns beyond the ends
     uint8_t members_[4] = {};                     // of the window over a group, per sample
     T extra_[4] = {};
+    int8_t leader_[4] = {};                       // its first member, -1 for the padding
     size_t pitch_ = 0;                            // between stored input rows
     Scratch<T> extended_, runs_[2], constant_, suffixes_, carry_, ring_;
+    Scratch<T> raw_, raw_line_, raw_group_;       // rows with NaNs before those were taken out
+    std::vector<uint8_t> nan_rows_;               // per row of the ring
+    bool nans_ = false;
     std::vector<int64_t> tags_, order_;
     std::vector<uint64_t> stamps_;
     uint64_t clock_ = 0;

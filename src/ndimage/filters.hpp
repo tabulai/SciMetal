@@ -122,14 +122,16 @@ inline bool gpu_minmax_use_vanherk(const Pass& pass) noexcept {
     return total_blocks >= 512;
 }
 
-// CPU engine: every pass in double precision on the performance cores.
-BufferPtr run_cpu(sm_context*, const Plan&, const void* input);
-BufferPtr run_cpu_composite(sm_context*, const CompositePlan&, const void* input);
+// CPU engine: every pass in double precision on the performance cores. Minima and maxima
+// `like_gpu` may give a zero of either sign where the window holds both, and in every pass
+// the NaN that a window begins with, or else ignore NaNs; SciPy's have them in other places.
+BufferPtr run_cpu(sm_context*, const Plan&, const void* input, bool like_gpu = false);
+BufferPtr run_cpu_composite(sm_context*, const CompositePlan&, const void* input, bool like_gpu = false);
 
 // Minimum and maximum passes in the array's own type (minmax_simd.cpp). They return
 // false, with `output` undefined, for plans and data they leave to the passes above.
-bool run_cpu_minmax(sm_context*, const Plan&, const void* input, void* output);
-bool run_cpu_minmax_composite(sm_context*, const CompositePlan&, const void* input, void* output);
+bool run_cpu_minmax(sm_context*, const Plan&, const void* input, void* output, bool like_gpu);
+bool run_cpu_minmax_composite(sm_context*, const CompositePlan&, const void* input, void* output, bool like_gpu);
 // One such pass over floating-point data with NaNs or zeros of both signs, in SciPy's order
 // (minmax_exact.cpp). Its result replaces the output (sign 0), or is added to it (1) or
 // subtracted from it (-1). False, with the output untouched if sign is not 0, for what it leaves.
@@ -143,7 +145,8 @@ bool run_cpu_minmax_exact(const Pass&, uint32_t dtype, const void* input, void* 
 // (SM_EXECUTION_GPU), throws SM_ENOTSUP. A caller that passes `engine` allows
 // the performance cores to take part of the work, or all of it, still in single
 // precision (filters_cpu_fir.hpp): it is set to SM_EXECUTION_CPU if the GPU had
-// no part in the result. `finite_only` refuses NaN and infinities as well.
+// no part in the result. `finite_only` refuses NaN and infinities as well (only
+// NaN for minimum and maximum filters).
 bool gpu_supports(const Plan&) noexcept;
 bool gpu_supports_composite(const CompositePlan&) noexcept;
 BufferPtr run_gpu(sm_context*, const Plan&, const sm_array& input, bool allow_cpu_fallback,

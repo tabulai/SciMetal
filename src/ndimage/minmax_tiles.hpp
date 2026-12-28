@@ -56,8 +56,9 @@ bool minmax_tiles_keep_integers(const CompositePlan&) noexcept;
 // loading the input reported and returns why single precision cannot carry the
 // call, or nothing: then, as in run_gpu, the call throws SM_ENOTSUP or, with
 // allow_cpu_fallback, returns null and the reason. Null without a reason leaves
-// the call to the general kernels.
+// the call to the general kernels. `nans_to_cpu` gives NaNs in the array as such
+// a reason.
 BufferPtr run_minmax_tiles(sm_context*, const TileProgram&, const sm_array& input,
                            const std::function<std::string(const array::ConvertReport&)>& refuse,
-                           bool allow_cpu_fallback, std::string& reason);
+                           bool allow_cpu_fallback, bool nans_to_cpu, std::string& reason);
 } // namespace sm::detail::ndimage

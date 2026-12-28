@@ -14,16 +14,17 @@ struct NetworkFilter {
     uint32_t rank; // 0 for a minimum, taps - 1 for a maximum
     uint32_t mode;
     float cval; // the boundary constant as an input value
+    bool loose = false; // a zero may be of either sign where a window holds both
 };
 
 // Runs the filter if its network is compiled; null otherwise, and for inputs
 // that need the general kernels: values that are not finite or leave the range
 // of float32, or zeros of both signs where a zero is the result, whose sign
-// depends on the order of comparisons. The first call with a new footprint,
+// depends on the order of comparisons, unless the call is loose. The first call with a new footprint,
 // rank and type starts the compilation on another thread; the general kernels
 // serve the calls until it is done, unless one would take them so long that
 // waiting pays.
-BufferPtr run_gpu_network(sm_context*, const NetworkFilter&, const sm_array& input);
+BufferPtr run_gpu_network(sm_context*, const NetworkFilter&, const sm_array& input, bool* refused = nullptr);
 // Whether run_gpu_network() has a kernel for the filter; waits up to `patience`
 // for the compilation, which it starts if need be.
 bool gpu_network_ready(const NetworkFilter&, std::chrono::microseconds patience);

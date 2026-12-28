@@ -4,7 +4,8 @@
 // The channels of a pixel are filtered one after the other.
 // Results of windows with NaNs or zeros of both signs depend on SciPy's order of
 // comparisons: these are recomputed, in bulk where all samples of a window compare
-// alike, as in masked images, and else one window at a time.
+// alike, as in masked images, and else one window at a time. In loose calls a zero may
+// be of either sign, and NaNs rank above every number, as numpy.sort has them.
 #include "core/lane_memory.hpp"
 #include "morphology.hpp"
 #include "rank_machine.hpp"
@@ -86,22 +87,6 @@ double cycles_per_group(const Program& program, size_t simd_lanes) noexcept {
     return program.cycles / (program.phases * static_cast<double>(simd_lanes)) + 2.0 * program.rows;
 }
 
-// How many samples lanes may select from in windows that are done one at a time. Whether
-// an array needs more depends on its samples alone, never on how far the lanes have come:
-// the other engine may order NaNs differently, and a call has to give the same every time.
-class Budget {
-public:
-    explicit Budget(uint64_t patience) noexcept : patience_(patience) {}
-    bool pay(uint64_t samples) noexcept {
-        return spent_.fetch_add(samples, std::memory_order_relaxed) + samples <= patience_;
-    }
-    bool exceeded() const noexcept { return spent_.load(std::memory_order_relaxed) > patience_; }
-
-private:
-    uint64_t patience_;
-    std::atomic<uint64_t> spent_{0};
-};
-
 // One lane: its machine and the source rows it has prepared.
 template<class In> class Lane {
     using T = typename Samples<In>::T;
@@ -109,8 +94,8 @@ template<class In> class Lane {
 
 public:
     // `segment` is the most pixels a run gets.
-    Lane(const RankPlan& plan, const Layout& layout, const Program& program, const In* input, In cval, size_t segment, Budget& budget)
-        : plan_(plan), budget_(budget), rows_(layout.rows), taps_(layout.taps), program_(program), machine_(program), input_(input), cval_(cval),
+    Lane(const RankPlan& plan, const Layout& layout, const Program& program, const In* input, In cval, size_t segment, bool loose)
+        : plan_(plan), loose_(loose), rows_(layout.rows), taps_(layout.taps), program_(program), machine_(program), input_(input), cval_(cval),
           phases_(static_cast<size_t>(program.phases)), channels_(static_cast<size_t>(layout.rows.channels)),
           sources_(layout.rows.sources.size()), slots_(2 * sources_ * channels_), at_(sources_ * channels_), wanted_(sources_),
           pointers_(sources_ * phases_), window_(plan.taps.taps.size()), samples_of_(window_.size()), alike_(machine_.tiles()) {
@@ -125,32 +110,41 @@ public:
         }
     }
 
-    // Pays for the samples selected since the last payment.
-    void settle() noexcept { budget_.pay(std::exchange(spent_, 0)); }
-
     // Output rows r .. r + program.rows - 1, which lie in one plane if they exist, pixels x .. x + n - 1.
-    // Incomplete if the budget is exceeded.
     void run(int64_t r, int64_t x, size_t n, void* output) {
         const RowLayout::Offsets at = rows_.position(r);
         for (size_t s = 0; s < sources_; ++s) wanted_[s] = rows_.row_of(at, rows_.sources[s], plan_.mode);
         for (size_t c = 0; c < channels_; ++c) prepare(c, x, n);
         const int rows = rows_.axes ? static_cast<int>(std::min<int64_t>(program_.rows, rows_.height - at[rows_.axes - 1])) : 1;
         const size_t tiles = (n + phases_ - 1) / phases_, step = machine_.tiles();
-        for (size_t t = 0; t < tiles && !budget_.exceeded(); t += step) {
+        for (size_t t = 0; t < tiles; t += step) {
             const size_t count = std::min(step, tiles - t), pixels = std::min(count * phases_, n - t * phases_);
             for (size_t c = 0; c < channels_; ++c) {
                 for (size_t s = 0; s < sources_; ++s)
                     for (size_t phase = 0; phase < phases_; ++phase)
                         pointers_[s * phases_ + phase] = row(at_[c * sources_ + s]) + phase * stride_ + t;
                 machine_.run(pointers_.data(), count);
+                if constexpr (std::is_floating_point_v<In>) {
+                    if (loose_ && !expect_nans_ && gave_nan(count)) {
+                        expect_nans_ = true;
+                        for (size_t slot = 0; slot < slots_.size(); ++slot)
+                            if (slots_[slot].n) take_nans(slot);
+                        machine_.run(pointers_.data(), count);
+                    }
+                }
                 for (int k = 0; k < rows; ++k) {
                     T* values = buffer_.get() + (static_cast<size_t>(k) * channels_ + c) * step * phases_;
                     const size_t to = place(r + k, x, t);
                     const bool direct = std::is_same_v<In, T> && plan_.in_dtype == plan_.out_dtype && channels_ == 1;
                     if (direct) values = static_cast<T*>(output) + to;
                     join(static_cast<size_t>(k), values, pixels);
-                    if constexpr (std::is_floating_point_v<In>)
-                        if (!simd::all_nonzero_numbers(values, pixels)) repair(c, static_cast<size_t>(k), t * phases_, values, pixels);
+                    if constexpr (std::is_floating_point_v<In>) {
+                        if (loose_) {
+                            if (expect_nans_) put_nans(c, static_cast<size_t>(k), t * phases_, values, pixels);
+                        } else if (!simd::all_nonzero_numbers(values, pixels)) {
+                            repair(c, static_cast<size_t>(k), t * phases_, values, pixels);
+                        }
+                    }
                     if (channels_ == 1 && !direct) write(values, pixels, output, to);
                 }
             }
@@ -168,8 +162,10 @@ private:
         size_t n = 0;
         uint64_t used = 0;
         int8_t negative_zero = -1;  // not known yet
+        bool nans = false;          // which row() has infinities for, and raw() has not
     };
     T* row(size_t slot) const noexcept { return samples_.get() + slot * phases_ * stride_; }
+    T* raw(size_t slot) const noexcept { return slots_[slot].nans ? raw_.get() + slot * phases_ * stride_ : row(slot); }
     // The output element of tile t of a run.
     size_t place(int64_t r, int64_t x, size_t t) const noexcept {
         return (static_cast<size_t>(r * rows_.pixels + x) + t * phases_) * channels_;
@@ -198,15 +194,18 @@ private:
             if (found != SIZE_MAX) continue;
             while (slots[static_cast<ptrdiff_t>(next)].used == clock_) ++next;
             Slot& slot = slots[static_cast<ptrdiff_t>(next)];
-            slot = {wanted_[s], x, n, clock_, -1};
+            slot = {wanted_[s], x, n, clock_, -1, false};
             found = static_cast<size_t>(&slot - slots_.data());
             load(wanted_[s], c, x, n, row(found));
+            if constexpr (std::is_floating_point_v<In>)
+                if (expect_nans_) take_nans(found);
         }
     }
+    size_t held(size_t n) const noexcept { return (n + phases_ - 1) / phases_ + static_cast<size_t>(program_.reach) + vector; }  // of each phase
 
     // Sample i of a segment is channel c of the extended row's pixel x + left - lead + i.
     void load(int64_t id, size_t c, int64_t x, size_t n, T* to) const {
-        const size_t count = ((n + phases_ - 1) / phases_ + static_cast<size_t>(program_.reach) + vector) * phases_;
+        const size_t count = held(n) * phases_;
         const int64_t start = x + rows_.left - program_.lead, width = rows_.pixels;
         const auto put = [&](size_t i, In value) { to[i % phases_ * stride_ + i / phases_] = Samples<In>::load(value); };
         if (id < 0) {
@@ -278,6 +277,46 @@ private:
         for (size_t x = whole * phases_; x < pixels; ++x) to[x] = phase[x % phases_][whole];
     }
 
+    // Puts infinities in the place of a row's NaNs.
+    void take_nans(size_t slot) {
+        T* const samples = row(slot);
+        bool nans = false;
+        for (size_t phase = 0; phase < phases_ && !nans; ++phase) nans = simd::has_nan(samples + phase * stride_, held(slots_[slot].n));
+        if (!nans) return;
+        raw_.reserve(stride_ * phases_ * slots_.size());
+        std::memcpy(raw_.get() + slot * phases_ * stride_, samples, phases_ * stride_ * sizeof(T));
+        simd::replace_nans(samples, phases_ * stride_, std::numeric_limits<T>::infinity());
+        slots_[slot].nans = true;
+    }
+    // Whether some window of the machine's last run held a NaN: the result is then one.
+    bool gave_nan(size_t count) const noexcept {
+        for (size_t i = 0; i < taps_.size() * phases_; ++i)
+            if (simd::has_nan(machine_.result(i), count)) return true;
+        return false;
+    }
+    // Results of infinity are NaN where a window has too few numbers.
+    void put_nans(size_t c, size_t k, size_t x, T* values, size_t pixels) {
+        bool nans = false, infinite = false;
+        for (size_t s = 0; s < sources_; ++s) nans |= slots_[at_[c * sources_ + s]].nans;
+        if (!nans) return;
+        for (size_t i = 0; i < pixels; ++i) infinite |= values[i] == std::numeric_limits<T>::infinity();
+        if (!infinite) return;
+        const std::vector<network::Tap>& taps = taps_[k];
+        for (size_t phase = 0; phase < std::min(phases_, pixels); ++phase) {
+            const size_t count = (pixels - phase + phases_ - 1) / phases_;
+            Mark* const __restrict numbers = alike_.data();
+            std::fill_n(numbers, count, Mark{0});
+            for (const network::Tap& tap : taps) {
+                const size_t at = x + phase + static_cast<size_t>(program_.lead + tap.column);
+                const T* const __restrict from = raw(at_[c * sources_ + static_cast<size_t>(tap.row)]) + at % phases_ * stride_ + at / phases_;
+                for (size_t i = 0; i < count; ++i) numbers[i] += from[i] == from[i];
+            }
+            for (size_t i = 0; i < count; ++i)
+                if (values[phase + i * phases_] == std::numeric_limits<T>::infinity() && numbers[i] <= plan_.rank)
+                    values[phase + i * phases_] = std::numeric_limits<T>::quiet_NaN();
+        }
+    }
+
     // A network gives NaN for a window that holds any NaN, and a zero of
     // unspecified sign for one with both. The latter needs a -0.0 in some source row.
     void repair(size_t c, size_t k, size_t x, T* values, size_t pixels) {
@@ -315,9 +354,7 @@ private:
                     continue;
                 }
                 for (size_t t = 0; t < taps.size(); ++t) window_[t] = static_cast<double>(samples_of_[t][i]);
-                value = static_cast<T>(select_rank(window_.data(), window_.size(), plan_.rank, nan));
-                spent_ += taps.size();
-                if (spent_ >= 4096 && !budget_.pay(std::exchange(spent_, 0))) return;
+                value = static_cast<T>(select_rank(window_.data(), window_.size(), plan_.rank, true));
             }
         }
     }
@@ -364,7 +401,7 @@ private:
         size_t found = 0;  // bit by bit from the sign
         for (size_t bit = 1; bit < n; bit *= 2) {
             for (size_t t = 0; t < n; ++t) window_[t] = t & bit ? -0.0 : 0.0;
-            if (std::signbit(select_rank(window_.data(), n, plan_.rank, false))) found |= bit;
+            if (std::signbit(select_rank(window_.data(), n, plan_.rank, true))) found |= bit;
         }
         return tap = found;
     }
@@ -398,7 +435,8 @@ private:
     }
 
     const RankPlan& plan_;
-    Budget& budget_;
+    const bool loose_;
+    bool expect_nans_ = false;
     const RowLayout& rows_;
     const std::vector<std::vector<network::Tap>>& taps_;
     const Program& program_;
@@ -415,14 +453,13 @@ private:
     std::vector<const T*> samples_of_;  // of a repair: per tap
     std::vector<Mark> alike_;           // per window
     size_t among_alike_[2] = {SIZE_MAX, SIZE_MAX};
-    uint64_t spent_ = 0;
-    cpu::LaneArray<T> samples_, buffer_;
+    cpu::LaneArray<T> samples_, raw_, buffer_;
     cpu::LaneArray<In> gathered_, pixels_;
     uint64_t clock_ = 0;
 };
 
 // False if more than `patience` samples have to be selected from one window at a time.
-template<class In> bool filter(const RankPlan& plan, const Layout& layout, const Program& program, const void* input, void* output, uint64_t patience) {
+template<class In> void filter(const RankPlan& plan, const Layout& layout, const Program& program, const void* input, void* output, bool loose) {
     using T = typename Samples<In>::T;
     const RowLayout& all = layout.rows;
     const In cval = array::cast_double_ndimage<In>(plan.cval);
@@ -443,12 +480,11 @@ template<class In> bool filter(const RankPlan& plan, const Layout& layout, const
     const uint64_t most = 1 + static_cast<uint64_t>(15000.0 / unit);
 
     parallel::Shares shares(items, lanes, 2 * most);
-    Budget budget(patience);
     parallel::run_lanes(lanes, [&](unsigned index) {
         uint64_t begin, end;
         bool fresh;
         if (!shares.next(index, most, begin, end, fresh)) return;
-        Lane<In> lane(plan, layout, program, static_cast<const In*>(input), cval, std::min(segment, width), budget);
+        Lane<In> lane(plan, layout, program, static_cast<const In*>(input), cval, std::min(segment, width), loose);
         do {
             for (uint64_t i = begin; i < end; ++i) {
                 const uint64_t group = i % static_cast<uint64_t>(groups), strip = i / static_cast<uint64_t>(groups);
@@ -456,10 +492,8 @@ template<class In> bool filter(const RankPlan& plan, const Layout& layout, const
                 const int64_t plane = static_cast<int64_t>(strip / segments);
                 lane.run(plane * all.height + static_cast<int64_t>(group) * rows, static_cast<int64_t>(x), std::min(segment, width - x), output);
             }
-        } while (!budget.exceeded() && shares.next(index, most, begin, end, fresh));
-        lane.settle();
+        } while (shares.next(index, most, begin, end, fresh));
     });
-    return !budget.exceeded();
 }
 
 } // namespace
@@ -475,18 +509,26 @@ double cpu_rank_time(const RankPlan& plan) {
     return 60e3 + elements * picoseconds * 1e-3;
 }
 
-RankOutcome run_cpu_rank_network(const RankPlan& plan, const void* input, void* output, uint64_t patience) {
+// The program for a call that this engine supports, or null.
+static std::shared_ptr<const Program> fitting_program(const RankPlan& plan, const Layout& layout) {
     const size_t count = plan.taps.taps.size();
-    if (count < 3 || count > 4096) return RankOutcome::declined;
-    const Layout layout(plan);
+    if (count < 3 || count > 4096) return nullptr;
     // Half of a register at least must be left for the chunk itself, beside
     // the entries that windows reach to the right (network::Program::reach).
     const int64_t most = static_cast<int64_t>(network::register_bytes / array::dtype_size(plan.in_dtype)) / 2 - 4;
-    if ((layout.rows.right - layout.rows.left) / 4 + 2 > most) return RankOutcome::declined;
-    const std::shared_ptr<const Program> program = find_program(layout, static_cast<int>(plan.rank), plan.shape.elements < 8192);
-    if (!program || program->reach > most) return RankOutcome::declined;
+    if ((layout.rows.right - layout.rows.left) / 4 + 2 > most) return nullptr;
+    std::shared_ptr<const Program> program = find_program(layout, static_cast<int>(plan.rank), plan.shape.elements < 8192);
+    return program && program->reach <= most ? program : nullptr;
+}
+bool cpu_ranks_by_network(const RankPlan& plan) { return fitting_program(plan, Layout(plan)) != nullptr; }
+
+bool run_cpu_rank_network(const RankPlan& plan, const void* input, void* output, bool loose) {
+    const Layout layout(plan);
+    const std::shared_ptr<const Program> program = fitting_program(plan, layout);
+    if (!program) return false;
     const auto run = [&]<class In>(In) {
-        return filter<In>(plan, layout, *program, input, output, patience) ? RankOutcome::done : RankOutcome::gave_up;
+        filter<In>(plan, layout, *program, input, output, loose);
+        return true;
     };
     switch (plan.in_dtype) {
     case SM_FLOAT64: return run(double{});
@@ -500,7 +542,7 @@ RankOutcome run_cpu_rank_network(const RankPlan& plan, const void* input, void* 
     case SM_INT16: return run(int16_t{});
     case SM_INT32: return run(int32_t{});
     case SM_INT64: return run(int64_t{});
-    default: return RankOutcome::declined;
+    default: return false;
     }
 }
 

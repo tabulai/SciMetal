@@ -1398,6 +1398,9 @@ inline bool row_has_nan(const double* __restrict__ p, size_t n) noexcept {
     }
     return false;
 }
+// Whether results may depend on SciPy's order of comparisons.
+inline bool needs_order(double x) noexcept { return std::isnan(x) || (x == 0 && std::signbit(x)); }
+inline bool row_needs_order(const double* __restrict__ p, size_t n) noexcept { return std::any_of(p, p + n, needs_order); }
 
 template<bool IsMax>
 inline void minmax_combine_row(double* __restrict__ dst, const double* __restrict__ a, const double* __restrict__ b,
@@ -1418,7 +1421,7 @@ void minmax_tiles_impl(const Pass& pass, uint32_t src_dtype, uint32_t dst_dtype,
     const int64_t before = static_cast<int64_t>(pass.before);
     const size_t src_esize = static_cast<size_t>(array::dtype_size(src_dtype));
     const size_t dst_esize = static_cast<size_t>(array::dtype_size(dst_dtype));
-    const bool check_nan = array::is_float(src_dtype) || (pass.mode == SM_NDIMAGE_CONSTANT && std::isnan(pass.cval));
+    const bool check_order = array::is_float(src_dtype) || (pass.mode == SM_NDIMAGE_CONSTANT && std::isnan(pass.cval));
     const size_t tile = std::min(inner, std::clamp<size_t>((65536 / (std::max<size_t>(w, 1) * 2 * sizeof(double))) & ~size_t{7},
                                                            32, 1024));
     const uint64_t tiles = (inner + tile - 1) / tile;
@@ -1463,22 +1466,22 @@ void minmax_tiles_impl(const Pass& pass, uint32_t src_dtype, uint32_t dst_dtype,
             const int64_t source = pos >= 0 && pos < length ? pos : extend(pos, length, pass.mode);
             if (source < 0) {
                 std::fill_n(row, n, pass.cval);
-                return check_nan && std::isnan(pass.cval);
+                return check_order && needs_order(pass.cval);
             }
             load_to_double_contig(src_dtype, in + static_cast<size_t>(source) * inner * src_esize, row, n);
-            return check_nan && row_has_nan(row, n);
+            return check_order && row_needs_order(row, n);
         };
         // Pre-scan for NaN only when op modifies dst in-place; for StoreOp::write
         // we detect NaN on the fly while loading rows and re-run only if found.
-        bool tile_has_nan = false;
-        if (check_nan) {
-            if (pass.mode == SM_NDIMAGE_CONSTANT && std::isnan(pass.cval) && (before > 0 || pass.after > 0)) {
-                tile_has_nan = true;
+        bool tile_needs_order = false;
+        if (check_order) {
+            if (pass.mode == SM_NDIMAGE_CONSTANT && needs_order(pass.cval) && (before > 0 || pass.after > 0)) {
+                tile_needs_order = true;
             } else if (op != StoreOp::write && array::is_float(src_dtype)) {
                 for (int64_t y = 0; y < length; ++y) {
                     load_to_double_contig(src_dtype, in + static_cast<size_t>(y) * inner * src_esize, ws.acc.data(), n);
-                    if (row_has_nan(ws.acc.data(), n)) {
-                        tile_has_nan = true;
+                    if (row_needs_order(ws.acc.data(), n)) {
+                        tile_needs_order = true;
                         break;
                     }
                 }
@@ -1497,7 +1500,7 @@ void minmax_tiles_impl(const Pass& pass, uint32_t src_dtype, uint32_t dst_dtype,
                                           static_cast<size_t>(length));
             }
         };
-        if (tile_has_nan) {
+        if (tile_needs_order) {
             run_harter_tile();
             return;
         }
@@ -1604,12 +1607,12 @@ void minmax_lines_impl(const Pass& pass, uint32_t src_dtype, uint32_t dst_dtype,
     const int64_t length = static_cast<int64_t>(pass.length);
     const int64_t before = static_cast<int64_t>(pass.before);
     const uint64_t lines = pass.outer * pass.inner;
-    const bool check_nan = array::is_float(src_dtype) || (pass.mode == SM_NDIMAGE_CONSTANT && std::isnan(pass.cval));
+    const bool check_order = array::is_float(src_dtype) || (pass.mode == SM_NDIMAGE_CONSTANT && std::isnan(pass.cval));
     const size_t chunk = std::max<size_t>(static_cast<size_t>(line_chunk), std::min<size_t>(w, 65536));
     const size_t widest = static_cast<size_t>(std::min<int64_t>(length, static_cast<int64_t>(chunk)));
     const uint64_t chunks = (pass.length + chunk - 1) / chunk;
     const bool whole_line = covers_whole_line(pass);
-    const bool can_chunk = !whole_line && !check_nan && chunks > 1;
+    const bool can_chunk = !whole_line && !check_order && chunks > 1;
     const size_t ws_ext = can_chunk ? (widest + w - 1) : (static_cast<size_t>(length) + w - 1);
     const unsigned lanes = lanes_for(lines * pass.length, 4, 3 * ws_ext * sizeof(double));
     struct MinMaxLineWS {
@@ -1686,7 +1689,7 @@ void minmax_lines_impl(const Pass& pass, uint32_t src_dtype, uint32_t dst_dtype,
             if (!reduced) {
                 ws.ext.resize(ext_len);
                 extended_line_generic(pass, src_dtype, in, stride, src_esize, -before, ext_len, ws.ext.data());
-                if (whole_line || (check_nan && row_has_nan(ws.ext.data(), ext_len))) {
+                if (whole_line || (check_order && row_needs_order(ws.ext.data(), ext_len))) {
                     if (op == StoreOp::write && stride == 1 && array::is_float(dst_dtype)) {
                         if (dst_dtype == SM_FLOAT32)
                             harter_minmax_line<IsMax>(ws.ext.data(), length, w, reinterpret_cast<float*>(out_ptr), ws.ring);
@@ -1767,7 +1770,7 @@ void store_combined(uint32_t dtype, Combine combine, const double* values, void*
     store_from_double_generic(dtype, static_cast<StoreOp>(combine), values, target, 1, count);
 }
 
-BufferPtr run_cpu(sm_context* context, const Plan& plan, const void* input) {
+BufferPtr run_cpu(sm_context* context, const Plan& plan, const void* input, bool like_gpu) {
     const uint32_t out_dtype = plan.out_dtype ? plan.out_dtype : plan.dtype;
     uint64_t bytes = 0;
     if (sm_checked_mul(plan.shape.elements, array::dtype_size(out_dtype), &bytes) != SM_OK)
@@ -1781,7 +1784,7 @@ BufferPtr run_cpu(sm_context* context, const Plan& plan, const void* input) {
         }
         return result;
     }
-    if (run_cpu_minmax(context, plan, input, mutable_data(result.get()))) return result;
+    if (run_cpu_minmax(context, plan, input, mutable_data(result.get()), like_gpu)) return result;
     if (const size_t stages = fused_stages(plan.shape, plan.passes)) {
         const BufferPtr between = stages > 1 ? array::allocate(context, bytes) : BufferPtr();
         run_fused(plan.shape, plan.passes, plan.dtype, out_dtype, input, mutable_data(result.get()),
@@ -1810,14 +1813,14 @@ BufferPtr run_cpu(sm_context* context, const Plan& plan, const void* input) {
     return result;
 }
 
-BufferPtr run_cpu_composite(sm_context* context, const CompositePlan& plan, const void* input) {
+BufferPtr run_cpu_composite(sm_context* context, const CompositePlan& plan, const void* input, bool like_gpu) {
     const uint64_t elements = plan.shape.elements;
     uint64_t out_bytes = 0;
     if (sm_checked_mul(elements, array::dtype_size(plan.out_dtype), &out_bytes) != SM_OK)
         throw Error(SM_EOVERFLOW, "output array byte size overflows");
     BufferPtr result = array::allocate(context, out_bytes);
     if (!elements) return result;
-    if (run_cpu_minmax_composite(context, plan, input, mutable_data(result.get()))) return result;
+    if (run_cpu_minmax_composite(context, plan, input, mutable_data(result.get()), like_gpu)) return result;
 
     const auto combine_of = [&](size_t k) {
         const bool is_first = k == 0, is_last = k + 1 == plan.chains.size();

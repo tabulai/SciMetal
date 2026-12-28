@@ -114,6 +114,43 @@ inline bool all_nonzero_numbers(const double* p, size_t n) noexcept {
     const uint64x2_t both = vandq_u64(vandq_u64(ok[0], ok[1]), vandq_u64(ok[2], ok[3]));
     return rest && (vgetq_lane_u64(both, 0) & vgetq_lane_u64(both, 1)) != 0;
 }
+// True when some value is a NaN.
+inline bool has_nan(const float* p, size_t n) noexcept {
+    uint32x4_t ok[4] = {vdupq_n_u32(~0u), vdupq_n_u32(~0u), vdupq_n_u32(~0u), vdupq_n_u32(~0u)};
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        for (size_t k = 0; k < 4; ++k) {
+            const float32x4_t v = vld1q_f32(p + i + 4 * k);
+            ok[k] = vandq_u32(ok[k], vceqq_f32(v, v));
+        }
+    }
+    bool rest = true;
+    for (; i < n; ++i) rest &= p[i] == p[i];
+    return !rest || vminvq_u32(vandq_u32(vandq_u32(ok[0], ok[1]), vandq_u32(ok[2], ok[3]))) == 0;
+}
+inline bool has_nan(const double* p, size_t n) noexcept {
+    const uint64x2_t all = vdupq_n_u64(~uint64_t{0});
+    uint64x2_t ok[4] = {all, all, all, all};
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        for (size_t k = 0; k < 4; ++k) {
+            const float64x2_t v = vld1q_f64(p + i + 2 * k);
+            ok[k] = vandq_u64(ok[k], vceqq_f64(v, v));
+        }
+    }
+    bool rest = true;
+    for (; i < n; ++i) rest &= p[i] == p[i];
+    const uint64x2_t both = vandq_u64(vandq_u64(ok[0], ok[1]), vandq_u64(ok[2], ok[3]));
+    return !rest || (vgetq_lane_u64(both, 0) & vgetq_lane_u64(both, 1)) == 0;
+}
+// NaNs become `other`; other values stay.
+template<class T> inline void replace_nans(T* __restrict__ p, size_t n, T other) noexcept {
+    for (size_t i = 0; i < n; ++i) p[i] = p[i] != p[i] ? other : p[i];
+}
+// The NaNs of `p`, made quiet, take the place of what `to` holds there.
+template<class T> inline void put_nans(const T* __restrict__ p, T* __restrict__ to, size_t n) noexcept {
+    for (size_t i = 0; i < n; ++i) to[i] = p[i] != p[i] ? p[i] + p[i] : to[i];
+}
 // True when some value is -0.0.
 inline bool has_negative_zero(const float* p, size_t n) noexcept {
     uint32x4_t found = vdupq_n_u32(0);

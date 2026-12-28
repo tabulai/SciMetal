@@ -221,9 +221,9 @@ void rank_typed(const RankPlan& plan, const void* input_raw, void* output_raw) {
         std::vector<double> buf(num_taps);
         int64_t coord[SM_MAX_NDIM] = {};
 
-        auto select_buf = [&](bool has_nan) -> double {
+        auto select_buf = [&](bool ordered) -> double {
             // SciPy CASE_RANK_POINT casts selected double back to input's _type before CASE_FILTER_OUT[_SAFE].
-            return static_cast<double>(cast_cval_to_in<InT>(select_rank(buf.data(), num_taps, rank, has_nan)));
+            return static_cast<double>(cast_cval_to_in<InT>(select_rank(buf.data(), num_taps, rank, ordered)));
         };
 
         for (uint64_t row = begin / last_len; row <= (end - 1) / last_len; ++row) {
@@ -244,7 +244,7 @@ void rank_typed(const RankPlan& plan, const void* input_raw, void* output_raw) {
             const uint64_t row_base = row * last_len;
             const auto eval_boundary = [&](int64_t x) -> double {
                 coord[ndim - 1] = x;
-                bool has_nan = false;
+                bool ordered = false;
                 for (size_t t = 0; t < num_taps; ++t) {
                     uint64_t idx = 0;
                     bool in_bounds = true;
@@ -259,10 +259,10 @@ void rank_typed(const RankPlan& plan, const void* input_raw, void* output_raw) {
                         idx += static_cast<uint64_t>(q) * strides[d];
                     }
                     const double v = in_bounds ? static_cast<double>(src[idx]) : cval_d;
-                    if (is_float_in && std::isnan(v)) has_nan = true;
+                    if (is_float_in && (std::isnan(v) || (v == 0 && std::signbit(v)))) ordered = true;
                     buf[t] = v;
                 }
-                return select_buf(has_nan);
+                return select_buf(ordered);
             };
 
             int64_t x = static_cast<int64_t>(std::max(begin, row_base) - row_base);
@@ -273,13 +273,13 @@ void rank_typed(const RankPlan& plan, const void* input_raw, void* output_raw) {
             }
             for (; x < std::min(end_x, x_hi); ++x) {
                 const int64_t base = static_cast<int64_t>(row_base) + x;
-                bool has_nan = false;
+                bool ordered = false;
                 for (size_t t = 0; t < num_taps; ++t) {
                     const double v = static_cast<double>(src[base + taps[t].linear_offset]);
-                    if (is_float_in && std::isnan(v)) has_nan = true;
+                    if (is_float_in && (std::isnan(v) || (v == 0 && std::signbit(v)))) ordered = true;
                     buf[t] = v;
                 }
-                store_dense_output(plan.out_dtype, output_raw, static_cast<uint64_t>(base), select_buf(has_nan));
+                store_dense_output(plan.out_dtype, output_raw, static_cast<uint64_t>(base), select_buf(ordered));
             }
             for (; x < end_x; ++x) {
                 store_dense_output(plan.out_dtype, output_raw, row_base + static_cast<uint64_t>(x), eval_boundary(x));
@@ -294,14 +294,14 @@ void store_dense_row(uint32_t out_dtype, void* output, uint64_t at, const double
     for (size_t i = 0; i < n; ++i) store_dense_output(out_dtype, output, at + i, values[i]);
 }
 
-BufferPtr run_cpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan, const void* input) {
+BufferPtr run_cpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan, const void* input, bool loose) {
     uint64_t bytes = 0;
     if (sm_checked_mul(plan.shape.elements, array::dtype_size(plan.out_dtype), &bytes) != SM_OK)
         throw Error(SM_EOVERFLOW, "output array byte size overflows");
     BufferPtr result = array::allocate(context, bytes);
     if (!plan.shape.elements) return result;
     void* out_ptr = mutable_data(result.get());
-    if (run_cpu_dense_rows(plan, input, out_ptr)) return result;
+    if (run_cpu_dense_rows(plan, input, out_ptr, loose)) return result;
     switch (plan.in_dtype) {
     case SM_FLOAT64: dispatch_dense_minmax_in<double>(plan, input, out_ptr); break;
     case SM_FLOAT32: dispatch_dense_minmax_in<float>(plan, input, out_ptr); break;
@@ -319,7 +319,7 @@ BufferPtr run_cpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan,
     return result;
 }
 
-BufferPtr run_cpu_rank(sm_context* context, const RankPlan& plan, const void* input, uint64_t patience) {
+BufferPtr run_cpu_rank(sm_context* context, const RankPlan& plan, const void* input, bool loose) {
     uint64_t bytes = 0;
     if (sm_checked_mul(plan.shape.elements, array::dtype_size(plan.out_dtype), &bytes) != SM_OK)
         throw Error(SM_EOVERFLOW, "output array byte size overflows");
@@ -327,8 +327,7 @@ BufferPtr run_cpu_rank(sm_context* context, const RankPlan& plan, const void* in
     if (!plan.shape.elements) return result;
     void* out_ptr = mutable_data(result.get());
     if (run_cpu_rank_sliding(plan, input, out_ptr)) return result;
-    const RankOutcome outcome = run_cpu_rank_network(plan, input, out_ptr, patience);
-    if (outcome != RankOutcome::declined) return outcome == RankOutcome::done ? std::move(result) : nullptr;
+    if (run_cpu_rank_network(plan, input, out_ptr, loose)) return result;
     switch (plan.in_dtype) {
     case SM_FLOAT64: rank_typed<double>(plan, input, out_ptr); break;
     case SM_FLOAT32: rank_typed<float>(plan, input, out_ptr); break;

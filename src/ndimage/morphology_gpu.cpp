@@ -122,13 +122,16 @@ bool network_ready(const auto& plan, uint32_t rank, std::chrono::microseconds pa
 }
 } // namespace
 
+static constexpr const char* nonfinite_reason = "NaNs or infinities in the array; re-routed to CPU";
+
 bool gpu_network_ready(const DenseMinMaxPlan& plan, std::chrono::microseconds patience) {
     return network_ready(plan, plan.is_max ? static_cast<uint32_t>(plan.taps.taps.size()) - 1u : 0u, patience);
 }
 bool gpu_network_ready(const RankPlan& plan, std::chrono::microseconds patience) { return network_ready(plan, plan.rank, patience); }
 
 BufferPtr run_gpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan, const sm_array& input,
-                               bool allow_cpu_fallback, std::string& overflow_reason) {
+                               const GpuMorphOptions& options, std::string& overflow_reason) {
+    const bool allow_cpu_fallback = options.allow_cpu_fallback;
     float cval_f32 = 0.0f;
     double cval_abs = 0.0;
     if (plan.mode == SM_NDIMAGE_CONSTANT) {
@@ -145,16 +148,22 @@ BufferPtr run_gpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan,
 
     GpuOperationScope operation(context, true);
     const uint32_t rank = plan.is_max ? static_cast<uint32_t>(plan.taps.taps.size()) - 1u : 0u;
+    bool refused = false;
     if (BufferPtr output = run_gpu_network(
-            context, {plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, rank, plan.mode, cval_f32}, input)) {
+            context, {plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, rank, plan.mode, cval_f32, options.loose}, input, &refused)) {
         operation.complete();
         return output;
+    }
+    if (refused && options.finite_only) {
+        overflow_reason = nonfinite_reason;
+        return BufferPtr{};
     }
 
     gpu::doorbell();
     const gpu::Input single_in(context, input, plan.shape, /*raw_bool=*/true);
     const auto check_values = [&](const array::ConvertReport& report) -> std::string {
         if (const char* err = report.filter_input_range_error()) return err;
+        if (options.finite_only && report.has_nonfinite) return nonfinite_reason;
         if (!plan.taps.has_structure) return {};
         const double peak = std::max(report.max_finite, cval_abs);
         if (array::is_int_or_bool(plan.in_dtype)) {
@@ -219,7 +228,8 @@ BufferPtr run_gpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan,
 }
 
 BufferPtr run_gpu_rank(sm_context* context, const RankPlan& plan, const sm_array& input,
-                       bool allow_cpu_fallback, std::string& overflow_reason) {
+                       const GpuMorphOptions& options, std::string& overflow_reason) {
+    const bool allow_cpu_fallback = options.allow_cpu_fallback;
     float cval_f32 = 0.0f;
     double cval_abs = 0.0;
     if (plan.mode == SM_NDIMAGE_CONSTANT) {
@@ -230,17 +240,22 @@ BufferPtr run_gpu_rank(sm_context* context, const RankPlan& plan, const sm_array
     }
 
     GpuOperationScope operation(context, true);
+    bool refused = false;
     if (BufferPtr output = run_gpu_network(
-            context, {plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, plan.rank, plan.mode, cval_f32}, input)) {
+            context, {plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, plan.rank, plan.mode, cval_f32, options.loose}, input, &refused)) {
         operation.complete();
         return output;
+    }
+    if (refused && options.finite_only) {
+        overflow_reason = nonfinite_reason;
+        return BufferPtr{};
     }
 
     gpu::doorbell();
     const gpu::Input single_in(context, input, plan.shape, /*raw_bool=*/true);
     const auto check_values = [&](const array::ConvertReport& report) -> std::string {
         const char* err = report.filter_input_range_error();
-        return err ? err : "";
+        return err ? err : options.finite_only && report.has_nonfinite ? nonfinite_reason : "";
     };
 
     const uint64_t elements = plan.shape.elements;

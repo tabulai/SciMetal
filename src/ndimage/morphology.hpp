@@ -55,23 +55,24 @@ struct RankPlan {
     MorphTapTable taps;
 };
 
-// CPU engines (threaded across P-cores, bit-identical to SciPy 1.18.1 arm64).
-BufferPtr run_cpu_dense_minmax(sm_context*, const DenseMinMaxPlan&, const void* input);
-// Windows that mix NaNs with numbers, or zeros of both signs, are selected from one by one: null
-// if the vectorized engine meets more than `patience` samples in such windows.
-BufferPtr run_cpu_rank(sm_context*, const RankPlan&, const void* input, uint64_t patience = UINT64_MAX);
+// CPU engines (threaded across P-cores, bit-identical to SciPy 1.18.1 arm64). In `loose` calls a zero
+// may be of either sign where the window holds both, which SciPy decides by the order of the taps,
+// and to the rank filters a NaN is above every number, which SciPy's selection knows no place for.
+BufferPtr run_cpu_dense_minmax(sm_context*, const DenseMinMaxPlan&, const void* input, bool loose = false);
+BufferPtr run_cpu_rank(sm_context*, const RankPlan&, const void* input, bool loose = false);
 
 // The vectorized rank engine (rank_simd.cpp), and the one for long windows along one axis
-// (rank_sliding.cpp), which returns false for windows it leaves to another.
-enum class RankOutcome { declined, done, gave_up /* the output is incomplete */ };
-RankOutcome run_cpu_rank_network(const RankPlan&, const void* input, void* output, uint64_t patience);
+// (rank_sliding.cpp). They return false for windows they leave to another.
+bool run_cpu_rank_network(const RankPlan&, const void* input, void* output, bool loose);
+bool cpu_ranks_by_network(const RankPlan&);
 bool run_cpu_rank_sliding(const RankPlan&, const void* input, void* output);
 // Roughly what a call takes, in nanoseconds: of the network's program, or about that of the scalar
 // engine where there is none.
 double cpu_rank_time(const RankPlan&);
 
 // Vectorized dense min/max engine (dense_simd.cpp). Returns false for footprints it leaves to the scalar one.
-bool run_cpu_dense_rows(const DenseMinMaxPlan&, const void* input, void* output);
+bool run_cpu_dense_rows(const DenseMinMaxPlan&, const void* input, void* output, bool loose);
+bool cpu_filters_dense_rows(const DenseMinMaxPlan&);
 
 // Morphology made of two dense filters of the input's dtype. chain: second(first(x)), an opening or
 // closing. gradient: first(x) - second(x). laplace: ((first(x) + second(x)) - x) - x. white_tophat:
@@ -80,7 +81,7 @@ enum class DenseComposite : uint32_t { chain = 1, gradient, laplace, white_topha
 
 // The same in one sweep over the array. Returns false for calls it leaves to separate filters.
 bool run_cpu_dense_composite(const DenseMinMaxPlan& first, const DenseMinMaxPlan& second, DenseComposite,
-                             const void* input, void* output);
+                             const void* input, void* output, bool loose);
 // Combines filtered arrays: a = first(x), b = second(x) or second(first(x)). `output` is separate memory.
 void combine_dense(uint32_t dtype, DenseComposite, const void* a, const void* b, const void* input, void* output,
                    uint64_t elements);
@@ -99,10 +100,14 @@ inline int gpu_median_side(const RankPlan& plan) noexcept {
     return square && (side == 3 || side == 5 || side == 7) && plan.rank == side * side / 2 ? static_cast<int>(side) : 0;
 }
 
+// `finite_only`: arrays with NaNs or infinities are for the CPU, too.
+struct GpuMorphOptions {
+    bool allow_cpu_fallback, loose = false, finite_only = false;
+};
 BufferPtr run_gpu_dense_minmax(sm_context*, const DenseMinMaxPlan&, const sm_array& input,
-                               bool allow_cpu_fallback, std::string& overflow_reason);
+                               const GpuMorphOptions&, std::string& overflow_reason);
 BufferPtr run_gpu_rank(sm_context*, const RankPlan&, const sm_array& input,
-                       bool allow_cpu_fallback, std::string& overflow_reason);
+                       const GpuMorphOptions&, std::string& overflow_reason);
 // Whether they have a kernel compiled for the footprint and rank; `patience`: see tile_network_gpu.hpp.
 bool gpu_network_ready(const DenseMinMaxPlan&, std::chrono::microseconds patience);
 bool gpu_network_ready(const RankPlan&, std::chrono::microseconds patience);

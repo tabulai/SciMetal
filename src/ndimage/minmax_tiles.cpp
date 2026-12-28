@@ -413,7 +413,7 @@ uint64_t reachable(const TileStage& stage, uint64_t ready) {
 
 BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, const sm_array& input,
                            const std::function<std::string(const array::ConvertReport&)>& refuse,
-                           bool allow_cpu_fallback, std::string& reason) {
+                           bool allow_cpu_fallback, bool nans_to_cpu, std::string& reason) {
     const uint64_t elements = program.shape.elements;
     const bool native = program.element != SM_FLOAT32;
     const bool wide = native ? array::dtype_size(program.out_dtype) == 8 : program.out_dtype == SM_FLOAT64;
@@ -622,9 +622,12 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
             throw Error(SM_ENOTSUP, error ? reason : "values exceed single-precision range; forced GPU cannot fall back to CPU");
         return BufferPtr{};
     }
-    if (program.long_windows && nonfinite) {
+    if ((program.long_windows || nans_to_cpu) && nonfinite) {
         const ReadView loaded = read(direct ? direct->get() : buffers[input_slot].get(), context);
-        if (contains_nan(reinterpret_cast<const float*>(loaded.data), elements)) return BufferPtr{};
+        if (contains_nan(reinterpret_cast<const float*>(loaded.data), elements)) {
+            if (nans_to_cpu) reason = "NaNs in the array; re-routed to CPU";
+            return BufferPtr{};
+        }
     }
     if (batches.empty()) {
         if (!native && report.has_nonfinite) beware();
