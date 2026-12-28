@@ -54,7 +54,7 @@ double crowd_factor(const Crowd& crowd) {
     return pages > 0 ? sum / pages : 1.0;
 }
 // `stride` float2 elements, or a little more where that serves `streams` streams better.
-uint64_t spread(uint64_t stride, uint32_t streams) {
+uint64_t spread_streams(uint64_t stride, uint32_t streams) {
     if (streams <= calm_streams) return stride;
     const auto factor = [&](uint64_t elements) {
         Crowd crowd{};
@@ -207,7 +207,7 @@ private:
     bool describe() {
         const Request& r = request_;
         real_ = r.transform != Transform::c2c;
-        if (r.n < 1 || r.outer.size() > 7) return false;
+        if (r.n < 1 || (r.last && r.n == 1) || r.outer.size() > 7) return false;
         if (real_ && (!r.last || r.n % 2 || r.n < 4)) return false;
         points_ = real_ ? r.n / 2 : r.n;
         in_row_ = r.transform == Transform::c2r ? points_ + 1 : points_;
@@ -233,6 +233,11 @@ private:
     }
     uint64_t length(uint32_t axis) const { return axis + 1 < axis_count() ? request_.outer[axis] : points_; }
     int32_t last_axis() const { return static_cast<int32_t>(axis_count()) - 1; }
+
+    uint64_t spread(uint64_t stride, uint64_t streams) const {
+        if (tuning_ && tuning_->pad != UINT32_MAX) return stride + tuning_->pad;
+        return spread_streams(stride, static_cast<uint32_t>(streams));
+    }
 
     // Digits and strides for one split of every transformed axis.
     void lay_out(const std::vector<std::vector<uint32_t>>& splits) {
@@ -280,7 +285,7 @@ private:
         uint64_t staged_row = in_row_, scratch_row = std::max(in_row_, out_row_);
         if (row_digits > 1) {
             Digit& first = digits_[first_row_digit_];
-            const uint64_t slab = spread(first.weight, static_cast<uint32_t>(first.extent));
+            const uint64_t slab = spread(first.weight, first.extent);
             const bool bad = slab != first.weight;
             if (bad && !(request_.transform == Transform::c2r && outer_transform)) {
                 slab_pad_ = slab - first.weight;
@@ -291,7 +296,7 @@ private:
                 // The last digit's pass leaves the scratch buffer in the frequencies' natural order.
                 for (size_t i = first_row_digit_; i < digits_.size(); ++i) digits_[i].stride[1] = digits_[i].stride[2];
                 Digit& final = digits_.back();
-                const uint64_t spaced = spread(final.stride[1], static_cast<uint32_t>(final.extent));
+                const uint64_t spaced = spread(final.stride[1], final.extent);
                 if (spaced != final.stride[1] && !outer_transform) {
                     scratch_slab_pad_ = spaced - final.stride[1];
                     final.stride[1] = spaced;
@@ -310,8 +315,8 @@ private:
             if (d.axis >= 0) {
                 // Outer passes of a forward real transform run in the scratch
                 // buffer: the staging buffer is then a plain copy.
-                if (request_.transform != Transform::r2c) staged = spread(staged, static_cast<uint32_t>(d.extent));
-                scratch = spread(scratch, static_cast<uint32_t>(d.extent));
+                if (request_.transform != Transform::r2c) staged = spread(staged, d.extent);
+                scratch = spread(scratch, d.extent);
             }
             d.loaded = loaded;
             d.stride[0] = staged;
@@ -833,6 +838,8 @@ private:
                 if (edge > edges.back()) edges.push_back(edge);
             }
             load.inner = band_inner();
+            // Whole rows of a padded inverse real transform: H points and the overlap.
+            if (load.overlap && band_ < static_cast<int32_t>(first_row_digit_)) load.inner = load.inner / in_row_ * load.row;
             load.extent = extent;
             load.outer = load.rows * load.row / (load.extent * load.inner);
         } else {

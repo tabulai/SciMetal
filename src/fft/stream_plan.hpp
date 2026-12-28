@@ -16,15 +16,16 @@
 //            as soon as a band is loaded, so it runs band by band while the
 //            CPU still loads the next ones. Which digit, and the order of the
 //            passes, come from a small cost model.
-//   strides  passes over many points a large power of two apart are up to
-//            four times slower than the memory allows, so the staging buffer
-//            pads such strides, and a last pass, which cannot, keeps to 32
-//            points and wide columns.
+//   strides  a pass over more than 32 points a large power of two apart can
+//            take twenty times as long as the memory allows, because the
+//            points' pages compete for the same few entries of the address
+//            translation. The staging buffer pads such strides. The result
+//            cannot be padded, so the last pass prefers a short digit.
 //   real     transforms of 2 H samples run on H complex points; the split of
 //            the spectrum is fused with the pass that has whole rows.
 //
-// Covered: lengths with factors in {2, 3, 5, 7, 11, 13}, even for real
-// transforms. Everything else is left to the older engine (plan.hpp).
+// Covered: lengths with factors in {2, 3, 5, 7, 11, 13}, for real transforms
+// even ones from 4. Everything else is left to the older engine (plan.hpp).
 #include "plan.hpp"
 #include "fft_pass.h"
 
@@ -99,6 +100,7 @@ struct Tuning {
     std::vector<std::vector<uint32_t>> digits; // per outer axis, then the last one; empty: the planner's
     int32_t band_digit = -2;                   // index into the plan's digits, -1 for none, -2: the planner's
     uint32_t bands = 0;                        // 0: the planner's
+    uint32_t pad = UINT32_MAX;                 // elements added to every stride that can be padded; UINT32_MAX: the planner's
 };
 
 // Null when the call is not covered.

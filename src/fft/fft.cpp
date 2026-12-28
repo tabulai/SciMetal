@@ -1,7 +1,9 @@
 // scipy.fft-compatible transforms behind the C ABI (sm_fft.h): request
-// checking, routing, the per-axis plans of one call, and the host side of the
-// GPU route (loading rows into a pooled single-precision buffer, storing the
-// result in the precision SciPy returns).
+// checking, routing, and the two GPU engines: the streamed one (stream_plan.hpp),
+// which plans a call as a whole, and for what that does not cover the older one
+// with its plans per axis (plan.hpp), whose host side is here (loading rows into
+// a pooled single-precision buffer, storing the result in the precision SciPy
+// returns).
 #include "sm_fft.h"
 #include "core/array.hpp"
 #include "core/router.hpp"
@@ -587,8 +589,9 @@ Staged fit(const Call& call, const Limits& limits, Profile* profile = nullptr, b
 }
 
 // The call for the streamed engine (stream_plan.hpp), which takes everything
-// but strict precision, odd real lengths and lengths with large prime factors.
-std::shared_ptr<const stream::Program> streamed(const Call& call, const Limits& limits) {
+// but strict precision (whose results are to stay what they were), odd real
+// lengths and lengths with large prime factors.
+stream::Request streamed_request(const Call& call) {
     stream::Request request;
     request.transform = call.transform;
     request.inverse = call.inverse;
@@ -598,8 +601,9 @@ std::shared_ptr<const stream::Program> streamed(const Call& call, const Limits& 
     for (const uint32_t axis : call.inner) request.axes |= 1u << axis;
     request.last = call.last_axis;
     request.n = call.n;
-    return stream::program(request, limits);
+    return request;
 }
+
 BufferPtr transform_streamed(sm_context* context, const sm_array& input, const Call& call, const stream::Program& program,
                              Profile* profile) {
     stream::Source source;
@@ -617,7 +621,8 @@ BufferPtr transform_streamed(sm_context* context, const sm_array& input, const C
 BufferPtr transform(sm_context* context, const sm_array& input, const Call& call, const Limits& limits, bool strict,
                     Profile* profile = nullptr) {
     if (!strict) {
-        if (const auto program = streamed(call, limits)) return transform_streamed(context, input, call, *program, profile);
+        if (const auto program = stream::program(streamed_request(call), limits))
+            return transform_streamed(context, input, call, *program, profile);
     }
     using Clock = std::chrono::steady_clock;
     const auto elapsed_ns = [](Clock::time_point start, Clock::time_point end) -> uint64_t {
@@ -706,6 +711,39 @@ uint64_t footprint(const Call& call, const Staged& staged) {
         total += out_bytes;
     }
     return total;
+}
+
+// sm_fft_plan for the plans of the older engine.
+void describe_staged(const Call& call, const Limits& limits, bool prepare, sm_fft_plan_info& result, std::string& description) {
+    // Preparing builds the pipelines and so finds the plans that fit them;
+    // otherwise the plans are the planner's for this device's limits.
+    const Staged staged = prepare ? fit(call, limits) : stage(call, limits);
+    std::vector<Dispatch> dispatches;
+    for (size_t idx = 0; idx < staged.stages.size(); ++idx) {
+        const Stage& each = staged.stages[idx];
+        std::string reason;
+        if (!instantiate(*each.plan, each.count, dispatches, reason)) throw Error(SM_ENOTSUP, reason);
+        if (idx > 0 && each.plan->clear_hermitian_imag) ++result.passes;
+        result.passes += static_cast<uint32_t>(each.plan->steps.size());
+    }
+    const bool publish_device = !array::is_double(call.out_dtype) && staged.store == Store::direct;
+    const float device_scale = publish_device ? static_cast<float>(call.scale / staged.applied) : 1.0f;
+    if (device_scale != 1.0f) {
+        const bool amplifies = std::fabs(device_scale) > 1.0f;
+        bool later_divides = false;
+        bool fused = false;
+        for (size_t i = staged.stages.size(); i-- > 0;) {
+            if (staged.stages[i].plan->takes_scale && !(amplifies && later_divides)) {
+                fused = true;
+                break;
+            }
+            if (staged.stages[i].plan->divides_by_n) later_divides = true;
+        }
+        if (!fused) ++result.passes;
+    }
+    if (prepare) detail::fft::prepare(staged.stages);
+    result.device_bytes = footprint(call, staged);
+    description = staged.description;
 }
 #endif
 
@@ -902,37 +940,23 @@ sm_status sm_fft_plan(sm_context* context, uint32_t dtype, uint32_t ndim, const 
             const fft::Call call = fft::parse(dtype, checked, options);
             const sm::detail::router::Decision decision = fft::route(context, call, *route_options);
 #if defined(SM_ENABLE_METAL)
-            // Preparing builds the pipelines and so finds the plans that fit them;
-            // otherwise the plans are the planner's for this device's limits.
-            const fft::Staged staged = prepare ? fft::fit(call, fft::device_limits()) : fft::stage(call, fft::device_limits());
-            std::vector<fft::Dispatch> dispatches;
-            for (size_t idx = 0; idx < staged.stages.size(); ++idx) {
-                const fft::Stage& each = staged.stages[idx];
-                std::string reason;
-                if (!fft::instantiate(*each.plan, each.count, dispatches, reason)) throw Error(SM_ENOTSUP, reason);
-                if (idx > 0 && each.plan->clear_hermitian_imag) ++result.passes;
-                result.passes += static_cast<uint32_t>(each.plan->steps.size());
+            const fft::Limits limits = fft::device_limits();
+            std::shared_ptr<const fft::stream::Plan> streamed;
+            if (route_options->precision != SM_PRECISION_STRICT) {
+                const fft::stream::Request request = fft::streamed_request(call);
+                if (!prepare) streamed = fft::stream::build(request, limits);
+                else if (const auto program = fft::stream::program(request, limits)) streamed = fft::stream::plan_of(*program);
             }
-            const bool publish_device = !array::is_double(call.out_dtype) && staged.store == fft::Store::direct;
-            const float device_scale = publish_device ? static_cast<float>(call.scale / staged.applied) : 1.0f;
-            if (device_scale != 1.0f) {
-                const bool amplifies = std::fabs(device_scale) > 1.0f;
-                bool later_divides = false;
-                bool fused = false;
-                for (size_t i = staged.stages.size(); i-- > 0;) {
-                    if (staged.stages[i].plan->takes_scale && !(amplifies && later_divides)) {
-                        fused = true;
-                        break;
-                    }
-                    if (staged.stages[i].plan->divides_by_n) later_divides = true;
-                }
-                if (!fused) ++result.passes;
+            if (streamed) {
+                result.passes = streamed->passes;
+                result.device_bytes = (streamed->staging_points + streamed->scratch_points) * 8 +
+                                      streamed->result_points * (array::is_double(call.out_dtype) ? 16 : 8);
+                description = streamed->description;
+            } else {
+                fft::describe_staged(call, limits, prepare != 0, result, description);
             }
-            if (prepare) fft::prepare(staged.stages);
             result.status = SM_OK;
             result.engine = decision.engine;
-            result.device_bytes = fft::footprint(call, staged);
-            description = staged.description;
 #else
             (void)decision;
             (void)prepare;

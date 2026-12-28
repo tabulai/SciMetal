@@ -23,11 +23,11 @@ struct Source {
 // when the planner does not cover the request (the older engine may). Tuned
 // programs, for tests, are built anew every time.
 std::shared_ptr<const Program> program(const Request& request, const Limits& limits, const Tuning* tuning = nullptr);
-const Plan& plan_of(const Program& program);
+const std::shared_ptr<const Plan>& plan_of(const Program& program);
 
 // Transforms the source's rows. `scale` multiplies the result. The magnitudes
 // of a wide source must lie in [floor, ceiling] (or all be zero); otherwise
-// SM_ENOTSUP. The result holds plan_of(program).result_points points in the
+// SM_ENOTSUP. The result holds plan_of(program)->result_points points in the
 // request's precision.
 BufferPtr run(sm_context* context, const Program& program, const Source& source, double scale, double floor,
               double ceiling, Profile* profile = nullptr);

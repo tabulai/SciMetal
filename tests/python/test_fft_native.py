@@ -563,7 +563,7 @@ def test_plan_description(gpu):
     options = _native_fft.options(_native_fft.R2C, 0, [0, 1])
     plan = _native_fft.plan(np.float32, (64, 96), options, prepare=True)
     assert plan.status == 0 and plan.passes == 2
-    assert plan.description == b"axis 1: stockham 96; axis 0: strided 64 tail 49"
+    assert plan.description == b"axis 1: 48; axis 0: 64"
     plan = _native_fft.plan(np.complex64, (2, 3001), _native_fft.options(_native_fft.FORWARD, 0, [1]))
     assert plan.status != 0 and b"3001" in plan.description
 

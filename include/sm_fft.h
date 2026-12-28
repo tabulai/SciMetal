@@ -71,7 +71,8 @@ typedef struct sm_fft_plan_info {
     uint32_t abi_version;
     uint32_t status;       /* the sm_status sm_fft_transform would return for this request (SM_OK or SM_ENOTSUP) */
     uint32_t engine;       /* SM_EXECUTION_GPU when it would run */
-    uint32_t passes;       /* kernel dispatches, all in one command buffer */
+    uint32_t passes;       /* passes over the data, all in one command buffer; one that runs in bands while
+                              the input is still being loaded counts once */
     uint32_t reserved;
     uint64_t device_bytes; /* buffers the run holds at once, the result included */
     char description[256]; /* the plan per axis, or why the call is declined; NUL terminated */

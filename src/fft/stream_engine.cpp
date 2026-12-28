@@ -11,11 +11,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <list>
 #include <mutex>
+#include <string>
+#include <vector>
 
 namespace sm::detail::fft::stream {
 namespace {
@@ -56,7 +56,7 @@ struct Program {
     std::vector<std::vector<Pipeline>> bands;
     std::vector<Pipeline> rest;
 };
-const Plan& plan_of(const Program& program) { return *program.plan; }
+const std::shared_ptr<const Plan>& plan_of(const Program& program) { return program.plan; }
 
 namespace {
 std::shared_ptr<const Program> make_program(const Request& request, const Limits& limits, const Tuning* tuning) {
@@ -255,10 +255,11 @@ private:
     bool dense_;
 };
 
-// Loads band after band on the performance cores; ready(i) runs once band i is
-// complete, on whichever core finished it.
-template<class Ready>
-float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, Ready&& ready) {
+// Loads band after band on the performance cores; first() runs before the
+// first lane joins in, ready(i) once band i is complete, on whichever core
+// finished it. Returns the largest magnitude of a narrowed input.
+template<class First, class Ready>
+float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, First&& first, Ready&& ready) {
     const Load& load = plan.load;
     const uint64_t total = load.outer * load.extent * load.inner;
     constexpr uint64_t lane_bytes = 192 << 10, task_bytes = 192 << 10;
@@ -290,6 +291,7 @@ float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, R
         float value = 0.0f;
     } peaks[parallel::max_lanes];
     parallel::run_lanes(lanes, [&](unsigned lane) {
+        if (lane == 0) first();
         size_t band = 0;
         for (uint64_t index; (index = next.fetch_add(1, std::memory_order_relaxed)) < tasks;) {
             while (band + 1 < work.size() && index >= work[band + 1].first_task) ++band;
@@ -299,12 +301,12 @@ float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, R
             while (at < stop) {
                 const uint64_t piece = at / w.piece, within = at % w.piece;
                 const uint64_t count = std::min(w.piece - within, stop - at);
-                const uint64_t first = (piece * load.extent + plan.bands[band].begin) * load.inner + within;
+                const uint64_t start = (piece * load.extent + plan.bands[band].begin) * load.inner;
                 if (w.piece <= short_piece && piece + 1 < load.outer) {
-                    const uint64_t next_piece = first - within + load.extent * load.inner;
-                    loader.prefetch(next_piece, next_piece + w.piece);
+                    const uint64_t following = start + load.extent * load.inner;
+                    loader.prefetch(following, following + w.piece);
                 }
-                peaks[lane].value = loader.copy(first, first + count, peaks[lane].value);
+                peaks[lane].value = loader.copy(start + within, start + within + count, peaks[lane].value);
                 at += count;
             }
             if (open[band].fetch_sub(1, std::memory_order_acq_rel) == 1) ready(static_cast<uint32_t>(band));
@@ -338,9 +340,11 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
         bindings[i] = gpu::bind(buffers[i].get(), context);
         bindings[i].offset = device_view(buffers[i].get(), context).offset;
     }
-    if (profile) profile->alloc_in_ns = elapsed_ns(entered);
+    if (profile) {
+        profile->alloc_in_ns = elapsed_ns(entered);
+        profile->narrowed = source.wide;
+    }
 
-    trace_mark("allocated");
     // A double result takes the scale's power of two in its exponent, which
     // keeps results exact that single precision could not hold.
     int exponent = 0;
@@ -349,128 +353,68 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
         factor = 2.0 * std::frexp(scale, &exponent);
         --exponent;
     }
-    const auto encode = [&](gpu::Batch& batch, const Pass& pass, const Pipeline& pipeline) {
-        MSFFTPassParams params = pass.params;
-        if (pass.last) {
-            params.scale = static_cast<float>(factor);
-            params.exponent = exponent;
+    const auto encode = [&](gpu::Batch& batch, const std::vector<Pass>& passes, const std::vector<Pipeline>& pipelines) {
+        for (size_t i = 0; i < passes.size(); ++i) {
+            const Pass& pass = passes[i];
+            MSFFTPassParams params = pass.params;
+            if (pass.last) {
+                params.scale = static_cast<float>(factor);
+                params.exponent = exponent;
+            }
+            const gpu::IndexedBuffer bound[] = {{0, bindings[static_cast<size_t>(pass.source)]},
+                                                {1, bindings[static_cast<size_t>(pass.target)]}};
+            const gpu::IndexedBytes bytes[] = {{2, &params, sizeof(params)}};
+            gpu::Grid grid;
+            std::copy(std::begin(pass.groups), std::end(pass.groups), std::begin(grid.groups));
+            grid.threads[0] = pipelines[i].threads;
+            batch.dispatch_indexed(pipelines[i].state, bound, 2, bytes, 1, grid);
         }
-        const gpu::IndexedBuffer bound[] = {{0, bindings[static_cast<size_t>(pass.source)]},
-                                            {1, bindings[static_cast<size_t>(pass.target)]}};
-        const gpu::IndexedBytes bytes[] = {{2, &params, sizeof(params)}};
-        gpu::Grid grid;
-        std::copy(std::begin(pass.groups), std::end(pass.groups), std::begin(grid.groups));
-        grid.threads[0] = pipeline.threads;
-        batch.dispatch_indexed(pipeline.state, bound, 2, bytes, 1, grid);
     };
-    const auto check = [&](const Loader& loader, float peak) {
+    const Loader loader(plan.load, source, reinterpret_cast<float*>(mutable_data(buffers[0].get())));
+    const auto check = [&](float peak) {
         if (!source.wide) return;
         const bool doubtful = peak == 0.0f || peak == static_cast<float>(floor) || peak == static_cast<float>(ceiling);
         const bool fits = doubtful ? loader.within(floor, ceiling, plan.load.rows)
                                    : peak >= static_cast<float>(floor) && peak <= static_cast<float>(ceiling);
         if (!fits) throw Error(SM_ENOTSUP, "the input's magnitudes do not fit single precision; SciPy's FFT is used");
     };
-    const Loader loader(plan.load, source, reinterpret_cast<float*>(mutable_data(buffers[0].get())));
     const uint64_t point_bytes = (source.wide ? 8 : 4) * (source.complex_points ? 2 : 1);
-    if (profile) profile->narrowed = source.wide;
-
-    if (std::getenv("SCIMETAL_FFT_PASSES")) { // TEMPORARY: one command buffer per pass
-        const float peak = load_bands(loader, plan, point_bytes, [](uint32_t) {});
-        check(loader, peak);
-        std::fprintf(stderr, "plan %s; predicted %.0f us; staging %llu scratch %llu\n", plan.description.c_str(), plan.predicted_ns / 1e3,
-                     (unsigned long long)plan.staging_points, (unsigned long long)plan.scratch_points);
-        const auto one = [&](const Pass& pass, const Pipeline& pipeline, const char* where, size_t index) {
-            gpu::Batch batch(context);
-            encode(batch, pass, pipeline);
-            gpu::Batch::Timing timing;
-            batch.commit_and_wait(&timing);
-            const MSFFTPassParams& p = pass.params;
-            std::fprintf(stderr, "  %s%zu %s %ux%ux%ux%u a%u b%u T%u/%u e%u in%u out%u f%u %d>%d groups %ux%ux%u step %u>%u: %.1f us\n", where, index,
-                         pass.split ? "split" : "pass", pass.radix[0], pass.radix[1], pass.radix[2], pass.radix[3], pass.a, pass.b, pipeline.threads,
-                         (unsigned)pipeline.state->maxTotalThreadsPerThreadgroup(), pass.elements, pass.in_kind, pass.out_kind, pass.flags, (int)pass.source, (int)pass.target,
-                         pass.groups[0], pass.groups[1], pass.groups[2], p.in_step, p.out_step, timing.gpu_ns / 1e3);
-        };
-        for (size_t i = 0; i < plan.bands.size(); ++i)
-            for (size_t j = 0; j < plan.bands[i].passes.size(); ++j) one(plan.bands[i].passes[j], program.bands[i][j], "band", i);
-        for (size_t j = 0; j < plan.rest.size(); ++j) one(plan.rest[j], program.rest[j], "rest", j);
-        return std::move(buffers[static_cast<size_t>(Slot::result)]);
-    }
 
     if (gpu::rendezvous_available()) {
         gpu::Batch batch(context);
-        trace_mark("batch");
-        const uint32_t gates = static_cast<uint32_t>(plan.bands.size());
-        static const bool watch = std::getenv("SCIMETAL_FFT_WATCH"); // TEMPORARY
-        uint32_t total = gates + static_cast<uint32_t>(plan.rest.size()), mark = gates;
-        for (const Band& b : plan.bands) total += static_cast<uint32_t>(b.passes.size());
-        gpu::Rendezvous meeting(context, batch, watch ? total : gates);
-        std::vector<std::string> names;
-        std::vector<double> times(total), opened(gates);
-        const auto since = [&] { return static_cast<double>(elapsed_ns(entered)) / 1e3; };
-        const auto encoded = [&](const std::string& name) {
-            if (!watch) return;
-            meeting.encode_mark(mark++);
-            names.push_back(name);
-        };
-        std::atomic<bool> committed{false};
-        std::thread watcher;
-        if (watch) watcher = std::thread([&] {
-            while (!committed.load()) {}
-            for (uint32_t i = gates; i < total; ++i) {
-                while (!meeting.marked(i)) {}
-                times[i] = since();
-            }
-        });
-        trace_mark("meeting");
+        gpu::Rendezvous meeting(context, batch, static_cast<uint32_t>(plan.bands.size()));
         const auto submit = [&] {
-            trace_mark("lanes");
-            for (uint32_t i = 0; i < gates; ++i) {
-                meeting.encode_gate(i);
-                for (size_t j = 0; j < plan.bands[i].passes.size(); ++j) {
-                    encode(batch, plan.bands[i].passes[j], program.bands[i][j]);
-                    encoded("band" + std::to_string(i) + "." + std::to_string(j));
-                }
+            for (size_t i = 0; i < plan.bands.size(); ++i) {
+                meeting.encode_gate(static_cast<uint32_t>(i));
+                encode(batch, plan.bands[i].passes, program.bands[i]);
             }
-            for (size_t j = 0; j < plan.rest.size(); ++j) {
-                encode(batch, plan.rest[j], program.rest[j]);
-                encoded("rest" + std::to_string(j));
-            }
-            committed = true;
+            encode(batch, plan.rest, program.rest);
             meeting.encode_done();
-            trace_mark("encoded");
             batch.commit();
-            trace_mark("committed");
             if (profile) profile->encode_ns = elapsed_ns(entered);
         };
-        submit();
-        const float peak = load_bands(loader, plan, point_bytes, [&](uint32_t band) { meeting.open(band); opened[band] = since(); trace_mark("band"); });
+        // The GPU takes 0.1 ms to start, so it goes first. A long load does
+        // not wait for the encoding, though.
+        constexpr uint64_t long_load_bytes = uint64_t{32} << 20;
+        const bool together = plan.load.rows * source.used * (source.wide ? 8 : 4) >= long_load_bytes;
+        if (!together) submit();
+        const float peak = load_bands(
+            loader, plan, point_bytes, [&] { if (together) submit(); }, [&](uint32_t band) { meeting.open(band); });
         trace_mark("loaded");
         const Clock::time_point loaded = Clock::now();
         if (profile) profile->copy_in_ns = elapsed_ns(entered);
-        check(loader, peak);
+        check(peak);
         const bool complete = meeting.finish();
-        if (watch) {
-            const double finished = since();
-            watcher.join();
-            std::fprintf(stderr, "W load");
-            for (double t : opened) std::fprintf(stderr, " %.0f", t);
-            for (uint32_t i = gates; i < total; ++i) std::fprintf(stderr, " | %s %.0f", names[i - gates].c_str(), times[i]);
-            std::fprintf(stderr, " | finished %.0f\n", finished);
-        }
-        trace_mark("finished");
         if (profile) profile->wait_overhead_ns = elapsed_ns(loaded);
         if (complete) return std::move(buffers[static_cast<size_t>(Slot::result)]);
     }
 
-    // Without gates: load, then run.
+    // Without gates, or after one expired: load, then run.
     gpu::doorbell();
-    const float peak = load_bands(loader, plan, point_bytes, [](uint32_t) {});
-    check(loader, peak);
+    check(load_bands(loader, plan, point_bytes, [] {}, [](uint32_t) {}));
     gpu::Batch batch(context);
-    for (size_t i = 0; i < plan.bands.size(); ++i) {
-        for (size_t j = 0; j < plan.bands[i].passes.size(); ++j) encode(batch, plan.bands[i].passes[j], program.bands[i][j]);
-    }
-    for (size_t j = 0; j < plan.rest.size(); ++j) encode(batch, plan.rest[j], program.rest[j]);
+    for (size_t i = 0; i < plan.bands.size(); ++i) encode(batch, plan.bands[i].passes, program.bands[i]);
+    encode(batch, plan.rest, program.rest);
     batch.commit_and_wait();
     return std::move(buffers[static_cast<size_t>(Slot::result)]);
 }
