@@ -909,7 +909,7 @@ template<class T, bool Max, bool Ordered = false> struct Kernels {
         if (size >= 8 && size <= 15) {
             bool ok = true;
             dispatch_const<8>(static_cast<size_t>(size - 8), [&](auto RemC) __attribute__((always_inline)) {
-                ok = slide_p8<RemC.value, StoreMode, (Stream && StoreMode >= 0)>(in, orig, out, n);
+                ok = slide_p8<RemC.value, StoreMode, (Stream && StoreMode >= 0 && !Ordered)>(in, orig, out, n);
             });
             return ok;
         }

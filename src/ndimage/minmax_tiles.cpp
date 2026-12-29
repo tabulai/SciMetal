@@ -617,10 +617,23 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
         const double gpu_share = 0.86;
         const uint64_t align = 64;
         const uint64_t gpu_rows = static_cast<uint64_t>(static_cast<double>(H) * gpu_share) / align * align;
-        // Safety margin (+16 rows per stage) ensures even the last tile12x2/tile7x2 SIMD group never reads past loaded rows.
-        const uint64_t s0_end = (chained || program.stages.size() == 1) ? gpu_rows : (gpu_rows + after1 + 16);
-        const uint64_t in_end = s0_end + after0 + (chained ? after1 : 0) + 16;
-        if (gpu_share > 0.05 && gpu_share < 0.98 && gpu_rows >= 256 && in_end + 64 < H && gpu_rows > top_halo + 64) {
+        // Derive exact worst-case GPU overread rows from each stage's tile/blocks shape
+        // (`blocks` threadgroups run all 8 SIMD groups even past end_row; tiles run `tile.rows`).
+        const auto stage_overread = [](const TileStage& st) -> uint64_t {
+            uint64_t worst = 0;
+            for (bool care : {false, true}) {
+                const ShapeIndex sh = shape_for(st, care);
+                const uint64_t rows_per_tile = tile_shapes[sh].rows;
+                const bool is_blocks = sh == blocks8 || sh == blocks16 || sh == blocks8x3;
+                worst = std::max(worst, is_blocks ? 8 * rows_per_tile : rows_per_tile);
+            }
+            return worst;
+        };
+        const uint64_t m0 = stage_overread(stages[0]);
+        const uint64_t m1 = stages.size() > 1 ? stage_overread(stages[1]) : 0;
+        const uint64_t s0_end = stages.size() == 1 ? gpu_rows : (gpu_rows + after1 + m1);
+        const uint64_t in_end = s0_end + after0 + (chained ? after1 : 0) + m0;
+        if (gpu_rows >= 256 && in_end + 64 < H && gpu_rows > top_halo + 64) {
             array::Shape gpu_in_shape = program.shape;
             gpu_in_shape.dims[0] = in_end;
             gpu_in_shape.elements = in_end * Wd;

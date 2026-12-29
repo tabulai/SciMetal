@@ -295,8 +295,9 @@ std::optional<bool> run_in_place(sm_context* context, const NetworkFilter& filte
         return params;
     };
 
-    const bool try_float = !native && filter.loose;
-    MTL::ComputePipelineState* const pso = try_float ? kernel.pipeline : kernel.get_exact();
+    // Resident GPU inputs are not pre-scanned for -0.0; always use the exact key() kernel
+    // for float32 so -0.0 < +0.0 matches CPU/non-resident calls bit-for-bit.
+    MTL::ComputePipelineState* const pso = native ? kernel.pipeline : kernel.get_exact();
     std::unique_ptr<gpu::Input> single;
     if (!native) single = std::make_unique<gpu::Input>(context, input, filter.shape, /*raw_bool=*/true);
     BufferPtr edges;
@@ -323,32 +324,10 @@ std::optional<bool> run_in_place(sm_context* context, const NetworkFilter& filte
     }
     inside.wait();
     if (!single) return true;
-    bool had_nonfinite = false;
-    const bool ok = single->refusal([&](const array::ConvertReport& report) -> std::string {
-        had_nonfinite = report.has_nonfinite;
+    return single->refusal([&](const array::ConvertReport& report) -> std::string {
         const char* error = report.filter_input_range_error();
         return error ? error : report.has_nonfinite && !filter.specials ? "not finite" : "";
     }, true).empty();
-    if (ok && try_float && had_nonfinite) {
-        // Rare path: resident float input contains NaN/Inf in loose+specials mode; re-run with exact key() kernel.
-        MTL::ComputePipelineState* const exact_pso = kernel.get_exact();
-        gpu::Batch retry(context);
-        encode(context, retry, exact_pso,
-               region(low, {high[0] - low[0], high[1] - low[1], high[2] - low[2]}, row, plane,
-                      layout.start[0] * plane + layout.start[1] * row + layout.start[2]),
-               single->get(), output, mixed);
-        int64_t offset = 0;
-        for (const ExtendedLayout& box : boxes) {
-            const int64_t box_row = box.length(2), box_plane = box.length(1) * box_row;
-            encode(context, retry, exact_pso,
-                   region(box.first, box.count, box_row, box_plane,
-                          offset - box.first[0] * box_plane - box.first[1] * box_row - box.first[2]),
-                   edges.get(), output, mixed);
-            offset += box.elements();
-        }
-        retry.commit_and_wait();
-    }
-    return ok;
 }
 
 } // namespace
@@ -447,7 +426,7 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
             band.negative_zero = negative_zero && !filter.loose;
             done = end;
             MTL::ComputePipelineState* const pso =
-                (use_float && (!negative_zero || filter.loose)) ? kernel->pipeline : kernel->get_exact();
+                (use_float && !negative_zero) ? kernel->pipeline : kernel->get_exact();
             batches.push_back(std::make_unique<gpu::Batch>(context));
             encode(context, *batches.back(), pso, band, source.get(), output.get(), mixed.get());
             batches.back()->commit();
