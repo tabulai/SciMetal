@@ -93,19 +93,19 @@ private:
     std::deque<Job> jobs_;
     std::unordered_map<std::string, std::shared_ptr<Kernel>> entries_;
     std::thread* thread_ = nullptr;
-    bool stop_ = false, stopped_ = false;
+    bool stop_ = false;
     const pid_t process_ = ::getpid();
 
     ~Compiler() {
         if (!thread_ || ::getpid() != process_) return; // a forked child has no such thread
-        std::unique_lock lock(mutex_);
-        stop_ = true;
-        wake_.notify_one();
-        // At most the compilation under way is left; should it hang, exit anyway.
-        const bool finished = done_.wait_for(lock, std::chrono::seconds(2), [&] { return stopped_; });
-        lock.unlock();
-        if (finished) thread_->join();
-        else thread_->detach();
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+            wake_.notify_one();
+        }
+        // Discard queued jobs, but the active compilation still needs both
+        // this object's synchronization primitives and the Metal runtime.
+        thread_->join();
         delete thread_;
     }
 
@@ -132,8 +132,6 @@ private:
             job.kernel->state = state;
             done_.notify_all();
         }
-        stopped_ = true;
-        done_.notify_all();
     }
 };
 

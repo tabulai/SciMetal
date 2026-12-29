@@ -6,6 +6,59 @@ import scimetal
 import scimetal.ndimage as sm_nd
 
 
+@pytest.mark.parametrize("policy", ["strict", "fast"])
+@pytest.mark.parametrize("shape,axes", [((40, 40), (1, 0)), ((40, 3, 40), (-1, 0))])
+@pytest.mark.parametrize("name,args,options", [
+    ("median_filter", (), {}),
+    ("rank_filter", (4,), {"origin": (1, -1)}),
+    ("rank_filter", (0,), {"mode": ("wrap", "nearest"), "origin": (-1, 1)}),
+    ("percentile_filter", (100,), {"mode": ("mirror", "wrap")}),
+    ("percentile_filter", (40,), {}),
+])
+def test_rank_keeps_footprint_order_with_reversed_axes(policy, shape, axes, name, args, options):
+    x = np.arange(np.prod(shape), dtype=np.float64).reshape(shape)
+    kwargs = dict(size=(3, 5), axes=axes, **options)
+    with scimetal.device("auto"), scimetal.precision(policy):
+        actual = getattr(sm_nd, name)(x, *args, **kwargs)
+        assert scimetal.last_route().engine == "cpu"
+    np.testing.assert_array_equal(actual, getattr(sp_nd, name)(x, *args, **kwargs))
+
+
+@pytest.mark.parametrize("policy", ["strict", "fast"])
+@pytest.mark.parametrize("percentile", [np.float32(100 / 3), np.float32(200 / 3), np.float32(-100 / 3)])
+def test_percentile_uses_numpy_scalar_precision(policy, percentile):
+    x = np.arange(1600.).reshape(40, 40)
+    with scimetal.device("auto"), scimetal.precision(policy):
+        actual = sm_nd.percentile_filter(x, percentile, size=3)
+        assert scimetal.last_route().engine == "cpu"
+    np.testing.assert_array_equal(actual, sp_nd.percentile_filter(x, percentile, size=3))
+
+
+@pytest.mark.parametrize("dtype,pad", [(np.float64, -0.0), (np.float32, -0.0), (np.float32, -1e-50)])
+@pytest.mark.parametrize("size", [3, 15, 17])
+def test_rank_keeps_scipy_signed_zero_padding(dtype, pad, size):
+    x = np.arange(4096, dtype=dtype) % 4
+    kwargs = dict(size=size, mode="constant", cval=pad)
+    with scimetal.device("auto"), scimetal.precision("strict"):
+        actual = sm_nd.median_filter(x, **kwargs)
+    expected = sp_nd.median_filter(x, **kwargs)
+    np.testing.assert_array_equal(actual.view(np.uint8), expected.view(np.uint8))
+
+
+@pytest.mark.parametrize("name,args", [
+    ("maximum_filter", ()), ("grey_closing", ()), ("rank_filter", (-1,)), ("median_filter", ()),
+])
+@pytest.mark.parametrize("dtype", [np.uint8, np.bool_])
+def test_dense_order_filters_defer_out_of_range_integer_padding(name, args, dtype):
+    x = np.ones((96, 96), dtype=dtype)
+    footprint = np.array([[1, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
+    kwargs = dict(footprint=footprint, mode="constant", cval=256.)
+    with scimetal.device("auto"), scimetal.precision("strict"):
+        actual = getattr(sm_nd, name)(x, *args, **kwargs)
+        assert scimetal.last_route().engine == "scipy"
+    np.testing.assert_array_equal(actual, getattr(sp_nd, name)(x, *args, **kwargs))
+
+
 @pytest.mark.parametrize("name,args", [
     ("median_filter", ()), ("percentile_filter", (25,)), ("rank_filter", (1,)),
 ])

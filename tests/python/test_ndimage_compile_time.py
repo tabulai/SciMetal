@@ -1,5 +1,6 @@
 """A call gives the same bits before the GPU's selection kernels are compiled, on the CPU, and after, on the GPU."""
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -45,7 +46,11 @@ print("moved", moved)
 
 @pytest.mark.skipif(not _native.has_metal(), reason="requires a Metal GPU build")
 def test_results_do_not_depend_on_compilation():
-    run = subprocess.run([sys.executable, "-c", PROGRAM], capture_output=True, text=True, timeout=240, env=dict(os.environ))
+    env = dict(os.environ)
+    if not env.get("SCIMETAL_TEST_INSTALLED"):
+        source = str(Path(_native.__file__).resolve().parents[1])
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (source, env.get("PYTHONPATH"))))
+    run = subprocess.run([sys.executable, "-c", PROGRAM], capture_output=True, text=True, timeout=240, env=env)
     assert run.returncode == 0, run.stderr[-3000:]
     if run.stdout.strip() == "moved 0":
         pytest.skip("the kernels were ready at once")

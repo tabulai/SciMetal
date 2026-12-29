@@ -129,11 +129,16 @@ void combine_integers(Combine op, T* __restrict sum, const T* __restrict x, size
     switch (op) {
     case Combine::add: each([&](U s, T v) { return static_cast<T>(s + static_cast<U>(v)); }); break;
     case Combine::sub: each([&](U s, T v) { return static_cast<T>(s - static_cast<U>(v)); }); break;
-    case Combine::square: each([&](U, T v) { return static_cast<T>(square(v)); }); break;
+    // The first derivative initializes sum, so these unary operations must not read it.
+    case Combine::square:
+        for (size_t i = 0; i < n; ++i) sum[i] = static_cast<T>(square(x[i]));
+        break;
+    case Combine::square_sqrt:
+        for (size_t i = 0; i < n; ++i) sum[i] = root(static_cast<T>(square(x[i])));
+        break;
     case Combine::square_add: each([&](U s, T v) { return static_cast<T>(s + square(v)); }); break;
-    case Combine::square_sqrt: each([&](U, T v) { return root(static_cast<T>(square(v))); }); break;
     case Combine::square_add_sqrt: each([&](U s, T v) { return root(static_cast<T>(s + square(v))); }); break;
-    default: each([](U, T v) { return v; }); break;  // write, and xor_op as above
+    default: std::memcpy(sum, x, n * sizeof(T)); break;  // write, and xor_op as above
     }
 }
 

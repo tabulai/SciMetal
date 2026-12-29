@@ -136,7 +136,16 @@ def _expand_origin(ndim_image: int, axes: tuple, origin) -> list[int]:
     return origins
 
 
-def _prepare_minmax_spec(ndim: int, size, footprint, structure, mode, cval, origin, axes, *,
+def _check_dense_padding(dtype, mode, cval):
+    # Dense kernels cast padding before comparing it. Out-of-range conversions
+    # are undefined in C and SciPy's compiled kernels can disagree with each other.
+    if mode == _nd.CONSTANT and dtype.kind in "iub":
+        limits = np.iinfo(np.uint8 if dtype.kind == "b" else dtype)
+        if not limits.min - 1 < cval < limits.max + 1:
+            _decline("constant cval outside the integer input type")
+
+
+def _prepare_minmax_spec(array, size, footprint, structure, mode, cval, origin, axes, *,
                          is_max: bool, is_dilation: bool = False):
     """Validate and classify a min/max or erosion/dilation call.
 
@@ -144,6 +153,7 @@ def _prepare_minmax_spec(ndim: int, size, footprint, structure, mode, cval, orig
     - if ``separable`` is True: ``spec`` is a list of 1-D passes;
     - if ``separable`` is False: ``spec`` is ``(fshape, origins, footprint_u8, ss_f64_or_None, mode_code, cval_f)``.
     """
+    ndim = array.ndim
     warn_ignored = (size is not None) and (footprint is not None)
     axes_t = _axes(axes, ndim, allow_negative_scalar=False)
     num_axes = len(axes_t)
@@ -236,6 +246,7 @@ def _prepare_minmax_spec(ndim: int, size, footprint, structure, mode, cval, orig
 
     # Non-separable dense footprint or non-flat structure.
     mode_code = _mode(mode)
+    _check_dense_padding(array.dtype, mode_code, cval_f)
     orig_fp_shape = fp_arr.shape
     fp_exp = _expand_footprint(ndim, axes_t, fp_arr)
     fshape = [s for s in fp_exp.shape if s > 0]
@@ -306,7 +317,7 @@ def maximum_filter1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0
 def minimum_filter(input, size=None, footprint=None, output=None, mode="reflect", cval=0.0, origin=0, *, axes=None):
     array, target, out_dtype = _arrays(input, output, **_extrema_cost(footprint))
     separable, spec, warn_ignored = _prepare_minmax_spec(
-        array.ndim, size, footprint, None, mode, cval, origin, axes, is_max=False)
+        array, size, footprint, None, mode, cval, origin, axes, is_max=False)
     return _run_minmax_spec("ndimage.minimum_filter", array, separable, spec, False, target, out_dtype, warn_ignored)
 
 
@@ -314,7 +325,7 @@ def minimum_filter(input, size=None, footprint=None, output=None, mode="reflect"
 def maximum_filter(input, size=None, footprint=None, output=None, mode="reflect", cval=0.0, origin=0, *, axes=None):
     array, target, out_dtype = _arrays(input, output, **_extrema_cost(footprint))
     separable, spec, warn_ignored = _prepare_minmax_spec(
-        array.ndim, size, footprint, None, mode, cval, origin, axes, is_max=True)
+        array, size, footprint, None, mode, cval, origin, axes, is_max=True)
     return _run_minmax_spec("ndimage.maximum_filter", array, separable, spec, True, target, out_dtype, warn_ignored)
 
 
@@ -339,19 +350,23 @@ def _route_rank_1d(array, out_dtype, width: int, rank: int, mode: int, cval: flo
 
     if _constant_rank_1d(array, out_dtype, width, mode, cval):
         return True
-    if width <= 15 or array.dtype != out_dtype:
+    if array.dtype != out_dtype:
         return False    # SciPy 1.18.1 stores results of the input's type in an output of any other
-    if array.dtype == out_dtype and width <= _LONGEST_SLIDING_RANK:
+    # Even a three-sample window can tie a negative zero in the padding
+    # with a positive zero in the input. Compare after conversion to the line's dtype.
+    if mode == _nd.CONSTANT and array.dtype.kind == "f":
+        with np.errstate(over="ignore", under="ignore"):
+            pad = array.dtype.type(cval)
+        if np.isnan(pad) or (pad == 0 and np.signbit(pad)):
+            _decline("1-D rank NaN or signed-zero padding goes to SciPy")
+    if width <= 15:
+        return False
+    if width <= _LONGEST_SLIDING_RANK:
         # The native CPU engine, for windows of any length. SciPy's own 1-D
         # algorithm orders NaNs and zeros of both signs in ways only it reproduces.
         if array.dtype.kind == "f":
             bits = array.view(f"i{array.itemsize}")
             negative_zero = np.iinfo(bits.dtype).min
-            if mode == _nd.CONSTANT:
-                with np.errstate(over="ignore", under="ignore"):
-                    pad = array.dtype.type(cval)
-                if np.isnan(pad) or (pad == 0 and np.signbit(pad)):
-                    _decline("1-D rank NaN or signed-zero padding goes to SciPy")
             if np.isnan(array.min()) or (bits == negative_zero).any():
                 _decline("1-D rank NaN or signed-zero ordering goes to SciPy")
         elif array.dtype.kind == "b" and array.view(np.uint8).max() > 1:
@@ -431,12 +446,13 @@ def _rank_common(function: str, input, rank_arg, size, footprint, output, mode, 
             _decline("non-positive filter size")
         all_true = True
         fp_arr = None
-        fp_shape_axes = tuple(sizes)
-        # Expand rectangular shape across axes.
-        fshape_list = [1] * array.ndim
-        for s, ax in zip(sizes, axes_t):
-            fshape_list[ax] = s
-        fshape = tuple(fshape_list)
+        # SciPy builds a footprint in the supplied order and inserts singleton
+        # dimensions for missing axes. It never transposes a rank footprint.
+        if num_axes == array.ndim:
+            fshape = tuple(sizes)
+        else:
+            lengths = iter(sizes)
+            fshape = tuple(next(lengths) if ax in axes_t else 1 for ax in range(array.ndim))
         filter_size = 1
         for s in fshape:
             filter_size *= s
@@ -454,7 +470,6 @@ def _rank_common(function: str, input, rank_arg, size, footprint, output, mode, 
             _decline("all-zero footprint")
         all_true = bool(fp_exp.all())
         fp_arr = None if all_true else fp_exp
-        fp_shape_axes = fp_raw.shape
 
     origins = _expand_origin(array.ndim, axes_t, origin)
     for o, lenf in zip(origins, fshape):
@@ -468,7 +483,9 @@ def _rank_common(function: str, input, rank_arg, size, footprint, output, mode, 
     elif operation == "percentile":
         if not isinstance(rank_arg, numbers.Real):
             _decline("percentile is not a real number")
-        percentile = float(rank_arg)
+        # Keep NumPy's scalar arithmetic. For example, a float32 percentile
+        # of 100/3 in a 3x3 window gives rank 3, but widening first gives 2.
+        percentile = rank_arg if isinstance(rank_arg, np.floating) else float(rank_arg)
         if percentile < 0.0:
             percentile += 100.0
         if percentile < 0.0 or percentile > 100.0 or np.isnan(percentile):
@@ -488,21 +505,21 @@ def _rank_common(function: str, input, rank_arg, size, footprint, output, mode, 
     # Extreme ranks reduce directly to minimum_filter / maximum_filter (which
     # also allows a sequence of modes when the footprint is separable).
     if rank == 0 or rank == filter_size - 1:
-        is_max = (rank == filter_size - 1)
-        fp_for_mm = np.ones(fp_shape_axes, dtype=bool) if all_true else np.asarray(footprint, dtype=bool)
+        is_max = rank != 0
+        # Like SciPy, pass the expanded footprint, origins and modes in array order.
+        if not isinstance(mode, str):
+            expanded = ["constant"] * array.ndim
+            for ax, item in zip(axes_t, _sequence(mode, num_axes)):
+                expanded[ax] = item
+            mode = expanded
         separable, spec, _ = _prepare_minmax_spec(
-            array.ndim, None, fp_for_mm, None, mode, cval, origin, axes, is_max=is_max)
+            array, fshape if all_true else None, fp_arr, None, mode, cval, origins, None, is_max=is_max)
         return _run_minmax_spec(function, array, separable, spec, is_max, target, out_dtype, warn_ignored)
 
     # Non-extreme rank: SciPy rejects sequences of modes.
     mode_code = _mode(mode)
     cval_f = _cval(cval)
-    if mode_code == _nd.CONSTANT and array.dtype.kind in "iu":
-        limits = np.iinfo(array.dtype)
-        if not limits.min - 1 < cval_f < limits.max + 1:
-            # C leaves this conversion undefined, and SciPy's compiled filters
-            # do not all resolve it the same way.
-            _decline("constant cval outside the integer input type")
+    _check_dense_padding(array.dtype, mode_code, cval_f)
 
     # Match SciPy 1.18.1 1-D _rank_filter_1d corner cases cleanly by declining
     # where SciPy's C++ 1-D path diverges from NI_RankFilter (non-all-true
@@ -565,7 +582,7 @@ def grey_erosion(input, size=None, footprint=None, structure=None, output=None, 
     _check_grey_args(size, footprint, structure)
     array, target, out_dtype = _arrays(input, output, **_extrema_cost(footprint, structure))
     separable, spec, warn_ignored = _prepare_minmax_spec(
-        array.ndim, size, footprint, structure, mode, cval, origin, axes, is_max=False, is_dilation=False)
+        array, size, footprint, structure, mode, cval, origin, axes, is_max=False, is_dilation=False)
     return _run_minmax_spec("ndimage.grey_erosion", array, separable, spec, False, target, out_dtype, warn_ignored)
 
 
@@ -575,7 +592,7 @@ def grey_dilation(input, size=None, footprint=None, structure=None, output=None,
     _check_grey_args(size, footprint, structure)
     array, target, out_dtype = _arrays(input, output, **_extrema_cost(footprint, structure))
     separable, spec, warn_ignored = _prepare_minmax_spec(
-        array.ndim, size, footprint, structure, mode, cval, origin, axes, is_max=True, is_dilation=True)
+        array, size, footprint, structure, mode, cval, origin, axes, is_max=True, is_dilation=True)
     return _run_minmax_spec("ndimage.grey_dilation", array, separable, spec, True, target, out_dtype, warn_ignored)
 
 
@@ -584,9 +601,9 @@ def _grey_open_or_close(function: str, input, size, footprint, structure, output
     _check_grey_args(size, footprint, structure)
     array, target, out_dtype = _arrays(input, output, **_extrema_cost(footprint, structure, passes=2))
     sep_er, spec_er, warn_er = _prepare_minmax_spec(
-        array.ndim, size, footprint, structure, mode, cval, origin, axes, is_max=False, is_dilation=False)
+        array, size, footprint, structure, mode, cval, origin, axes, is_max=False, is_dilation=False)
     sep_di, spec_di, _ = _prepare_minmax_spec(
-        array.ndim, size, footprint, structure, mode, cval, origin, axes, is_max=True, is_dilation=True)
+        array, size, footprint, structure, mode, cval, origin, axes, is_max=True, is_dilation=True)
 
     # Fuse separable opening/closing into a single command buffer when out_dtype == array.dtype.
     if sep_er and sep_di and out_dtype == array.dtype:
@@ -635,9 +652,9 @@ def morphological_gradient(input, size=None, footprint=None, structure=None, out
     if target is not None and np.may_share_memory(target, array):
         _decline("in-place morphological_gradient goes to SciPy")
     sep_di, spec_di, warn_di = _prepare_minmax_spec(
-        array.ndim, size, footprint, structure, mode, cval, origin, axes, is_max=True, is_dilation=True)
+        array, size, footprint, structure, mode, cval, origin, axes, is_max=True, is_dilation=True)
     sep_er, spec_er, _ = _prepare_minmax_spec(
-        array.ndim, size, footprint, structure, mode, cval, origin, axes, is_max=False, is_dilation=False)
+        array, size, footprint, structure, mode, cval, origin, axes, is_max=False, is_dilation=False)
 
     if sep_di and sep_er and out_dtype == array.dtype:
         if warn_di:
@@ -675,9 +692,9 @@ def morphological_laplace(input, size=None, footprint=None, structure=None, outp
     if target is not None and np.may_share_memory(target, array):
         _decline("in-place morphological_laplace goes to SciPy")
     sep_di, spec_di, warn_di = _prepare_minmax_spec(
-        array.ndim, size, footprint, structure, mode, cval, origin, axes, is_max=True, is_dilation=True)
+        array, size, footprint, structure, mode, cval, origin, axes, is_max=True, is_dilation=True)
     sep_er, spec_er, _ = _prepare_minmax_spec(
-        array.ndim, size, footprint, structure, mode, cval, origin, axes, is_max=False, is_dilation=False)
+        array, size, footprint, structure, mode, cval, origin, axes, is_max=False, is_dilation=False)
 
     if sep_di and sep_er and out_dtype == array.dtype:
         if warn_di:
@@ -710,9 +727,9 @@ def _tophat(function: str, input, size, footprint, structure, output, mode, cval
     if target is not None and np.may_share_memory(target, array):
         _decline(f"in-place {function} goes to SciPy")
     sep_er, spec_er, warn_er = _prepare_minmax_spec(
-        array.ndim, size, footprint, structure, mode, cval, origin, axes, is_max=False, is_dilation=False)
+        array, size, footprint, structure, mode, cval, origin, axes, is_max=False, is_dilation=False)
     sep_di, spec_di, _ = _prepare_minmax_spec(
-        array.ndim, size, footprint, structure, mode, cval, origin, axes, is_max=True, is_dilation=True)
+        array, size, footprint, structure, mode, cval, origin, axes, is_max=True, is_dilation=True)
 
     if sep_er and sep_di and out_dtype == array.dtype:
         chain = (spec_er + spec_di) if white else (spec_di + spec_er)
