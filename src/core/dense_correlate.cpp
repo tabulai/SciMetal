@@ -46,39 +46,6 @@ void for_each_item(uint64_t items, uint64_t grain, unsigned lanes, Make&& make, 
     });
 }
 
-inline int64_t extend(int64_t position, int64_t length, uint32_t mode) noexcept {
-    if (position >= 0 && position < length) return position;
-    switch (mode) {
-    case Nearest:
-        return position < 0 ? 0 : length - 1;
-    case Wrap: {
-        if (position >= -length && position < 0) return position + length;
-        if (position >= length && position < 2 * length) return position - length;
-        const int64_t m = position % length;
-        return m < 0 ? m + length : m;
-    }
-    case Reflect: {
-        if (position >= -length && position < 0) return -1 - position;
-        if (position >= length && position < 2 * length) return 2 * length - 1 - position;
-        const int64_t period = 2 * length;
-        int64_t m = position % period;
-        if (m < 0) m += period;
-        return m < length ? m : period - 1 - m;
-    }
-    case Mirror: {
-        if (length == 1) return 0;
-        if (position > -length && position < 0) return -position;
-        if (position >= length && position <= 2 * length - 2) return 2 * length - 2 - position;
-        const int64_t period = 2 * length - 2;
-        int64_t m = position % period;
-        if (m < 0) m += period;
-        return m < length ? m : period - m;
-    }
-    default:
-        return -1;
-    }
-}
-
 inline double fma_step(double a, double b, double c) noexcept { return __builtin_fma(a, b, c); }
 inline float fma_step(float a, float b, float c) noexcept { return __builtin_fmaf(a, b, c); }
 
@@ -798,14 +765,31 @@ TapTable build_taps(const StencilSpec& spec) {
     return table;
 }
 
-BufferPtr run_scipy_fir(sm_context* ctx, const StencilSpec& spec, const void* input, bool correlate) {
+BufferPtr run_scipy_fir(sm_context* ctx, const StencilSpec& given, const void* input, bool correlate) {
 #if defined(__APPLE__) && defined(__aarch64__)
     check_fir_fpcr();
+    // SciPy first converts both inputs to the result's dtype. The block engine
+    // does that for the samples itself, a row at a time.
+    StencilSpec spec = given;
+    BufferPtr converted[2];
+    const auto as_result = [&](const void* data, uint32_t dtype, uint64_t elements, BufferPtr& buffer) {
+        if (dtype == spec.out_dtype) return data;
+        uint64_t bytes = 0;
+        if (sm_checked_mul(elements, array::dtype_size(spec.out_dtype), &bytes) != SM_OK)
+            throw Error(SM_EOVERFLOW, "strict FIR input byte size overflows");
+        buffer = array::allocate(ctx, bytes);
+        array::convert(data, dtype, mutable_data(buffer.get()), spec.out_dtype, elements);
+        return static_cast<const void*>(mutable_data(buffer.get()));
+    };
+    spec.weights = as_result(spec.weights, spec.weights_dtype, uint64_t{spec.wshape[0]} * spec.wshape[1], converted[0]);
+    spec.weights_dtype = spec.out_dtype;
     uint64_t out_bytes = 0;
     if (sm_checked_mul(spec.out_shape.elements, array::dtype_size(spec.out_dtype), &out_bytes) != SM_OK)
         throw Error(SM_EOVERFLOW, "strict FIR output byte size overflows");
     auto result = array::allocate(ctx, out_bytes);
     void* out = mutable_data(result.get());
+    if (run_fir_blocks(spec, input, out, correlate, &check_fir_fpcr)) return result;
+    input = as_result(input, spec.in_dtype, spec.in_shape.elements, converted[1]);
     auto run = [&]<class T>() {
         const auto* src = static_cast<const T*>(input);
         auto* dst = static_cast<T*>(out);
@@ -817,7 +801,7 @@ BufferPtr run_scipy_fir(sm_context* ctx, const StencilSpec& spec, const void* in
     return result;
 #else
     (void)ctx;
-    (void)spec;
+    (void)given;
     (void)input;
     (void)correlate;
     throw Error(SM_ENOTSUP, "strict FIR requires the verified macOS arm64 arithmetic");
@@ -846,6 +830,7 @@ BufferPtr run_cpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps
     const bool in_c = array::is_complex(spec.in_dtype);
     const bool out_c = array::is_complex(spec.out_dtype);
     if (!in_c && !out_c && !taps.is_complex_weights) {
+        if (run_blocks(spec, taps, input, out_ptr)) return result;
         if (array::is_int_or_bool(spec.in_dtype) || array::is_int_or_bool(spec.out_dtype)) {
             run_real_generic_int(spec, taps, input, out_ptr);
             return result;

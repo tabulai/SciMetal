@@ -123,7 +123,7 @@ def test_every_plan_class_matches_scipy(gpu, n, dtype):
     check("fft", r)       # a real input to the complex transform
 
 
-@pytest.mark.parametrize("log2n", [20, 21, 22, 23, 24])
+@pytest.mark.parametrize("log2n", range(17, 25))
 def test_long_powers_of_two(gpu, log2n):
     # MLX 0.31.1's own GPU FFT raises at 2^21 and 2^22 and is wrong at 2^23 and 2^24.
     n = 1 << log2n
@@ -443,11 +443,32 @@ def test_device_policies_and_the_crossover():
             short_plan = _native_fft.plan(np.complex64, (1 << 14, 16), _native_fft.options(_native_fft.FORWARD, 0, [1]))
             assert long_plan.status == 0 and short_plan.status != 0
             # SciPy threaded over a batch is a stronger alternative: the crossover moves up.
+            # So does our own fallback, unless the caller asks for a single thread.
             batch = random((128, 4096), np.complex64)
-            check("fft", batch)
+            check("fft", batch, workers=1)
+            assert "crossover" in declined("fft", batch).reason
             assert "crossover" in declined("fft", batch, workers=16).reason
         with scimetal.device("gpu"):
             check("fft", random((2, 8), np.complex64))         # forced: any size
+
+
+def test_lengths_with_large_factors_keep_scipys_digits():
+    # Only the older GPU engine covers them, which has fewer digits: they go there only when it pays well.
+    for shape in ((100, 1021), (60, 1787), (25, 4093)):
+        x = random(shape, np.complex64)
+        for name, y in (("fft", x), ("rfft", x.real.copy()), ("irfft", x)):
+            with scimetal.device("auto"), scimetal.precision("fast"):
+                result = getattr(mfft, name)(y)
+                assert scimetal.last_route().engine == "scipy"
+                assert error(result, reference(name, y)) < 4e-7
+
+
+@pytest.mark.parametrize("policy", ["fast", "strict"])
+@pytest.mark.parametrize("name", ["fft", "ifft", "rfft", "irfft"])
+def test_one_dimensional_transforms_need_an_axis(name, policy):
+    x = random((64, 512), np.float64)
+    with scimetal.precision(policy), pytest.raises(TypeError):
+        getattr(mfft, name)(x, axis=None)
 
 
 def test_small_inputs_go_to_scipy_by_default():
@@ -473,7 +494,7 @@ def test_declined_batches_use_scipys_worker_threads():
     long = np.tile(x[0], 40)
     tally = counters["fft.fft"]
     native, fell = tally
-    # Under strict, declined calls stay on single-worker SciPy so they remain bit-identical.
+    # Under strict they get as many workers as leave every bit as it is (test_fft_exact.py).
     with scimetal.device("auto"), scimetal.precision("strict"):
         for fn, arg, ref in ((mfft.fft, x, expected),
                              (mfft.fft, long, scipy.fft.fft(long)),
@@ -481,8 +502,10 @@ def test_declined_batches_use_scipys_worker_threads():
             result = fn(arg)
             route = scimetal.last_route()
             assert route.engine == "scipy" and "strict" in route.reason
-            assert "workers=" not in route.reason
             assert result.tobytes() == ref.tobytes()
+        # The caller's own choice of workers is left alone.
+        assert mfft.fft(x, workers=3).tobytes() == scipy.fft.fft(x, workers=3).tobytes()
+        assert "SciPy with" not in scimetal.last_route().reason
     # Under fast/refined, large declined calls (e.g. device="cpu") use SciPy's worker threads.
     with scimetal.device("cpu"), scimetal.precision("fast"):
         before_cpu_fell = tally[1]
@@ -508,16 +531,17 @@ def test_declined_batches_use_scipys_worker_threads():
             assert "workers=" not in scimetal.last_route().reason
         # Too little data to thread, or an axis holding a single transform of a
         # multi-dimensional array (where SciPy's threads cost time): as made.
-        for unthreaded in (x[0], x[:2, :64], x[:16], x[:1].copy(), np.tile(x[0], 40)[None, :]):
+        for unthreaded in (x[0], x[:2, :64], x[:15], x[:1].copy(), np.tile(x[0], 40)[None, :]):
             mfft.fft(unthreaded)
             assert "workers=" not in scimetal.last_route().reason, unthreaded.shape
         mfft.fft2(np.tile(x[0], 40)[None, :])
         assert "workers=" not in scimetal.last_route().reason
-        # One long transform of a 1-D array threads inside SciPy.
+        # One long transform of a 1-D array threads inside SciPy, less well.
         result = mfft.fft(long)
+        some = min(cores, 8)
         if cores > 1:
-            assert f"workers={cores}" in scimetal.last_route().reason
-            assert result.tobytes() == scipy.fft.fft(long, workers=cores).tobytes()
+            assert f"workers={some}" in scimetal.last_route().reason
+            assert result.tobytes() == scipy.fft.fft(long, workers=some).tobytes()
         np.testing.assert_allclose(result, scipy.fft.fft(long), rtol=0, atol=1e-13 * np.abs(result).max())
         # N-D transforms thread too, and SciPy's errors still come from SciPy.
         result = mfft.fft2(x)
@@ -563,7 +587,7 @@ def test_plan_description(gpu):
     options = _native_fft.options(_native_fft.R2C, 0, [0, 1])
     plan = _native_fft.plan(np.float32, (64, 96), options, prepare=True)
     assert plan.status == 0 and plan.passes == 2
-    assert plan.description == b"axis 1: stockham 96; axis 0: strided 64 tail 49"
+    assert plan.description.startswith(b"axis 1: 48; axis 0: 64")
     plan = _native_fft.plan(np.complex64, (2, 3001), _native_fft.options(_native_fft.FORWARD, 0, [1]))
     assert plan.status != 0 and b"3001" in plan.description
 

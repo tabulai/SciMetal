@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <utility>
+#include <dispatch/dispatch.h>
 #include <unistd.h>
 
 namespace sm::detail {
@@ -185,6 +186,33 @@ RawAllocation allocate_metal(uint64_t capacity) {
         throw Error(SM_EBACKEND, "Metal allocatedSize exceeds the reserved capacity");
 
     return {owner, host, owner->buffer, owner->device->registry_id, capacity, nullptr, 0, nullptr};
+}
+
+void map_for_gpu(void* metal) {
+    AutoreleasePool pool;
+    static MTL::CommandQueue* const queue = shared_device()->device->newCommandQueue();
+    static MTL::Buffer* const sink = shared_device()->device->newBuffer(NS::UInteger(256), MTL::ResourceStorageModePrivate);
+    if (MTL::CommandBuffer* command = queue && sink ? queue->commandBuffer() : nullptr) {
+        MTL::BlitCommandEncoder* encoder = command->blitCommandEncoder();
+        encoder->copyFromBuffer(static_cast<MTL::Buffer*>(metal), 0, sink, 0, 16);
+        encoder->endEncoding();
+        command->commit();
+        command->waitUntilCompleted();
+    }
+}
+
+RawAllocation allocate_ready_metal(uint64_t capacity) {
+    RawAllocation raw = allocate_metal(capacity);
+    // Two threads: a fresh buffer is one VM object, whose lock more would only
+    // fight over (128 MB: 6.8 ms with one, 4.0 with two, 9.5 with sixteen).
+    static const auto page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+    struct Range { volatile uint8_t* host; uint64_t pages; } range{static_cast<uint8_t*>(raw.host), capacity / page};
+    dispatch_apply_f(2, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &range, [](void* context, size_t half) {
+        const Range& r = *static_cast<Range*>(context);
+        for (uint64_t i = half ? r.pages / 2 : 0; i < (half ? r.pages : r.pages / 2); ++i) r.host[i * page] = 0;
+    });
+    map_for_gpu(raw.metal);
+    return raw;
 }
 
 RawAllocation wrap_metal_pages(const void* base, uint64_t capacity, std::shared_ptr<void> producer) {

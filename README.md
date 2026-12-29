@@ -124,22 +124,91 @@ in the current context. Functions exposed directly from SciPy leave that record 
 `precision(...)` and `device(...)` apply within a `with` block in the current thread or
 task. The setters `set_precision`, `set_device`, and `set_small_inputs` change process-wide defaults.
 
+## Unreleased: new engines
+
+Median times on an M1 Ultra (16 performance cores, 64-core GPU, macOS 26.5.1, SciPy 1.18.1),
+version 0.1.2 and this one in alternating bursts, with some other work on the machine:
+
+| Workload | 0.1.2 `fast` | now | 0.1.2 `strict` | now |
+|---|---:|---:|---:|---:|
+| `gaussian_filter` 4096², σ=3 (`float64`) | 3.40 ms | 1.83 ms (1.9×) | 7.34 ms | 3.95 ms (1.9×) |
+| `gaussian_laplace` 4096², σ=3 (`float64`) | 6.01 ms | 2.65 ms (2.3×) | 14.8 ms | 7.67 ms (1.9×) |
+| `sobel` 4096² (`float64`) | 2.13 ms | 1.46 ms (1.5×) | 4.17 ms | 1.44 ms (2.9×) |
+| `sobel` 1024² (`float64`) | 0.85 ms | 0.11 ms (8.0×) | 0.50 ms | 0.10 ms (4.9×) |
+| `minimum_filter` 4096², size 15 (`uint8`) | 3.81 ms | 0.27 ms (14×) | 5.59 ms | 0.24 ms (23×) |
+| `median_filter` 4096², 5×5 (`float64`) | 3.00 ms | 1.37 ms (2.2×) | 405 ms | 5.39 ms (75×) |
+| `percentile_filter` 4096², p=25, 5×5 (`float64`) | 16.2 ms | 1.32 ms (12×) | 401 ms | 6.27 ms (64×) |
+| `median_filter` 256³, 3×3×3 (`float32`) | 21.2 ms | 1.46 ms (15×) | 445 ms | 4.41 ms (101×) |
+| `grey_opening` 4096², size 15 (`float64`) | 3.76 ms | 1.83 ms (2.1×) | 13.4 ms | 4.60 ms (2.9×) |
+| `distance_transform_edt` 2048², solid square | 6.05 ms | 0.42 ms (14×) | 6.07 ms | 0.36 ms (17×) |
+| `label` 2048², random mask | 0.72 ms | 0.26 ms (2.7×) | 0.95 ms | 0.25 ms (3.7×) |
+| `fft2` 4096² (`complex128`) | 6.32 ms | 3.18 ms (2.0×) | 206 ms | 17.9 ms (11×) |
+| `fft` 4096 × 4096 (`complex64`) | 2.00 ms | 1.62 ms (1.2×) | 1.96 ms | 1.59 ms (1.2×) |
+| `fftconvolve` 4096² × 4096² (`float64`) | 24.1 ms | 8.44 ms (2.9×) | 174 ms | 173 ms (1.0×) |
+| `convolve` 2^24 × 1025 (`float64`) | 3.85 ms | 1.67 ms (2.3×) | 134 ms | 129 ms (1.0×) |
+| `savgol_filter` 4096², window 31 (`float32`) | 8.91 ms | 1.15 ms (7.8×) | 115 ms | 8.18 ms (14×) |
+| `freqz_sos` 24 sections × 65,536 | 1.51 ms | 0.18 ms (8.2×) | 22.0 ms | 0.18 ms (119×) |
+| `voigt_profile` 2^20 (`float32`) | 0.55 ms | 0.080 ms (6.9×) | 61.9 ms | 4.34 ms (14×) |
+
+The GPU raises its clock when one call follows another without a pause. In such loops 0.1.2 is
+quicker as well, and the gains on large arrays are smaller: `gaussian_filter` 1.4×, `sobel` 1.3×
+and `median_filter` 5×5 1.6× at 4096² (`float64`), `fft2` 1.4× (`complex64`: 1.1×).
+
+What gains least: single-precision transforms, linear filters on volumes of more than about 160³
+samples, one-dimensional minima and maxima of large `float64` images, and strict FFT convolutions,
+which SciPy computes. A few calls are slower than in 0.1.2, mostly because they are computed in
+double precision now: moving averages over some volumes (up to 1.3×), a minimum or maximum along
+the rows of a `float64` image that holds a single NaN (up to 1.5×), and minima of colour images
+with NaNs whose window is longer than the colour axis (2×).
+
+New helpers:
+
+- `scimetal.asarray(x)` copies an array into memory that the CPU and the GPU share. Calls read
+  such arrays where they are, as they do the results of earlier calls: worthwhile for an image
+  that several filters start from.
+- `scimetal.batch_map(function, items, workers=4)` yields `function(item)` for many arrays, with
+  several calls overlapping.
+- `scimetal.warm_up()` starts Metal in the background, which otherwise takes the first call 50 to
+  100 ms. Not for programs that `fork()` afterwards.
+
+What to know:
+
+- The engine is chosen per call by the times expected of the CPU and the GPU. More `fast` calls
+  than before run on the cores, many of them in double precision; `last_route()` tells.
+  `float32` images may in turn be filtered in single precision at smaller sizes than before.
+- Rank filters and footprints of a new shape get a GPU kernel compiled for them in the
+  background. Until it is ready, 0.1 to 0.6 s the first time, the engines that are there answer,
+  with the same results. (On a GPU chosen with `set_device("gpu")`, subnormal numbers may count
+  as zero until then.)
+- NaNs, infinities and zeros of both signs: `strict` calls and small `fast` calls follow SciPy
+  bit for bit, except that a zero may have another sign in small `fast` rank filters of
+  one-dimensional arrays. Large `fast` calls on floating-point arrays, those that 0.1.2 sent to
+  the GPU, follow the GPU's conventions: a zero may have either sign where a window holds both;
+  NaN ranks above every number in rank, median and percentile filters, as in `numpy.sort`; a
+  minimum or maximum is NaN if the first sample of the window is, taken axis by axis for
+  rectangular windows, and passes over NaNs elsewhere.
+- One call keeps up to 16 cores busy. Linear and rank filters leave more to the GPU while other
+  threads or processes want the cores. If many of them filter large arrays at the same time,
+  `scimetal.set_device("gpu")` gives the highest total throughput.
+- `SCIMETAL_ADOPT=1` (experimental) lets repeated calls on one array read it in place. The
+  array cannot be resized then, and a repeated call may differ from the first in the last digits.
+
 ## New in 0.1.2
 
 | Public SciMetal function | Native workload |
 |---|---|
-| `ndimage.distance_transform_edt` | Exact float64 distances for 2-D Boolean or uint8 masks with unit spacing. Metal computes integer squared distances and the CPU takes their square roots. |
-| `ndimage.label` | Four-connected components on C-contiguous 2-D Boolean or uint8 masks. Returns the same int32 labels and component count as SciPy. |
-| `signal.savgol_filter` | Smoothing and derivatives of float32 or float64 signals with the native 1-D filter. Default `mode="interp"` uses the installed SciPy's polynomial fits at the edges. |
-| `signal.freqz_sos` | Dense frequency sweeps of up to 128 real float32 second-order sections when the installed SciPy uses a complex64 response. Numerically sensitive cases go through SciPy. |
-| `special.voigt_profile` | Broadcast float32 positions and line widths on Metal. Strict precision, float64 inputs, ufunc options such as `out=` and `where=`, and inputs outside the supported numerical range go through SciPy. |
+| `ndimage.distance_transform_edt` | Exact float64 distances for 2-D Boolean or uint8 masks with unit spacing, computed on the CPU's performance cores. `device("gpu")` selects the Metal kernels. |
+| `ndimage.label` | Four-connected components on C-contiguous 2-D Boolean or uint8 masks. Returns the same int32 labels and component count as SciPy. Runs on the performance cores, or on Metal for very long masks with fewer than 64 columns. |
+| `signal.savgol_filter` | Smoothing and derivatives of float32 or float64 signals with the native 1-D filter. Default `mode="interp"` applies the installed SciPy's polynomial fit at the edges in double precision; strict precision calls that fit itself and returns SciPy's values bit for bit. |
+| `signal.freqz_sos` | Dense frequency sweeps of up to 128 real float32 or float64 second-order sections. The CPU engine repeats NumPy's sequence of rounded operations, so results equal SciPy's under every policy; it checks this against the installed SciPy on first use. `set_device("gpu")` selects a single-precision Metal kernel. Non-finite responses go through SciPy. |
+| `special.voigt_profile` | Broadcast float32 or float64 positions and line widths. In fast and refined precision, float32 lines of fixed widths are interpolated on the CPU and large float32 grids of other shapes are evaluated on Metal. Every other native call, including all float64 and strict ones, runs SciPy's own compiled kernel on all performance cores and returns its values bit for bit. Ufunc options such as `out=` and `where=` go through SciPy. |
 
 Use the usual SciPy arguments and inspect `scimetal.explain()` after a call to
 see the engine selected for that input. For example, requesting nearest-site
 indices or anisotropic spacing with `distance_transform_edt` selects SciPy.
 For positive normal float32 Voigt outputs, the largest relative difference
 observed against SciPy on the tested line-center, tail, and transition grids
-was 1.71 × 10⁻⁵. [Numerical method and test inputs](probes/candidate_voigt/README.md)
+was 1.71 × 10⁻⁵ on Metal and 4.0 × 10⁻⁷ on the CPU. [Numerical method and test inputs](probes/candidate_voigt/README.md)
 
 `scimetal.special.voigt_profile` is a Python callable exposing the underlying
 SciPy ufunc's methods and metadata. Code requiring a `numpy.ufunc` object can
@@ -147,8 +216,8 @@ use `scipy.special.voigt_profile`.
 
 To time all five public calls against SciPy on your Mac, run
 `.venv/bin/python bench/segmentation_signal_voigt.py` after building the Metal
-preset. On the M1 Ultra with SciPy 1.18.1, median times over five warm calls
-were 1.84 ms for a 2048² random-mask distance transform (10.73 ms for a
+preset. On the M1 Ultra with SciPy 1.18.1, the median times of version 0.1.2 over five
+warm calls were 1.84 ms for a 2048² random-mask distance transform (10.73 ms for a
 solid square), 1.30 ms for labeling the same random mask, and 0.73 ms for
 1,048,576 fixed-width Voigt samples. A batch of 64 × 65,536 samples with a
 31-point cubic Savitzky–Golay filter took 1.63 ms on the native CPU route.
@@ -188,11 +257,21 @@ run `cmake --preset metal -U SM_FAMILIES` before rebuilding to pick up
   cost crossover, widening outputs to the target dtype (~6–7 significant digits on floats).
   Emits a one-time `scimetal.PrecisionWarning` when narrowing a double-precision input;
   silence with `warnings.filterwarnings("ignore", category=scimetal.PrecisionWarning)`.
+  The linear `ndimage` filters (`gaussian_filter`, `uniform_filter`, `correlate1d`, `sobel`,
+  `laplace` and their relatives) divide the rows of an array between the GPU and the
+  performance cores, or leave a medium-sized array to the cores alone. `last_route()` then
+  reports `engine="cpu"` with `compute_dtype="float32"`. The result is the same bit for bit,
+  however the rows were divided. Smaller arrays are computed in double precision: for a Gaussian
+  of sigma 3 below about 512 × 512, or 1500 × 1500 for `float64`, 32- and 64-bit integer input
+  and for results of an integer type. So are arrays of any size if all values are too small for
+  the digits of single precision (below about 1e-28; about 1e-12 for
+  `gaussian_gradient_magnitude`, which squares them).
 - **`refined`**: single-precision compute plus a double-precision correction where one
   exists; otherwise behaves as `fast`.
 - **`strict`** keeps double-precision work on the CPU. `signal.convolve2d` and
-  `signal.correlate2d` can use the native CPU engine for matching `float32` or `float64`
-  NumPy inputs. SciMetal recognizes the FIR binaries from
+  `signal.correlate2d` can use the native CPU engine for real NumPy inputs with a
+  `float32` or `float64` result, integer images with a floating-point kernel
+  included. SciMetal recognizes the FIR binaries from
   all 12 official SciPy 1.18.1 macOS arm64 wheels, including free-threaded
   CPython builds. SciMetal requires macOS 15 or later.
   Unverified builds, unsupported arguments, nondefault floating-point settings,

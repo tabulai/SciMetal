@@ -50,6 +50,16 @@ FftConvPlan plan_fft_conv(const array::Shape& s1_in, const array::Shape& s2_in,
 BufferPtr run_fft_conv_gpu(sm_context* context, const sm_array& in1, const sm_array& in2,
                            const FftConvPlan& plan, const sm_route_options& route_options,
                            uint32_t& out_compute_dtype, uint32_t* out_nf_flags = nullptr);
+// The same on the engine that is expected to finish first, unless the caller
+// chose the GPU or strict precision. Sets the engine and dtype it ran in.
+BufferPtr run_fft_conv(sm_context* context, const sm_array& in1, const sm_array& in2,
+                       const FftConvPlan& plan, const sm_route_options& route_options, uint32_t& out_engine,
+                       uint32_t& out_compute_dtype, uint32_t* out_nf_flags = nullptr);
+// Null unless a fused engine (fused_conv.hpp) covers the call, takes its values
+// and expects to need at most `time_limit` ns. With `exact` it computes in the
+// inputs' own precision.
+BufferPtr run_fft_conv_within(sm_context* context, const sm_array& in1, const sm_array& in2, const FftConvPlan& plan,
+                              double time_limit, bool exact, uint32_t& out_engine, uint32_t& out_compute_dtype);
 #endif
 
 } // namespace sm::detail::signal

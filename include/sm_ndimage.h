@@ -217,6 +217,28 @@ sm_status sm_ndimage_minmax_filter(sm_context*, const sm_array* input,
                                    const sm_route_options* options,
                                    sm_array_result* out, sm_route_info* info);
 
+typedef enum sm_ndimage_dense_composite_op {
+    SM_NDIMAGE_DENSE_CHAIN = 1,        /* second(first(input)): opening, closing */
+    SM_NDIMAGE_DENSE_GRADIENT = 2,     /* first(input) - second(input) (non-bool) */
+    SM_NDIMAGE_DENSE_LAPLACE = 3,      /* ((first(input) + second(input)) - input) - input (non-bool) */
+    SM_NDIMAGE_DENSE_WHITE_TOPHAT = 4, /* input - second(first(input)); bool: exclusive or */
+    SM_NDIMAGE_DENSE_BLACK_TOPHAT = 5  /* second(first(input)) - input; bool: exclusive or */
+} sm_ndimage_dense_composite_op;
+
+/* Morphology made of two dense filters, each described as for
+ * sm_ndimage_minmax_filter, that keep the input's dtype (out_dtype is 0 or
+ * input->dtype). Results equal separate calls followed by element-by-element
+ * arithmetic in that dtype.
+ *
+ * CPU engine: one sweep over the array, row by row through both filters and
+ * the combination. GPU engine: both filters one after the other, combined on
+ * the CPU. */
+sm_status sm_ndimage_dense_composite_filter(sm_context*, const sm_array* input,
+                                            const sm_ndimage_minmax_options* first,
+                                            const sm_ndimage_minmax_options* second, uint32_t op,
+                                            const sm_route_options* options,
+                                            sm_array_result* out, sm_route_info* info);
+
 /* Multidimensional rank / median / percentile filter options. Initialize
  * struct_size and abi_version (SM_NDIMAGE_ABI_VERSION) and zero reserved.
  *
@@ -251,7 +273,9 @@ typedef struct sm_ndimage_rank_options {
  * register-only sorting/selection networks for 2-D 3x3, 5x5, and 7x7 medians,
  * and Forgetful Selection for arbitrary N-D footprints and ranks with
  * min(rank, K - 1 - rank) + 2 <= 64 (covering all footprints up to 126 taps,
- * including 11x11 and 3x3x3). Exact for float32, bool, int8/16, uint8/16, and
+ * including 11x11 and 3x3x3). A network made for the footprint and rank takes
+ * over with the same results once it is compiled, on another thread, after the
+ * first such call (src/ndimage/tile_network_gpu.hpp). Exact for float32, bool, int8/16, uint8/16, and
  * representable (|x| < 2^24) int32/64/uint32/64; for float64 under FAST/REFINED,
  * values are float32-rounded (absolute error <= 2^-24 * max|input, cval|). */
 sm_status sm_ndimage_rank_filter(sm_context*, const sm_array* input,
@@ -260,17 +284,19 @@ sm_status sm_ndimage_rank_filter(sm_context*, const sm_array* input,
                                  sm_array_result* out, sm_route_info* info);
 
 /* Both mask operations accept 2-D bool or uint8 with nonzero foreground.
- * They return SM_ENOTSUP for CPU execution. Descriptors and options use
+ * Their CPU engines need an arm64 processor (SM_ENOTSUP elsewhere) and give
+ * the same results as the Metal ones. Descriptors and options use
  * SM_ARRAY_ABI_VERSION. All outputs remain untouched on error. */
 
-/* Exact unit-spacing distances only, with axis lengths in [1, 32767].
- * Metal computes integer squared distances and the CPU returns float64 roots. */
+/* Exact unit-spacing distances only, with axis lengths in [1, 32767]: float64
+ * roots of integer squared distances. SM_EXECUTION_AUTO always runs on the CPU. */
 sm_status sm_ndimage_distance_transform_edt(sm_context*, const sm_array* input,
                                             const sm_route_options*, sm_array_result* out,
                                             sm_route_info* info);
 
 /* Four-connected components. Labels are int32, numbered in row-major order.
- * The image must contain between one and 2^31 - 3 pixels. */
+ * The image must contain between one and 2^31 - 3 pixels. SM_EXECUTION_AUTO
+ * runs on the CPU, except for very long masks less than 64 columns wide. */
 sm_status sm_ndimage_label(sm_context*, const sm_array* input, const sm_route_options*,
                            sm_array_result* out, uint32_t* count, sm_route_info* info);
 

@@ -8,17 +8,23 @@ and ``complex128`` (ranks 1 to 8). Integer, boolean, ``float16``,
 SciPy.
 
 Under ``strict`` precision, ``convolve2d`` and ``correlate2d`` use a native CPU
-implementation for verified SciPy builds and same-dtype real inputs. Other calls
-delegate to the installed SciPy to preserve its summation order.
+implementation for verified SciPy builds and real inputs with a ``float32`` or
+``float64`` result, integer and boolean images included. Other calls delegate
+to the installed SciPy to preserve its summation order.
 
-Double-precision FFT convolution (and ``fftconvolve``/``oaconvolve``) declines to SciPy wrapped in
+Under ``strict`` precision, double-precision FFT convolution (and
+``fftconvolve``/``oaconvolve``) declines to SciPy wrapped in
 ``scipy.fft.set_workers(performance_cores())`` for large calls (``>= 2^17``
 elements when ``scipy.fft.get_workers() == 1`` and
 ``SCIMETAL_FFT_THREADED_FALLBACK != 0``). Note that multi-threaded pocketfft
 can differ from single-worker SciPy in the last ulp. Under ``fast`` /
-``refined`` precision, GPU FFT convolution runs in single precision (error
-typically ``O(u * max|output|)`` with ``u = 2^-24``) and emits
-``scimetal.PrecisionWarning`` once by default on double-precision inputs.
+``refined`` precision, FFT convolution runs in single precision (error
+typically ``O(u * max|output|)`` with ``u = 2^-24``) on the GPU, or on the CPU
+cores if they finish first. There, short double-precision calls keep their
+precision. ``scimetal.PrecisionWarning`` is emitted once by default if
+double-precision inputs are computed in single precision. ``method='auto'``
+also uses these transforms, for finite inputs, where they beat the direct sum
+that ``choose_conv_method`` names.
 """
 from __future__ import annotations
 
@@ -50,10 +56,14 @@ __all__ = [
 # Native float/complex type characters: excludes float16 ('e'), longdouble ('g'),
 # clongdouble ('G'), integers, booleans, and objects.
 _NATIVE_CHARS = ("f", "d", "F", "D")
+# The strict 2-D filters also take booleans and integers with a floating-point partner.
+_FIR_CHARS = _NATIVE_CHARS + tuple("?bBhHiIlLqQ")
 
 _DIRECT_BREAK_EVEN_1D = 1 << 16
 _DIRECT_BREAK_EVEN_ND = 1 << 12
 _FFT_BREAK_EVEN_ELEMENTS = 1 << 15
+# The native engine on the CPU cores, which covers fewer calls, wins from here on.
+_CPU_FFT_BREAK_EVEN_ELEMENTS = 1 << 8
 
 _THREADED_MIN_POINTS = 1 << 17
 
@@ -113,12 +123,12 @@ def _threaded_fft_context(in1, in2):
     return None
 
 
-def _check_arrays(in1, in2):
+def _check_arrays(in1, in2, chars=_NATIVE_CHARS):
     if type(in1) is not np.ndarray or type(in2) is not np.ndarray:
         _decline("inputs are not plain NumPy arrays")
-    if in1.dtype.char not in _NATIVE_CHARS or not in1.dtype.isnative:
+    if in1.dtype.char not in chars or not in1.dtype.isnative:
         _decline(f"no native signal path for dtype {in1.dtype}")
-    if in2.dtype.char not in _NATIVE_CHARS or not in2.dtype.isnative:
+    if in2.dtype.char not in chars or not in2.dtype.isnative:
         _decline(f"no native signal path for dtype {in2.dtype}")
     if not (in1.flags.aligned and in2.flags.aligned):
         _decline("input data is not aligned")
@@ -185,6 +195,14 @@ def _direct_work_estimate(s1: tuple[int, ...], s2: tuple[int, ...], mode: str) -
     return out_elems * min(int(np.prod(s1)), int(np.prod(s2)))
 
 
+def _fft_break_even(in1, in2, axes) -> int:
+    """The full-size elements from which native FFT convolution along ``axes`` wins."""
+    if (len(axes) > 2 or in1.dtype.kind != in2.dtype.kind or get_precision() == "strict"
+            or any(in1.shape[a] != 1 or in2.shape[a] != 1 for a in range(in1.ndim) if a not in axes)):
+        return _FFT_BREAK_EVEN_ELEMENTS
+    return _CPU_FFT_BREAK_EVEN_ELEMENTS
+
+
 def _warn_fft_nonfinite_flag(has_nonfinite: bool) -> None:
     if has_nonfinite:
         warnings.warn(
@@ -211,8 +229,9 @@ def _convolve_or_correlate(function: str, in1, in2, mode: str, method: str, is_c
             full_est = 1
             for a, b in zip(in1.shape, in2.shape):
                 full_est *= a + b - 1
+            axes = [d for d in range(in1.ndim) if in1.shape[d] != 1 and in2.shape[d] != 1]
             try:
-                _native.decline_small(full_est, _FFT_BREAK_EVEN_ELEMENTS)
+                _native.decline_small(full_est, _fft_break_even(in1, in2, axes))
             except NotAccelerated as why:
                 _decline(why.reason, context=_threaded_fft_context(in1, in2))
         try:
@@ -294,7 +313,7 @@ def _freq_convolve(function: str, in1, in2, mode, axes, overlap_add: bool) -> np
             else:
                 full_est *= max(in1.shape[d], in2.shape[d])
         try:
-            _native.decline_small(full_est, _FFT_BREAK_EVEN_ELEMENTS)
+            _native.decline_small(full_est, _fft_break_even(in1, in2, eff_axes))
         except NotAccelerated as why:
             _decline(why.reason, context=_threaded_fft_context(in1, in2))
 
@@ -318,7 +337,8 @@ def oaconvolve(in1, in2, mode="full", axes=None):
 
 
 def _convolve2d_or_correlate2d(function: str, in1, in2, mode, boundary, fillvalue, is_correlate: bool) -> np.ndarray:
-    in1, in2 = _check_arrays(in1, in2)
+    scipy_fir = get_precision() == "strict"
+    in1, in2 = _check_arrays(in1, in2, _FIR_CHARS if scipy_fir else _NATIVE_CHARS)
     if in1.ndim != 2 or in2.ndim != 2:
         _decline("convolve2d/correlate2d inputs must be 2-D")
     mode_code = _parse_mode(mode)
@@ -332,12 +352,11 @@ def _convolve2d_or_correlate2d(function: str, in1, in2, mode, boundary, fillvalu
         # SciPy 1.18.1 correlate2d reverses without conjugating when swapped in 'valid' mode.
         _decline("complex swapped valid correlate2d uses SciPy parity")
 
-    scipy_fir = get_precision() == "strict"
     if scipy_fir:
         if _config.get_device() == "gpu":
             _decline(f"strict {function} requires CPU accumulation")
-        if in1.dtype != in2.dtype or out_dtype.kind != "f":
-            _decline(f"strict native {function} requires same-dtype real inputs")
+        if out_dtype.char not in ("f", "d"):
+            _decline(f"strict native {function} requires real inputs and a floating-point result")
         if b_code == _sig.BOUNDARY_FILL and (
             type(fillvalue) not in (int, float) or (type(fillvalue) is int and abs(fillvalue) > 2**53)
         ):
@@ -409,8 +428,16 @@ def choose_conv_method(in1, in2, mode="full", measure=False):
         return chosen, times
 
     threads = _native.performance_cores() if scipy.fft.get_workers() == 1 else scipy.fft.get_workers()
-    method_code = _sig.choose_conv_method(in1.dtype, in1.shape, in2.dtype, in2.shape, mode_code, threads)
-    chosen = "fft" if method_code == _sig.METHOD_FFT else "direct"
-    promoted = np.result_type(in1.dtype, in2.dtype)
-    record(Route("signal.choose_conv_method", "cpu", promoted.name, get_precision(), f"predicted: {chosen}"))
+    chosen, route = _predicted_method(in1.dtype, in1.shape, in2.dtype, in2.shape, mode_code, threads,
+                                      get_precision(), _config.get_device())
+    record(route)
     return chosen
+
+
+@functools.lru_cache(maxsize=1024)
+def _predicted_method(dtype1, shape1, dtype2, shape2, mode_code: int, threads: int, precision: str, device: str):
+    """The native prediction, which depends on nothing else, and its route."""
+    code = _sig.choose_conv_method(dtype1, shape1, dtype2, shape2, mode_code, threads)
+    chosen = "fft" if code == _sig.METHOD_FFT else "direct"
+    promoted = np.result_type(dtype1, dtype2)
+    return chosen, Route("signal.choose_conv_method", "cpu", promoted.name, precision, f"predicted: {chosen}")

@@ -129,6 +129,12 @@ sm_status sm_buffer_zeros(sm_context*, uint64_t bytes, sm_buffer** out);
 sm_status sm_buffer_copy_from_host(sm_context*, const void*, uint64_t bytes, sm_buffer** out);
 void sm_buffer_retain(sm_buffer*);
 void sm_buffer_release(sm_buffer*);
+/* Maps `data`, a whole malloc block of at least `bytes` bytes, for the GPU where
+ * it is, so that calls given this memory as input need not copy it. The block
+ * must stay allocated until the buffer is released; its contents may change
+ * between calls. Takes about 12 ms/GB: meant for a background thread, for an
+ * input that has been used before. SM_ENOTSUP when the memory does not qualify. */
+sm_status sm_buffer_adopt(sm_context*, const void* data, uint64_t bytes, sm_buffer** out);
 sm_status sm_buffer_data(const sm_buffer*, const void** data, uint64_t* bytes);
 sm_status sm_buffer_slice(const sm_buffer*, uint64_t offset, uint64_t length, sm_buffer** out);
 /* Import copies descriptor fields; caller retains its own reference. First

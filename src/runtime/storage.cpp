@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -10,8 +12,11 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <vector>
+#include <dispatch/dispatch.h>
+#include <malloc/malloc.h>
 #include <unistd.h>
 
 namespace {
@@ -42,7 +47,21 @@ struct ArenaSlab;
 struct CacheEntry {
     RawAllocation raw;
     std::shared_ptr<ArenaSlab> slab;
+    bool spare = false;
     uint64_t capacity() const noexcept;
+};
+// Fresh pages cost more than most calls take, so once results of some size are
+// evidently being kept rather than released, spares are prepared in advance.
+constexpr uint64_t spare_min_capacity = uint64_t{1} << 20;
+constexpr uint32_t max_spares = 2;
+// Each spare adds to the storage in circulation, so none are made while much of it lies
+// idle: with arrays of ever new sizes they would pile up.
+constexpr uint64_t most_idle(uint64_t capacity) { return std::max(5 * capacity, uint64_t{256} << 20); }
+struct Demand {
+    uint32_t misses = 0;    // recent checkouts that found nothing idle
+    uint32_t spares = 0;    // in the cache or being prepared
+    uint32_t preparing = 0;
+    uint64_t last_miss_ns = 0;
 };
 struct ArenaSlab {
     RawAllocation raw;
@@ -71,10 +90,15 @@ struct State {
     std::atomic<bool> has_error{false};
     std::unordered_map<Key, Entry, KeyHash> allocations;
     std::unordered_multimap<void*, Allocation*> live_metal;
+    std::map<uintptr_t, Allocation*> owned_hosts; // whole owned Metal allocations by their first host byte
     // Idle owned Metal storage, least recently cached first, indexed by
     // capacity. It stays charged as cached bytes until reused or evicted.
     std::list<CacheEntry> cache;
     std::multimap<uint64_t, std::list<CacheEntry>::iterator> cache_index;
+    std::map<uint64_t, Demand> demand; // by capacity
+    uint64_t preparing = 0; // bytes of the spares on their way, part of `pending`
+    std::atomic<uint64_t> spare_generation{0}; // invalidate queued work on trim, pressure, or a smaller cache
+    std::condition_variable spare_ready;
     std::vector<std::shared_ptr<ArenaSlab>> active_slabs;
     std::vector<std::shared_ptr<ArenaSlab>> idle_slabs;
     std::mutex async_mutex;
@@ -95,8 +119,9 @@ struct State {
         if (kind == SM_BUFFER_METAL && !explicit_cache_limit)
             cache_limit = std::max(cache_limit, std::min(owned + cached, (limit - external) / 2));
     }
-    // The caller holds mutex. Storage is freed before its bytes leave the budget.
-    void evict_oldest() noexcept {
+    // The caller holds mutex. Explicit cache controls can defer destruction
+    // until they release the lock; admission frees the storage immediately.
+    void evict_oldest(std::list<CacheEntry>* evicted = nullptr) noexcept {
         const auto oldest = cache.begin();
         const uint64_t capacity = oldest->capacity();
         if (oldest->slab) {
@@ -110,12 +135,35 @@ struct State {
                     cache_index.erase(entry);
                     break;
                 }
+            if (oldest->spare) --demand[capacity].spares;
         }
-        cache.erase(oldest);
+        if (evicted) evicted->splice(evicted->end(), cache, oldest);
+        else cache.erase(oldest);
         cached -= capacity;
+    }
+    void clear_cache(std::list<CacheEntry>& evicted) noexcept {
+        ++spare_generation;
+        for (auto& entry : cache) {
+            if (entry.slab) entry.slab->in_idle_cache = false;
+            if (entry.spare) --demand[entry.capacity()].spares;
+        }
+        evicted.splice(evicted.end(), cache);
+        cached = 0;
+        cache_index.clear();
+        idle_slabs.clear();
     }
     void shrink_cache(uint64_t bytes) noexcept {
         while (cached > bytes) evict_oldest();
+    }
+    // Speculative work must yield to an otherwise affordable request. Keep
+    // its reservation charged until the worker has disposed of the storage.
+    void yield_spares(std::unique_lock<std::mutex>& lock, uint64_t bytes) {
+        const auto available = [&] { return limit - (total() - cached); };
+        if (!preparing || bytes <= available() || bytes - available() > preparing) return;
+        ++spare_generation;
+        spare_ready.wait_for(lock, std::chrono::milliseconds(200), [&] {
+            return !preparing || bytes <= available();
+        });
     }
     // Idle cached storage gives way before admission fails.
     void admit(uint64_t bytes) {
@@ -186,7 +234,7 @@ struct Allocation {
     std::shared_ptr<ArenaSlab> arena_slab;
     uint64_t arena_offset = 0, arena_slice_bytes = 0;
     std::unique_ptr<ForeignHold> foreign;
-    bool owned = false, charged = false, host_readable = true;
+    bool owned = false, adopted = false, charged = false, host_readable = true;
 
     mutable std::mutex sync_mutex;
     std::atomic<bool> host_ready{true};
@@ -211,6 +259,10 @@ struct Allocation {
             if (entry != state->allocations.end() && entry->second.generation == generation)
                 state->allocations.erase(entry);
             erase_live_metal(*state, metal, this);
+            if ((owned || adopted) && metal && !arena_slab) {
+                const auto entry = state->owned_hosts.find(reinterpret_cast<uintptr_t>(host));
+                if (entry != state->owned_hosts.end() && entry->second == this) state->owned_hosts.erase(entry);
+            }
             if (arena_slab) {
                 if (--arena_slab->active_slices == 0) {
                     state->owned -= arena_slab->raw.capacity;
@@ -314,13 +366,7 @@ struct sm_context {
         {
             std::lock_guard lock(state->mutex);
             state->open = false;
-            for (auto& entry : state->cache) {
-                if (entry.slab) entry.slab->in_idle_cache = false;
-            }
-            evicted.splice(evicted.end(), state->cache);
-            state->cached = 0;
-            state->cache_index.clear();
-            state->idle_slabs.clear();
+            state->clear_cache(evicted);
         }
     }
 };
@@ -354,6 +400,7 @@ uint64_t initialize(uint8_t* host, uint64_t logical, uint64_t capacity, sm::deta
         return capacity;
     }
     if (poison && logical) std::memset(host, 0xa5, static_cast<size_t>(logical));
+    if (fill == sm::detail::Fill::scratch) return 0;
     std::memset(host + logical, 0, static_cast<size_t>(capacity - logical));
     return capacity - logical;
 }
@@ -506,7 +553,8 @@ std::shared_ptr<Allocation> admitted_source(sm_context* context, const sm_buffer
     }
     std::shared_ptr<Allocation> result;
     {
-        std::lock_guard lock(state->mutex);
+        std::unique_lock lock(state->mutex);
+        state->yield_spares(lock, source.capacity);
         auto entry = state->allocations.find(key);
         if (entry != state->allocations.end()) result = entry->second.allocation.lock();
         if (result) {
@@ -589,7 +637,8 @@ Reservation reserve(sm_context* context, uint64_t bytes) {
     check_context(context);
     auto reservation = std::make_unique<Reservation::Impl>(context->state, bytes);
     {
-        std::lock_guard lock(context->state->mutex);
+        std::unique_lock lock(context->state->mutex);
+        context->state->yield_spares(lock, bytes);
         context->state->admit(bytes);
         context->state->pending += bytes;
         context->state->mark_peak();
@@ -608,6 +657,69 @@ struct Held {
         state->pending -= bytes;
     }
 };
+RawAllocation native_allocation(State&, uint64_t);
+// The caller holds state->mutex.
+void prepare_spares(const std::shared_ptr<State>& state, uint64_t capacity) {
+    static const bool enabled = [] { const char* v = std::getenv("SCIMETAL_SPARES"); return !v || std::atoi(v) != 0; }();
+    Demand& demand = state->demand[capacity];
+    const uint64_t idle_limit = std::min(state->cache_limit, most_idle(capacity));
+    while (enabled && demand.spares < max_spares && state->open &&
+           state->cached + state->preparing <= idle_limit &&
+           capacity <= idle_limit - state->cached - state->preparing && state->total() <= state->limit / 2 &&
+           capacity <= state->limit / 2 - state->total()) {
+        struct Task { std::shared_ptr<State> state; uint64_t capacity, generation; };
+        auto* task = new (std::nothrow) Task{state, capacity, state->spare_generation.load()};
+        if (!task) break;
+        state->pending += capacity, state->preparing += capacity;
+        state->mark_peak();
+        ++demand.spares, ++demand.preparing;
+        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), task, [](void* context) {
+            const std::unique_ptr<Task> task(static_cast<Task*>(context));
+            State& state = *task->state;
+            CacheEntry item{};
+            item.spare = true;
+            // Check before touching the device too, in case this job was
+            // still on the dispatch queue when the caller trimmed the cache.
+            if (task->generation == state.spare_generation.load()) {
+                try {
+                    item.raw = allocate_ready_metal(task->capacity);
+                    state.native_allocations.fetch_add(1, std::memory_order_relaxed);
+                } catch (...) {}
+            }
+            std::unique_lock lock(state.mutex);
+            Demand& demand = state.demand[task->capacity];
+            // Normal releases may have used up the cache room while we
+            // worked. Never evict a useful buffer to keep a speculative one.
+            bool kept = false;
+            if (item.raw.metal && state.open && task->generation == state.spare_generation.load() &&
+                task->capacity <= state.cache_limit - state.cached) {
+                try {
+                    state.cache.push_back(std::move(item));
+                    try {
+                        state.cache_index.emplace(task->capacity, std::prev(state.cache.end()));
+                        state.cached += task->capacity;
+                        kept = true;
+                    } catch (...) { state.cache.pop_back(); }
+                } catch (...) {}
+            }
+            if (!kept) {
+                if (item.raw.owner) {
+                    lock.unlock();
+                    item.raw.owner.reset();
+                    lock.lock();
+                }
+                --demand.spares;
+            }
+            state.pending -= task->capacity, state.preparing -= task->capacity;
+            --demand.preparing;
+            state.spare_ready.notify_all();
+        });
+    }
+}
+uint64_t steady_ns() noexcept {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 RawAllocation native_allocation(State& state, uint64_t capacity) {
     if (state.kind == SM_BUFFER_CPU) {
         void* pointer = nullptr;
@@ -627,14 +739,8 @@ RawAllocation native_allocation(State& state, uint64_t capacity) {
         std::list<CacheEntry> evicted;
         {
             std::lock_guard lock(state.mutex);
-            if (state.cache.empty()) throw;
-            for (auto& entry : state.cache) {
-                if (entry.slab) entry.slab->in_idle_cache = false;
-            }
-            evicted.splice(evicted.end(), state.cache);
-            state.cached = 0;
-            state.cache_index.clear();
-            state.idle_slabs.clear();
+            state.clear_cache(evicted);
+            if (evicted.empty()) throw;
         }
         evicted.clear();
         return allocate_metal(capacity);
@@ -653,6 +759,8 @@ void register_native(State& state, const std::shared_ptr<Allocation>& allocation
     }
     state.allocations.insert_or_assign(allocation->key, Entry{allocation, allocation->generation});
     insert_live_metal(state, allocation->metal, allocation.get());
+    if ((allocation->owned || allocation->adopted) && allocation->metal && !allocation->arena_slab)
+        state.owned_hosts.insert_or_assign(reinterpret_cast<uintptr_t>(allocation->host), allocation.get());
 }
 
 void setup_allocation_fill(State& state, sm_context* context, Allocation& allocation, uint64_t offset,
@@ -701,8 +809,16 @@ BufferPtr allocate_reserved(sm_context* context, Reservation& reservation, uint6
     if (state.kind == SM_BUFFER_METAL) {
         // Reuse the most recently cached buffer of this capacity, or for >= 1 MiB
         // allocations fall back to a bounded over-fit cached buffer up to 1.5x.
-        std::lock_guard lock(state.mutex);
+        std::unique_lock lock(state.mutex);
+        const bool large = capacity >= spare_min_capacity;
         auto range = state.cache_index.equal_range(capacity);
+        if (large && range.first == range.second && state.demand.contains(capacity) && state.demand[capacity].preparing) {
+            // One is nearly ready: starting over would take longer than the rest of it.
+            state.spare_ready.wait_for(lock, std::chrono::milliseconds(200), [&] {
+                return state.cache_index.contains(capacity) || !state.demand[capacity].preparing;
+            });
+            range = state.cache_index.equal_range(capacity);
+        }
         if (range.first == range.second && capacity >= overfit_min_capacity) {
             const uint64_t max_overfit = capacity + (capacity >> 1);
             const auto lower = state.cache_index.lower_bound(capacity);
@@ -712,6 +828,7 @@ BufferPtr allocate_reserved(sm_context* context, Reservation& reservation, uint6
         if (range.first != range.second) {
             const auto entry = std::prev(range.second);
             const uint64_t matched = entry->first;
+            const bool spare = entry->second->spare;
             allocation->raw = std::move(entry->second->raw);
             allocation->capacity = matched;
             state.cache.erase(entry->second);
@@ -719,6 +836,16 @@ BufferPtr allocate_reserved(sm_context* context, Reservation& reservation, uint6
             state.cached -= matched;
             state.pending += matched;
             held.bytes = matched;
+            if (spare) {
+                --state.demand[matched].spares;
+                if (matched == capacity) prepare_spares(context->state, matched);
+            }
+        } else if (large) {
+            Demand& demand = state.demand[capacity];
+            const uint64_t now = steady_ns();
+            demand.misses = now - demand.last_miss_ns < 2'000'000'000 ? demand.misses + 1 : 1;
+            demand.last_miss_ns = now;
+            if (demand.misses >= 2) prepare_spares(context->state, capacity);
         }
     }
     const bool reused = held.bytes != 0;
@@ -971,9 +1098,13 @@ bool is_scratch_slice(const sm_buffer* buffer) {
     check_buffer(buffer);
     return buffer->allocation->arena_slab != nullptr;
 }
+bool binds_at_offset(const sm_buffer* buffer) {
+    check_buffer(buffer);
+    return buffer->allocation->owned || buffer->allocation->adopted;
+}
 
 BufferPtr wrap_immutable(sm_context* context, const void* bytes, uint64_t length, const void* owner_base,
-                         uint64_t owner_size, std::shared_ptr<void> producer) {
+                         uint64_t owner_size, std::shared_ptr<void> producer, bool adopt) {
     if (storage_kind(context) != SM_BUFFER_METAL || !bytes || !length || !owner_base || !producer)
         throw Error(SM_ENOTSUP, "no-copy import requires Metal and an immutable buffer owner");
     const auto page_size = sysconf(_SC_PAGESIZE);
@@ -997,6 +1128,11 @@ BufferPtr wrap_immutable(sm_context* context, const void* bytes, uint64_t length
     allocation->host = allocation->raw.host;
     allocation->metal = allocation->raw.metal;
     allocation->identity = {allocation.get(), export_retain, export_release};
+    if (adopt) {
+        allocation->adopted = true;
+        allocation->owned_logical_bytes = first - base + length;
+        map_for_gpu(allocation->metal);
+    }
     BufferPtr buffer(new sm_buffer(allocation, first - base, length));
     auto& state = *context->state;
     {
@@ -1009,6 +1145,34 @@ BufferPtr wrap_immutable(sm_context* context, const void* bytes, uint64_t length
         allocation->charged = true;
     }
     return buffer;
+}
+BufferPtr adopt_host(sm_context* context, const void* data, uint64_t bytes) {
+    check_context(context);
+    // What lies between the array's end and the page's belongs to its block too.
+    const uint64_t block = data ? malloc_size(data) : 0;
+    if (!bytes || block < bytes) throw Error(SM_ENOTSUP, "only whole malloc blocks can be adopted");
+    return wrap_immutable(context, data, bytes, data, block, std::make_shared<char>(), true);
+}
+
+BufferPtr find_owned(sm_context* context, const void* data, uint64_t bytes) {
+    check_context(context);
+    const auto first = reinterpret_cast<uintptr_t>(data);
+    if (!data || !bytes || first % 16) return {};
+    auto& state = *context->state;
+    std::shared_ptr<Allocation> found;
+    uint64_t offset = 0;
+    {
+        std::lock_guard lock(state.mutex);
+        auto it = state.owned_hosts.upper_bound(first);
+        if (it == state.owned_hosts.begin()) return {};
+        const Allocation& candidate = *(--it)->second;
+        offset = first - it->first;
+        if (offset > candidate.owned_logical_bytes || candidate.owned_logical_bytes - offset < bytes) return {};
+        auto entry = state.allocations.find(candidate.key);
+        if (entry != state.allocations.end()) found = entry->second.allocation.lock();
+    }
+    if (!found || !found->host_ready.load(std::memory_order_acquire)) return {};
+    return BufferPtr(new sm_buffer(std::move(found), offset, bytes));
 }
 ReadView read(const sm_buffer* buffer, sm_context* expected) {
     check_buffer_context(buffer, expected);
@@ -1434,24 +1598,9 @@ sm_status sm_context_set_cache_limit(sm_context* context, uint64_t bytes) {
         {
             std::lock_guard lock(state.mutex);
             state.explicit_cache_limit = true;
+            if (bytes < state.cache_limit) ++state.spare_generation;
             state.cache_limit = bytes;
-            while (state.cached > bytes && !state.cache.empty()) {
-                const uint64_t cap = state.cache.front().capacity();
-                if (state.cache.front().slab) {
-                    state.cache.front().slab->in_idle_cache = false;
-                    auto it = std::find(state.idle_slabs.begin(), state.idle_slabs.end(), state.cache.front().slab);
-                    if (it != state.idle_slabs.end()) state.idle_slabs.erase(it);
-                } else {
-                    const auto range = state.cache_index.equal_range(cap);
-                    for (auto entry = range.first; entry != range.second; ++entry)
-                        if (entry->second == state.cache.begin()) {
-                            state.cache_index.erase(entry);
-                            break;
-                        }
-                }
-                evicted.splice(evicted.end(), state.cache, state.cache.begin());
-                state.cached -= cap;
-            }
+            while (state.cached > bytes) state.evict_oldest(&evicted);
         }
     });
 }
@@ -1460,13 +1609,7 @@ sm_status sm_context_trim(sm_context* context) {
         std::list<CacheEntry> evicted;
         {
             std::lock_guard lock(context->state->mutex);
-            for (auto& entry : context->state->cache) {
-                if (entry.slab) entry.slab->in_idle_cache = false;
-            }
-            evicted.splice(evicted.end(), context->state->cache);
-            context->state->cached = 0;
-            context->state->cache_index.clear();
-            context->state->idle_slabs.clear();
+            context->state->clear_cache(evicted);
         }
     });
 }
@@ -1539,6 +1682,12 @@ sm_status sm_buffer_slice(const sm_buffer* buffer, uint64_t offset, uint64_t len
         if (checked_add(offset, length) > buffer->size) throw Error(SM_EINVAL, "slice exceeds logical bounds");
         auto result = std::make_unique<sm_buffer>(buffer->allocation, checked_add(buffer->offset, offset), length);
         *out = result.release();
+    });
+}
+sm_status sm_buffer_adopt(sm_context* context, const void* data, uint64_t bytes, sm_buffer** out) {
+    return sm::detail::api(context, [&] {
+        if (!data || !bytes || !out) throw Error(SM_EINVAL, "invalid adoption arguments");
+        *out = sm::detail::adopt_host(context, data, bytes).release();
     });
 }
 sm_status sm_buffer_import(sm_context* context, const sm_buffer_view* source, sm_copy_policy policy, sm_import_result* out) {

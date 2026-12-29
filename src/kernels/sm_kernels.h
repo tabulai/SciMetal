@@ -45,7 +45,15 @@ struct SMSmokeParams {
     sm_u32 reserved;
 };
 
+// Gates and the completion flag of gpu::Rendezvous (rendezvous.metal). One
+// thread each. Bindings: sm_gate_wait 1 gate, 2 expired; sm_gate_signal 1 done.
+struct SMGateParams {
+    sm_u32 ticket;
+    sm_u32 spins;
+};
+
 #ifndef __METAL_VERSION__
+static_assert(sizeof(SMGateParams) == 8, "kernel parameter layouts changed: update sm_kernels.h and kernels together");
 static_assert(sizeof(SMSmokeParams) == 24, "kernel parameter layouts changed: update sm_kernels.h and kernels together");
 #endif
 

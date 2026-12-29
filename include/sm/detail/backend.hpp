@@ -30,12 +30,18 @@ struct RawAllocation {
 // Called only after checked capacity and budget reservation. Never called for
 // CPU storage. A disabled build returns SM_ENOTSUP without driver initialization.
 RawAllocation allocate_metal(uint64_t capacity);
+// The same with every page already present and mapped for CPU and GPU, which
+// otherwise costs the first user about 80 ms/GB. Takes as long; for a
+// background thread.
+RawAllocation allocate_ready_metal(uint64_t capacity);
 // Only for exclusively owned, unpublished Metal storage. Cache checkout calls
 // prepare after removing the raw allocation and releasing the cache mutex,
 // before any host initialization. Full capacity stays charged throughout.
 void prepare_cached_metal(RawAllocation&);
 void discard_cached_metal(RawAllocation&);
 // Wrap a verified, page-aligned span without transferring ownership of the pages.
+// Uses a few bytes of the MTLBuffer on the GPU, which maps all of it.
+void map_for_gpu(void* metal);
 RawAllocation wrap_metal_pages(const void* base, uint64_t capacity, std::shared_ptr<void> producer);
 // Shared-event synchronization and foreign Metal descriptor verification.
 bool metal_event_complete(void* event, uint64_t value) noexcept;

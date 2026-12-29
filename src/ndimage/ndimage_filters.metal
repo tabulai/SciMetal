@@ -40,6 +40,7 @@ static inline void sm_ndimage_store(device ulong* dst, uint index, float value) 
 template <typename Destination, uint SymmetryKind>
 static inline void sm_ndimage_correlate1d(constant SMNdimageCorrelateParams& p, device const float* src,
                                           Destination dst, constant float* all_weights, uint3 pos) {
+    pos.y += p.first_y;
     if (pos.x >= p.extent[0] || pos.y >= p.extent[1] || pos.z >= p.extent[2]) return;
     const uint index = (pos.z * p.extent[1] + pos.y) * p.extent[0] + pos.x;
     const int at = int(p.axis_in_y != 0u ? pos.y : pos.x);
@@ -314,6 +315,7 @@ static inline float sm_ndimage_minmax_step(float acc, float v) {
 template <typename Destination, bool IsMax>
 static inline void sm_ndimage_minmax1d_impl(constant SMNdimageMinMax1DParams& p, device const float* src,
                                             Destination dst, uint3 pos) {
+    pos.y += p.first_y;
     if (pos.x >= p.extent[0] || pos.y >= p.extent[1] || pos.z >= p.extent[2]) return;
     const uint index = (pos.z * p.extent[1] + pos.y) * p.extent[0] + pos.x;
     const int at = int(p.axis_in_y != 0u ? pos.y : pos.x);

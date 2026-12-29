@@ -61,6 +61,19 @@ class FftConvOptions(ctypes.Structure):
     ]
 
 
+class SosGrid(ctypes.Structure):
+    _fields_ = [("struct_size", ctypes.c_uint32), ("abi_version", ctypes.c_uint32), ("points", ctypes.c_uint64),
+                ("values", ctypes.c_void_p), ("step", ctypes.c_double), ("sample_rate", ctypes.c_double),
+                ("reserved", ctypes.c_uint64 * 2)]
+
+
+class SavgolPlan(ctypes.Structure):
+    _fields_ = [("struct_size", ctypes.c_uint32), ("abi_version", ctypes.c_uint32), ("window", ctypes.c_uint64),
+                ("weights", ctypes.c_void_p), ("left", ctypes.c_void_p), ("right", ctypes.c_void_p),
+                ("mode", ctypes.c_uint32), ("reserved0", ctypes.c_uint32), ("cval", ctypes.c_double),
+                ("reserved", ctypes.c_uint64 * 2)]
+
+
 _lock = threading.Lock()
 _declared = False
 
@@ -110,6 +123,18 @@ def library() -> ctypes.CDLL:
                 if hasattr(lib, "sm_signal_freqz_sos"):
                     lib.sm_signal_freqz_sos.argtypes = [
                         ctypes.c_void_p, ctypes.POINTER(_native.Array), ctypes.POINTER(_native.Array),
+                        ctypes.POINTER(_native.RouteOptions), ctypes.POINTER(_native.ArrayResult),
+                        ctypes.POINTER(_native.RouteInfo),
+                    ]
+                if hasattr(lib, "sm_signal_sos_sweep"):
+                    lib.sm_signal_sos_sweep.argtypes = [
+                        ctypes.c_void_p, ctypes.POINTER(_native.Array), ctypes.POINTER(SosGrid),
+                        ctypes.POINTER(_native.RouteOptions), ctypes.POINTER(_native.ArrayResult),
+                        ctypes.POINTER(_native.ArrayResult), ctypes.POINTER(_native.RouteInfo),
+                    ]
+                if hasattr(lib, "sm_signal_savgol_filter"):
+                    lib.sm_signal_savgol_filter.argtypes = [
+                        ctypes.c_void_p, ctypes.POINTER(_native.Array), ctypes.POINTER(SavgolPlan),
                         ctypes.POINTER(_native.RouteOptions), ctypes.POINTER(_native.ArrayResult),
                         ctypes.POINTER(_native.RouteInfo),
                     ]
@@ -237,3 +262,50 @@ def freqz_sos(sos: np.ndarray, phase: np.ndarray) -> np.ndarray:
     response = _native.to_numpy(result)
     _native.record_route("signal.freqz_sos", info)
     return response
+
+
+def savgol_filter(x: np.ndarray, axis: int, weights: np.ndarray, edges: tuple | None, mode: int,
+                  cval: float) -> np.ndarray:
+    """Filter along ``axis``, which only axes of extent 1 follow. ``edges`` holds the two maps of fitted ends."""
+    entry = getattr(library(), "sm_signal_savgol_filter", None)
+    if entry is None:
+        raise _native.NotAccelerated("the native library lacks the Savitzky-Golay filter")
+    source, held = _native.as_native(x if axis == x.ndim - 1 else x.reshape(x.shape[:axis + 1]))
+    left, right = edges or (None, None)
+    plan = SavgolPlan(struct_size=ctypes.sizeof(SavgolPlan), abi_version=SM_SIGNAL_ABI_VERSION, window=weights.size,
+                      weights=weights.ctypes.data, left=left.ctypes.data if edges else None,
+                      right=right.ctypes.data if edges else None, mode=mode, cval=cval)
+    opts, info, result = _native.route_options(), _native.new_route_info(), _native.ArrayResult()
+    try:
+        _native.check(entry(_native.context(), ctypes.byref(source), ctypes.byref(plan), ctypes.byref(opts),
+                            ctypes.byref(result), ctypes.byref(info)))
+    except (ValueError, MemoryError) as refusal:
+        raise _native.NotAccelerated(f"the native Savitzky-Golay filter refused the call: {refusal}") from None
+    del held
+    out = _native.to_numpy(result)
+    _native.record_route("signal.savgol_filter", info, input_dtype=x.dtype)
+    return out if axis == x.ndim - 1 else out.reshape(x.shape)
+
+
+def sos_sweep(sos: np.ndarray, points: int, values: np.ndarray | None, step: float, sample_rate: float, *,
+              execution: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Frequencies and response of a cascade; ``values`` is a contiguous grid of the dtype of ``sos`` or None."""
+    entry = getattr(library(), "sm_signal_sos_sweep", None)
+    if entry is None:
+        raise _native.NotAccelerated("the native library lacks the SOS sweep")
+    sections, held = _native.as_native(sos)
+    grid = SosGrid(struct_size=ctypes.sizeof(SosGrid), abi_version=SM_SIGNAL_ABI_VERSION, points=points,
+                   values=None if values is None else values.ctypes.data, step=step, sample_rate=sample_rate)
+    opts = _native.route_options()
+    if execution is not None:
+        opts.execution = execution
+    w, h, info = _native.ArrayResult(), _native.ArrayResult(), _native.new_route_info()
+    try:
+        _native.check(entry(_native.context(), ctypes.byref(sections), ctypes.byref(grid), ctypes.byref(opts),
+                            ctypes.byref(w), ctypes.byref(h), ctypes.byref(info)))
+    except (ValueError, MemoryError) as refusal:
+        raise _native.NotAccelerated(f"the native SOS sweep refused the call: {refusal}") from None
+    del held
+    frequencies, response = _native.to_numpy(w), _native.to_numpy(h)
+    _native.record_route("signal.freqz_sos", info)
+    return frequencies, response

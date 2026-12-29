@@ -1,4 +1,5 @@
 #pragma once
+#include "sm/detail/trace.hpp"
 #include "sm/detail/backend.hpp"
 #include <cstdint>
 #include <memory>
@@ -18,7 +19,9 @@ struct ReadView { const uint8_t* data; uint64_t size; };
 // `device_zero` and `device_unfilled` defer initialization to a GPU blit
 // command encoder when first consumed by a GPU batch (or materialize on CPU
 // if read/mutated on the host before any GPU batch claims them).
-enum class Fill { zero, unfilled, device_zero, device_unfilled };
+// `scratch` is `unfilled` without zeroed padding, for storage that never leaves
+// the library: reusing a larger cached buffer would otherwise clear its tail.
+enum class Fill { zero, unfilled, device_zero, device_unfilled, scratch };
 
 class Reservation {
 public:
@@ -33,7 +36,7 @@ public:
 private:
     Impl* impl_ = nullptr;
     friend BufferPtr allocate_reserved(sm_context*, Reservation&, uint64_t, Fill);
-    friend BufferPtr wrap_immutable(sm_context*, const void*, uint64_t, const void*, uint64_t, std::shared_ptr<void>);
+    friend BufferPtr wrap_immutable(sm_context*, const void*, uint64_t, const void*, uint64_t, std::shared_ptr<void>, bool);
 };
 
 uint64_t padded_capacity(uint64_t logical, sm_context* context = nullptr);
@@ -46,10 +49,19 @@ BufferPtr allocate_reserved(sm_context*, Reservation&, uint64_t logical, Fill = 
 // falls back to regular page-rounded allocation.
 BufferPtr allocate_scratch(sm_context*, uint64_t logical, Fill = Fill::device_zero);
 bool is_scratch_slice(const sm_buffer*);
+// Scratch slices and views from find_owned: kernels see their first byte, not the allocation's.
+bool binds_at_offset(const sm_buffer*);
 // Only entire VM pages within the producer's witnessed immutable allocation
 // may be exposed to Metal. The logical view can start at an interior byte.
 BufferPtr wrap_immutable(sm_context*, const void* bytes, uint64_t length, const void* owner_base,
-                         uint64_t owner_size, std::shared_ptr<void> producer);
+                         uint64_t owner_size, std::shared_ptr<void> producer, bool adopt = false);
+// A caller's malloc block as a buffer that find_owned finds (see sm_buffer_adopt).
+BufferPtr adopt_host(sm_context*, const void* data, uint64_t bytes);
+// The live owned or adopted Metal storage of this context that holds [data, data + bytes),
+// as a new reference to exactly that range, or null. A call whose input is an
+// earlier result, or a part of one, can then bind it in place. The range must
+// start on a 16-byte boundary.
+BufferPtr find_owned(sm_context*, const void* data, uint64_t bytes);
 ReadView read(const sm_buffer*, sm_context* expected = nullptr);
 // Validates buffer handle and optional context membership without waiting on
 // an in-flight GPU producer or materializing deferred device fills.
@@ -134,6 +146,7 @@ template<class Function> sm_status api(sm_context* context, Function&& function)
     try {
         check_context(context);
         std::forward<Function>(function)();
+        trace_mark("abi_done");
         set_error(context, SM_OK, "");
         return SM_OK;
     } catch (const Error& error) {

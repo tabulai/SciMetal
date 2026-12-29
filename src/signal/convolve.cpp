@@ -1,6 +1,7 @@
 // scipy.signal convolution and correlation: validation, routing, direct path
 // (reusing sm::detail::dense_correlate), OA/FFT planning, and choose_conv_method.
 #include "fft_conv.hpp"
+#include "fir_cpu.hpp"
 #include "signal_kernels.h"
 #include "core/dense_correlate.hpp"
 #include "core/dense_correlate_kernels.h"
@@ -247,6 +248,31 @@ bool gpu_available(sm_context* context) {
     (void)context;
     return false;
 #endif
+}
+
+// Expected times in ns of the engines for direct sums on an M1 Ultra. The GPU's
+// allow for tiled kernels, which take well under a picosecond per tap.
+double fir_time(uint64_t taps, bool wide) { // one axis, on all cores: fir_cpu.hpp
+    return 40e3 + static_cast<double>(taps) * (wide ? 0.0040 : 0.0020);
+}
+double dense_gpu_time(uint64_t taps, uint64_t outputs, bool wide) {
+    return (wide ? 550e3 : 450e3) + static_cast<double>(outputs) * (wide ? 0.075 : 0.04) + static_cast<double>(taps) * 0.00035;
+}
+// Whether the CPU sums one axis in the inputs' own precision in little more
+// time than the GPU takes in single precision.
+bool prefer_fir(uint64_t taps, uint64_t outputs, bool wide) {
+    return fir_time(taps, wide) <= (wide ? 1.5 : 1.0) * dense_gpu_time(taps, outputs, wide);
+}
+// More than one axis, on all cores: outputs near the ends of an axis cost a lot more.
+[[maybe_unused]] double dense_cpu_time(const array::Shape& s1, const array::Shape& s2, const array::Shape& out, bool wide, bool complex) {
+    double inner = 1.0;
+    for (uint32_t d = 0; d < out.ndim; ++d) {
+        const uint64_t n1 = s1.dims[d], n2 = s2.dims[d];
+        inner *= static_cast<double>(std::min(out.dims[d], (n1 > n2 ? n1 - n2 : n2 - n1) + 1));
+    }
+    const double taps = static_cast<double>(std::min(s1.elements, s2.elements)), outputs = static_cast<double>(out.elements);
+    const double per_inner = wide ? 0.0045 : 0.0025, per_outer = wide ? 0.05 : 0.04;
+    return 60e3 + taps * (inner * per_inner + (outputs - inner) * per_outer) * (complex ? 3.0 : 1.0);
 }
 
 uint32_t choose_conv_method_impl(sm_context* context, uint32_t out_dtype, const array::Shape& s1,
@@ -543,10 +569,10 @@ sm_status sm_signal_fftconvolve(sm_context* context, const sm_array* in1, const 
         const sig::FftConvPlan plan = sig::plan_fft_conv(
             s1, s2, out_dtype, options->mode, options->correlate != 0,
             allow_oa, allow_oa, options->axes, options->axis_count, limits);
-        uint32_t compute_dtype = array::single_of(out_dtype);
-        sm::detail::BufferPtr result = sig::run_fft_conv_gpu(context, *in1, *in2, plan, *route_options, compute_dtype);
+        uint32_t engine = SM_EXECUTION_GPU, compute_dtype = array::single_of(out_dtype);
+        sm::detail::BufferPtr result = sig::run_fft_conv(context, *in1, *in2, plan, *route_options, engine, compute_dtype);
         array::publish(out, std::move(result), out_dtype, plan.out_shape);
-        array::report(info, SM_EXECUTION_GPU, compute_dtype, "");
+        array::report(info, engine, compute_dtype, "");
 #else
         const sm::detail::fft::Limits limits{};
         const bool allow_oa = options->overlap_add != 0;
@@ -555,6 +581,21 @@ sm_status sm_signal_fftconvolve(sm_context* context, const sm_array* in1, const 
         throw Error(SM_ENOTSUP, "this build has no GPU engine and there is no native CPU FFT convolution");
 #endif
     });
+}
+
+// The dtype SciPy's 2-D filters compute in: NumPy's promotion of two real
+// dtypes, which must be a floating-point one. That includes a signed integer
+// with a uint64.
+static uint32_t fir_dtype(uint32_t dtype1, uint32_t dtype2) {
+    const bool wide = (array::is_signed_int(dtype1) && dtype2 == SM_UINT64) ||
+                      (dtype1 == SM_UINT64 && array::is_signed_int(dtype2));
+    if (!array::is_real(dtype1) || !array::is_real(dtype2) ||
+        !(wide || array::is_float(dtype1) || array::is_float(dtype2)))
+        throw Error(SM_ENOTSUP, "strict FIR requires real inputs and a floating-point result");
+    const auto fits_single = [](uint32_t dtype) {
+        return dtype == SM_FLOAT32 || (array::is_int_or_bool(dtype) && array::dtype_size(dtype) <= 2);
+    };
+    return fits_single(dtype1) && fits_single(dtype2) ? SM_FLOAT32 : SM_FLOAT64;
 }
 
 static sm_status signal_convolve(sm_context* context, const sm_array* in1, const sm_array* in2,
@@ -581,13 +622,13 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
         if (s1.elements == 0 || s2.elements == 0) throw Error(SM_ENOTSUP, "empty signal input");
 
         const uint32_t ndim = s1.ndim;
-        const uint32_t out_dtype = sig::promote_dtype(in1->dtype, in2->dtype);
+        const uint32_t out_dtype =
+            scipy_fir ? fir_dtype(in1->dtype, in2->dtype) : sig::promote_dtype(in1->dtype, in2->dtype);
         if (scipy_fir &&
-            (ndim != 2 || in1->dtype != in2->dtype || (out_dtype != SM_FLOAT32 && out_dtype != SM_FLOAT64) ||
-             options->center != SM_SIGNAL_CENTER_2D_CORR || options->method != SM_SIGNAL_METHOD_DIRECT ||
+            (ndim != 2 || options->center != SM_SIGNAL_CENTER_2D_CORR || options->method != SM_SIGNAL_METHOD_DIRECT ||
              route_options->precision != SM_PRECISION_STRICT ||
              route_options->execution == SM_EXECUTION_GPU)) {
-            throw Error(SM_ENOTSUP, "strict FIR requires direct CPU execution for same-dtype real 2-D inputs");
+            throw Error(SM_ENOTSUP, "strict FIR requires direct CPU execution for 2-D inputs");
         }
 
         if (options->boundary == SM_SIGNAL_BOUNDARY_FILL && !array::is_complex(out_dtype) &&
@@ -622,6 +663,35 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
             }
         }
 
+#if defined(SM_ENABLE_METAL)
+        // SM_SIGNAL_METHOD_AUTO leaves the engine open: where direct sums were
+        // chosen, a transform may still be faster. It has to be as exact as the
+        // sums would be, and finite: in a transform one NaN spreads everywhere.
+        if (options->method == SM_SIGNAL_METHOD_AUTO && method == SM_SIGNAL_METHOD_DIRECT && !has_custom_boundary &&
+            route_options->execution == SM_EXECUTION_AUTO && route_options->precision != SM_PRECISION_STRICT) {
+            const sig::FftConvPlan plan = sig::plan_fft_conv(
+                s1, s2, out_dtype, options->mode, options->correlate != 0,
+                /*allow_oa=*/true, /*force_oa=*/false, nullptr, 0, sm::detail::fft::device_limits(), options->center);
+            const bool wide = array::is_double(out_dtype), complex = array::is_complex(out_dtype);
+            const bool same = options->mode == SM_SIGNAL_SAME; // where in2 is the kernel even if it is larger
+            const uint64_t taps = sig::saturating_mul(plan.out_shape.elements, same ? s2.elements : std::min(s1.elements, s2.elements));
+            const bool on_gpu = router::decide(context, sig::direct_family, *route_options, out_dtype, taps).engine == SM_EXECUTION_GPU;
+            const bool fir = ndim == 1 && !complex && in1->dtype == in2->dtype && !(same && s1.elements < s2.elements);
+            double limit = on_gpu ? sig::dense_gpu_time(taps, plan.out_shape.elements, wide)
+                                  : sig::dense_cpu_time(s1, s2, plan.out_shape, wide, complex) / 1.15;
+            if (fir) limit = on_gpu ? std::min(limit, sig::fir_time(taps, wide)) : sig::fir_time(taps, wide) / 1.15;
+            uint32_t engine = 0, compute_dtype = 0;
+            sm::detail::BufferPtr result = sig::run_fft_conv_within(
+                context, *in1, *in2, plan, limit, wide && !on_gpu, engine, compute_dtype);
+            if (result) {
+                array::publish(out, std::move(result), out_dtype, plan.out_shape);
+                array::report(info, engine, compute_dtype, "");
+                if (info) info->reserved[0] = SM_SIGNAL_ROUTE_FFT;
+                return;
+            }
+        }
+#endif
+
         if (method == SM_SIGNAL_METHOD_FFT) {
 #if defined(SM_ENABLE_METAL)
             const sm::detail::fft::Limits limits = sm::detail::fft::device_limits();
@@ -632,10 +702,10 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
             if (plan.axis_count == 0) {
                 throw Error(SM_ENOTSUP, "no axes to transform with FFT; SciPy is used");
             }
-            uint32_t compute_dtype = array::single_of(out_dtype);
+            uint32_t engine = SM_EXECUTION_GPU, compute_dtype = array::single_of(out_dtype);
             uint32_t nf_flags = 0;
-            sm::detail::BufferPtr result = sig::run_fft_conv_gpu(
-                context, *in1, *in2, plan, *route_options, compute_dtype, &nf_flags);
+            sm::detail::BufferPtr result = sig::run_fft_conv(
+                context, *in1, *in2, plan, *route_options, engine, compute_dtype, &nf_flags);
             if (nf_flags != 0 && plan.use_oa) {
                 // SciPy convolve/correlate(..., method='auto') routes to single-FFT,
                 // propagating NaN/Inf across the full output rather than isolating to an OA block.
@@ -644,12 +714,12 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
                     s1, s2, out_dtype, options->mode, options->correlate != 0,
                     /*allow_oa=*/false, /*force_oa=*/false, nullptr, 0, limits, options->center);
                 nf_flags = 0;
-                result = sig::run_fft_conv_gpu(
-                    context, *in1, *in2, plan, *route_options, compute_dtype, &nf_flags);
+                result = sig::run_fft_conv(
+                    context, *in1, *in2, plan, *route_options, engine, compute_dtype, &nf_flags);
             }
             const bool out_nonfinite = (nf_flags & 4u) != 0;
             array::publish(out, std::move(result), out_dtype, plan.out_shape);
-            array::report(info, SM_EXECUTION_GPU, compute_dtype, "");
+            array::report(info, engine, compute_dtype, "");
             if (info) {
                 info->reserved[0] = SM_SIGNAL_ROUTE_FFT | (out_nonfinite ? SM_SIGNAL_ROUTE_NONFINITE : 0ull);
             }
@@ -734,6 +804,39 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
         std::vector<uint8_t> weight_buf;
         sig::copy_kernel_weights(k_arr, k_sh, options->correlate != 0, weight_buf);
         spec.weights = weight_buf.data();
+
+        // One axis, one real dtype, only samples that exist: an engine of its own.
+        const bool fir_applies = ndim == 1 && (out_dtype == SM_FLOAT32 || out_dtype == SM_FLOAT64) &&
+                                 in_arr.dtype == out_dtype && k_arr.dtype == out_dtype && !has_custom_boundary &&
+                                 (spec.omit_oob || options->mode == SM_SIGNAL_VALID);
+        const auto run_fir = [&] {
+            const sig::Fir fir{static_cast<int64_t>(in_sh.dims[0]), static_cast<int64_t>(k_sh.dims[0]), spec.start[0],
+                               static_cast<int64_t>(out_shape.dims[0])};
+            sm::detail::BufferPtr result = array::allocate(context, out_shape.elements * array::dtype_size(out_dtype));
+            void* target = sm::detail::mutable_data(result.get());
+            if (out_dtype == SM_FLOAT32) {
+                sig::run_fir(fir, static_cast<const float*>(in_arr.data), reinterpret_cast<const float*>(weight_buf.data()),
+                             static_cast<float*>(target));
+            } else {
+                sig::run_fir(fir, static_cast<const double*>(in_arr.data), reinterpret_cast<const double*>(weight_buf.data()),
+                             static_cast<double*>(target));
+            }
+            return result;
+        };
+        if (fir_applies) {
+            const uint64_t work = sig::saturating_mul(out_shape.elements, k_sh.elements);
+            const router::Decision usual = router::decide(context, sig::direct_family, *route_options, out_dtype, work);
+            const bool faster = route_options->execution == SM_EXECUTION_AUTO && route_options->precision != SM_PRECISION_STRICT &&
+                                sig::prefer_fir(work, out_shape.elements, out_dtype == SM_FLOAT64);
+            if (usual.engine == SM_EXECUTION_CPU || faster) {
+                sm::detail::BufferPtr result = run_fir();
+                if (rev_conj_out) sig::reverse_conj_cpu(sm::detail::mutable_data(result.get()), out_shape.elements, out_dtype, true);
+                array::publish(out, std::move(result), out_dtype, out_shape);
+                array::report(info, SM_EXECUTION_CPU, out_dtype,
+                              usual.engine == SM_EXECUTION_CPU ? "" : "one real axis: the CPU filter is faster than the GPU");
+                return;
+            }
+        }
         const dense::TapTable taps = dense::build_taps(spec);
         // If complex output with real input, GPU path converts real input -> complex64;
         // CPU path also needs complex input if fillvalue has non-zero imaginary part.
@@ -779,6 +882,8 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
         const uint64_t work = sig::saturating_mul(out_shape.elements, std::max<uint64_t>(1, taps.taps.size()));
         const router::Decision decision = router::decide(context, sig::direct_family, route, out_dtype, work);
 
+        const auto run_dense_cpu = [&] { return fir_applies ? run_fir() : dense::run_cpu(context, spec, taps, cpu_in_arr.data); };
+
         sm::detail::BufferPtr result;
         uint32_t engine = decision.engine;
         const bool cpu_uses_f32 = (spec.in_dtype == SM_FLOAT32 || spec.in_dtype == SM_COMPLEX64) &&
@@ -803,7 +908,7 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
                 reason = "signal direct convolution with non-finite kernel omits out-of-bounds taps; re-routed to CPU";
                 if (!allow_fallback) throw Error(SM_ENOTSUP, reason);
                 engine = SM_EXECUTION_CPU;
-                result = dense::run_cpu(context, spec, taps, cpu_in_arr.data);
+                result = run_dense_cpu();
                 if (rev_conj_out) sig::reverse_conj_cpu(sm::detail::mutable_data(result.get()), out_shape.elements, out_dtype, true);
             } else {
             // Check mixed-dtype (float32 input * float64 kernel) overflow before GPU dispatch.
@@ -852,7 +957,7 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
             if (mixed_overflow) {
                 if (!allow_fallback) throw Error(SM_ENOTSUP, reason);
                 engine = SM_EXECUTION_CPU;
-                result = dense::run_cpu(context, spec, taps, cpu_in_arr.data);
+                result = run_dense_cpu();
                 if (rev_conj_out) sig::reverse_conj_cpu(sm::detail::mutable_data(result.get()), out_shape.elements, out_dtype, true);
             } else if (!real_in_complex_out && !rev_conj_out) {
                 result = dense::run_gpu(context, spec, taps, in_arr, allow_fallback, reason);
@@ -860,7 +965,7 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
                     compute_dtype = array::single_of(out_dtype);
                 } else {
                     engine = SM_EXECUTION_CPU;
-                    result = dense::run_cpu(context, spec, taps, cpu_in_arr.data);
+                    result = run_dense_cpu();
                 }
             } else {
                 // Handle real-input+complex-kernel or swapped-correlate rev+conj in one gpu::Batch.
@@ -925,7 +1030,7 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
                     if (!allow_fallback) throw Error(SM_ENOTSUP, reason);
                     single_in.reset();
                     engine = SM_EXECUTION_CPU;
-                    result = dense::run_cpu(context, spec, taps, cpu_in_arr.data);
+                    result = run_dense_cpu();
                     if (rev_conj_out)
                         sig::reverse_conj_cpu(sm::detail::mutable_data(result.get()), out_shape.elements, out_dtype, true);
                 } else {
@@ -965,7 +1070,7 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
             throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
 #endif
         } else {
-            result = dense::run_cpu(context, spec, taps, cpu_in_arr.data);
+            result = run_dense_cpu();
             if (rev_conj_out) {
                 sig::reverse_conj_cpu(sm::detail::mutable_data(result.get()), out_shape.elements, out_dtype, true);
             }

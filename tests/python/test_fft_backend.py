@@ -42,6 +42,39 @@ def tallies():
     return {name: tuple(counters[f"fft.{name}"]) for name in NAMES}
 
 
+@pytest.mark.parametrize("backend", [False, True])
+@pytest.mark.parametrize("shape,axes", [((256, 256), None), ((512, 256), None), (None, (1,)), ((512,), (0,))])
+def test_single_use_fft_arguments_reach_scipy(backend, shape, axes):
+    x = np.ones((256, 256), dtype=np.complex128)
+    expected = scipy.fft.fftn(x, s=shape, axes=axes)
+    options = dict(s=iter(shape) if shape else None, axes=iter(axes) if axes else None)
+    with scimetal.precision("strict"), scipy.fft.set_backend(mfft.backend):
+        result = (scipy.fft if backend else mfft).fftn(x, **options)
+    np.testing.assert_array_equal(result, expected, strict=True)
+    assert not np.shares_memory(result, x)
+
+
+@pytest.mark.parametrize("backend", [False, True])
+@pytest.mark.parametrize("options", [dict(n=-1), dict(n=(257,)), dict(axis=(1,)), dict(axis=None)])
+def test_1d_validation_before_strict_fft_passes(backend, options):
+    # These row counts make the exact engine split the transform into passes.
+    x = np.ones((257, 257), dtype=np.complex128)
+    with pytest.raises((TypeError, ValueError)) as error:
+        scipy.fft.fft(x, **options)
+    with scimetal.precision("strict"), scipy.fft.set_backend(mfft.backend):
+        with pytest.raises(type(error.value)):
+            (scipy.fft if backend else mfft).fft(x, **options)
+
+
+def test_strict_fft_normalization_preserves_numpy_error_mode():
+    x = np.full((257, 257), 5e-324, dtype=np.complex128)
+    with scimetal.precision("strict"), np.errstate(under="raise"):
+        expected = scipy.fft.fft(x, norm="ortho")
+        actual = mfft.fft(x, norm="ortho")
+        assert np.geterr()["under"] == "raise"
+    np.testing.assert_array_equal(actual, expected, strict=True)
+
+
 def test_registered_backend_runs_scipy_fft_natively(registered):
     x, r = arrays()
     for name in NAMES:
@@ -108,7 +141,7 @@ def test_declined_calls_continue_to_scipy(registered):
         mfft.register()
         result = scipy.fft.fft(batch)
         route = scimetal.last_route()
-        assert route.engine == "scipy" and "strict" in route.reason and "workers=" not in route.reason
+        assert route.engine == "scipy" and "strict" in route.reason
         assert result.tobytes() == exact_batch.tobytes()
     with scimetal.device("cpu"):
         result = scipy.fft.fft(batch)

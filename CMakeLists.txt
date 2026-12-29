@@ -24,13 +24,14 @@ set(SM_METAL_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/metal-cpp"
 # the public C ABI (`sm_*`) while internal C++ unit tests can link against
 # `mscore_test` to exercise `sm::detail::*` directly.
 add_library(mscore_obj OBJECT
-  src/runtime/storage.cpp src/core/array.cpp src/core/router.cpp src/core/dense_correlate.cpp)
+  src/runtime/storage.cpp src/core/array.cpp src/core/router.cpp src/core/dense_correlate.cpp
+  src/core/dense_correlate_blocks.cpp src/core/cpu_tiles.cpp src/core/lane_memory.cpp)
 set_target_properties(mscore_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(mscore_obj PUBLIC include)
 target_include_directories(mscore_obj PRIVATE src)
 target_compile_options(mscore_obj PRIVATE -Wall -Wextra -Wpedantic)
 # The CPU FIR kernel reproduces an explicit sequence of rounded operations.
-set_property(SOURCE src/core/dense_correlate.cpp APPEND PROPERTY COMPILE_OPTIONS
+set_property(SOURCE src/core/dense_correlate.cpp src/core/dense_correlate_blocks.cpp APPEND PROPERTY COMPILE_OPTIONS
     -fno-fast-math -ffp-contract=off)
 if(APPLE)
   # New LAPACK/CBLAS interface (macOS 13.3+).
@@ -48,7 +49,11 @@ set(SM_FAMILIES "ndimage;fft;signal;special;linalg;sparse" CACHE STRING
   "Numerical families to build (a subset isolates one family while others are in flux)")
 set(SM_FAMILY_SOURCES)
 set(SM_FAMILY_GPU_SOURCES)
-set(SM_METAL_SOURCES src/kernels/smoke.metal src/core/dense_correlate.metal)
+set(SM_METAL_SOURCES src/kernels/smoke.metal src/kernels/rendezvous.metal src/core/dense_correlate.metal
+  src/core/dense_tile.metal src/core/device_io.metal)
+# Kernels that share memory with the CPU while they run need Metal 3.2's
+# coherent(system); the rest stay at 3.1. Both run on macOS 15.
+set(SM_METAL_32_SOURCES src/kernels/rendezvous.metal)
 set(SM_METAL_INCLUDE_DIRS src/kernels src/core)
 foreach(_family IN LISTS SM_FAMILIES)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/${_family}/sources.cmake)
@@ -87,9 +92,13 @@ if(SM_ENABLE_METAL)
     string(REGEX REPLACE "\\.metal$" "" _stem "${_source}")
     string(REPLACE "/" "_" _stem "${_stem}")
     set(_air ${CMAKE_CURRENT_BINARY_DIR}/kernels/${_stem}.air)
+    set(_metal_std metal3.1)
+    if(_source IN_LIST SM_METAL_32_SOURCES)
+      set(_metal_std metal3.2)
+    endif()
     add_custom_command(OUTPUT ${_air}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/kernels
-      COMMAND ${XCRUN} -sdk macosx metal -std=metal3.1 -O2
+      COMMAND ${XCRUN} -sdk macosx metal -std=${_metal_std} -O2
               -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}
               -fno-fast-math -ffp-contract=off -Wall -Wextra
               ${_sm_metal_includes}
@@ -112,8 +121,9 @@ if(SM_ENABLE_METAL)
     DEPENDS ${SM_METALLIB} cmake/EmbedMetallib.cmake
     COMMENT "Embedding scimetal.metallib"
     VERBATIM)
-  target_sources(mscore_obj PRIVATE src/runtime/metal_storage.cpp src/runtime/metal_compute.cpp
-    src/core/dense_correlate_gpu.cpp ${SM_FAMILY_GPU_SOURCES} ${SM_METALLIB_C})
+  target_sources(mscore_obj PRIVATE src/runtime/metal_storage.cpp src/runtime/metal_compute.cpp src/runtime/rendezvous.cpp
+    src/core/dense_correlate_gpu.cpp src/core/dense_tile_gpu.cpp src/core/device_io.cpp
+    ${SM_FAMILY_GPU_SOURCES} ${SM_METALLIB_C})
   # Third-party headers: their pedantic warnings are not ours.
   target_include_directories(mscore_obj SYSTEM PRIVATE "${SM_METAL_CPP_DIR}")
   target_compile_options(mscore_obj PRIVATE -fblocks)
@@ -180,6 +190,10 @@ add_executable(sm_pipeline_cache_test tests/native/pipeline_cache_test.cpp)
 target_include_directories(sm_pipeline_cache_test PRIVATE src/runtime)
 target_link_libraries(sm_pipeline_cache_test PRIVATE Threads::Threads)
 add_test(NAME pipeline_cache COMMAND sm_pipeline_cache_test)
+add_executable(sm_lane_pool_test tests/native/lane_pool_test.cpp)
+target_include_directories(sm_lane_pool_test PRIVATE include)
+target_link_libraries(sm_lane_pool_test PRIVATE Threads::Threads)
+add_test(NAME lane_pool COMMAND sm_lane_pool_test)
 foreach(name IN ITEMS storage metal_storage buffer_cache)
   add_executable(sm_${name}_test tests/native/${name}_test.cpp)
   target_link_libraries(sm_${name}_test PRIVATE mscore_test Threads::Threads)
@@ -190,6 +204,10 @@ add_executable(sm_array_test tests/native/array_test.cpp)
 target_include_directories(sm_array_test PRIVATE src)
 target_link_libraries(sm_array_test PRIVATE mscore_test Threads::Threads)
 add_test(NAME array COMMAND sm_array_test)
+add_executable(sm_cpu_tiles_test tests/native/cpu_tiles_test.cpp)
+target_include_directories(sm_cpu_tiles_test PRIVATE src)
+target_link_libraries(sm_cpu_tiles_test PRIVATE mscore_test Threads::Threads)
+add_test(NAME cpu_tiles COMMAND sm_cpu_tiles_test)
 if(SM_ENABLE_METAL)
   add_test(NAME shared_metal_storage COMMAND sm_metal_storage_test)
   add_test(NAME buffer_cache_shared_storage COMMAND sm_buffer_cache_test --metal)

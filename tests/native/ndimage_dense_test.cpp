@@ -1263,6 +1263,7 @@ int main() {
     options.memory_limit_bytes = uint64_t{2} << 30;
     CHECK(sm_context_create(&options, &ctx) == SM_OK);
 
+    setenv("SCIMETAL_SUMS", "single", 1); // AUTO shall reach single precision wherever it may (core/router.hpp)
     test_shared_dense_correlate_primitive();
     test_dense_filter_api_and_rank1_cval();
     test_composite_filter();

@@ -2,6 +2,8 @@
 // Single precision on GPU, one command buffer per call, direct float64 widening on store.
 #include "morphology.hpp"
 #include "morphology_kernels.h"
+#include "core/device_io.hpp"
+#include "tile_network_gpu.hpp"
 #include "runtime/metal_compute.hpp"
 
 #include <algorithm>
@@ -110,8 +112,28 @@ gpu::Grid grid_for_nd(const array::Shape& shape) {
 
 } // namespace
 
+namespace {
+bool network_ready(const auto& plan, uint32_t rank, std::chrono::microseconds patience) {
+    float cval = 0.0f;
+    double magnitude = 0.0;
+    std::string reason;
+    if (plan.mode == SM_NDIMAGE_CONSTANT && !effective_cval_f32(plan.in_dtype, plan.cval, cval, magnitude, reason)) return false;
+    return gpu_network_ready(NetworkFilter{plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, rank, plan.mode, cval}, patience);
+}
+} // namespace
+
+static constexpr const char* nonfinite_reason = "NaNs or infinities in the array; re-routed to CPU";
+
+bool gpu_network_ready(const DenseMinMaxPlan& plan, std::chrono::microseconds patience) {
+    return network_ready(plan, plan.is_max ? static_cast<uint32_t>(plan.taps.taps.size()) - 1u : 0u, patience);
+}
+bool gpu_network_ready(const RankPlan& plan, std::chrono::microseconds patience) {
+    return network_ready(plan, plan.rank, patience);
+}
+
 BufferPtr run_gpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan, const sm_array& input,
-                               bool allow_cpu_fallback, std::string& overflow_reason) {
+                               const GpuMorphOptions& options, std::string& overflow_reason) {
+    const bool allow_cpu_fallback = options.allow_cpu_fallback;
     float cval_f32 = 0.0f;
     double cval_abs = 0.0;
     if (plan.mode == SM_NDIMAGE_CONSTANT) {
@@ -126,34 +148,40 @@ BufferPtr run_gpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan,
         return BufferPtr{};
     }
 
-    array::ConvertReport report;
-    BufferPtr single_in = array::load_single(context, input, plan.shape, &report, /*raw_bool=*/true);
-    if (const char* err = report.filter_input_range_error()) {
-        if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, err);
-        overflow_reason = err;
+    GpuOperationScope operation(context, true);
+    const uint32_t rank = plan.is_max ? static_cast<uint32_t>(plan.taps.taps.size()) - 1u : 0u;
+    bool refused = false;
+    if (BufferPtr output = run_gpu_network(
+            context, {plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, rank, plan.mode, cval_f32, options.loose}, input, &refused)) {
+        operation.complete();
+        return output;
+    }
+    if (refused && options.finite_only) {
+        overflow_reason = nonfinite_reason;
         return BufferPtr{};
     }
-    const double peak = std::max(report.max_finite, cval_abs);
-    if (plan.taps.has_structure) {
+
+    gpu::doorbell();
+    const gpu::Input single_in(context, input, plan.shape, /*raw_bool=*/true);
+    const auto check_values = [&](const array::ConvertReport& report) -> std::string {
+        if (const char* err = report.filter_input_range_error()) return err;
+        if (options.finite_only && report.has_nonfinite) return nonfinite_reason;
+        if (!plan.taps.has_structure) return {};
+        const double peak = std::max(report.max_finite, cval_abs);
         if (array::is_int_or_bool(plan.in_dtype)) {
             if (!integer_nonflat_safe(plan.in_dtype, peak, plan.taps.structure_max_abs,
-                                      plan.taps.structure_non_integral)) {
-                overflow_reason = "non-flat integer morphology structure may wrap or truncate; re-routed to CPU";
-                if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, overflow_reason);
-                return BufferPtr{};
-            }
+                                      plan.taps.structure_non_integral))
+                return "non-flat integer morphology structure may wrap or truncate; re-routed to CPU";
         } else if (peak + plan.taps.structure_max_abs >= float32_overflow_threshold) {
-            overflow_reason = "non-flat morphology sum exceeds single-precision range; re-routed to CPU";
-            if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, overflow_reason);
-            return BufferPtr{};
+            return "non-flat morphology sum exceeds single-precision range; re-routed to CPU";
         }
-    }
+        return {};
+    };
 
     const uint64_t elements = plan.shape.elements;
     const bool direct_f64 = plan.out_dtype == SM_FLOAT64;
     const bool needs_post_cast = array::is_int_or_bool(plan.out_dtype);
 
-    GpuOperationScope operation(context, true);
     BufferPtr tap_buf = upload_taps(context, plan.taps);
     const uint64_t gpu_out_bytes = direct_f64 ? elements * sizeof(double) : elements * sizeof(float);
     BufferPtr out_buf = array::allocate(context, gpu_out_bytes);
@@ -183,25 +211,27 @@ BufferPtr run_gpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan,
     };
     const char* kernel = kKernels[direct_f64 ? 1 : 0][plan.is_max ? 1 : 0][plan.taps.has_structure ? 1 : 0];
 
+    BufferPtr typed_out;
     gpu::Batch batch(context);
+    single_in.encode(batch);
     batch.dispatch(kernel, params,
                    {gpu::bind(single_in.get(), context), gpu::bind(out_buf.get(), context),
                     gpu::bind(tap_buf.get(), context)},
                    grid_for_nd(plan.shape));
-    batch.commit_and_wait();
-    operation.complete();
-
-    if (needs_post_cast) {
-        BufferPtr typed_out = array::allocate(context, elements * array::dtype_size(plan.out_dtype));
-        array::ndimage_cast_from_float(reinterpret_cast<const float*>(read(out_buf.get(), context).data),
-                                       plan.out_dtype, mutable_data(typed_out.get()), elements, /*dense_safe=*/true);
-        return typed_out;
+    if (needs_post_cast)
+        typed_out = gpu::encode_store(context, batch, out_buf.get(), plan.out_dtype, elements, /*dense_safe=*/true);
+    overflow_reason = single_in.run(batch, check_values);
+    if (!overflow_reason.empty()) {
+        if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, overflow_reason);
+        return BufferPtr{};
     }
-    return out_buf;
+    operation.complete();
+    return needs_post_cast ? std::move(typed_out) : std::move(out_buf);
 }
 
 BufferPtr run_gpu_rank(sm_context* context, const RankPlan& plan, const sm_array& input,
-                       bool allow_cpu_fallback, std::string& overflow_reason) {
+                       const GpuMorphOptions& options, std::string& overflow_reason) {
+    const bool allow_cpu_fallback = options.allow_cpu_fallback;
     float cval_f32 = 0.0f;
     double cval_abs = 0.0;
     if (plan.mode == SM_NDIMAGE_CONSTANT) {
@@ -211,36 +241,43 @@ BufferPtr run_gpu_rank(sm_context* context, const RankPlan& plan, const sm_array
         }
     }
 
-    array::ConvertReport report;
-    BufferPtr single_in = array::load_single(context, input, plan.shape, &report, /*raw_bool=*/true);
-    if (const char* err = report.filter_input_range_error()) {
-        if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, err);
-        overflow_reason = err;
-        return BufferPtr{};
+    GpuOperationScope operation(context, true);
+    if (options.network_only || !prefers_median_kernel(plan)) {
+        const NetworkFilter filter{plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, plan.rank, plan.mode, cval_f32,
+                                   options.loose, /*specials=*/options.finite_only};
+        if (BufferPtr output = run_gpu_network(context, filter, input)) {
+            operation.complete();
+            return output;
+        }
+        if (options.network_only) return BufferPtr{};
     }
+
+    gpu::doorbell();
+    const gpu::Input single_in(context, input, plan.shape, /*raw_bool=*/true);
+    const auto check_values = [&](const array::ConvertReport& report) -> std::string {
+        const char* err = report.filter_input_range_error();
+        return err ? err : options.finite_only && report.has_nonfinite ? nonfinite_reason : "";
+    };
 
     const uint64_t elements = plan.shape.elements;
     const bool direct_f64 = plan.out_dtype == SM_FLOAT64;
     const bool needs_post_cast = array::is_int_or_bool(plan.out_dtype);
 
-    GpuOperationScope operation(context, true);
     const uint64_t gpu_out_bytes = direct_f64 ? elements * sizeof(double) : elements * sizeof(float);
     BufferPtr out_buf = array::allocate(context, gpu_out_bytes);
 
     // Check dedicated tiled register-only 2-D median fast paths (3x3, 5x5, 7x7).
     const char* fast_median_kernel = nullptr;
-    if (plan.shape.ndim == 2 && plan.all_true_footprint) {
-        if (plan.fshape[0] == 3 && plan.fshape[1] == 3 && plan.rank == 4) {
-            fast_median_kernel = direct_f64 ? "sm_ndimage_median_3x3_f64" : "sm_ndimage_median_3x3_f32";
-        } else if (plan.fshape[0] == 5 && plan.fshape[1] == 5 && plan.rank == 12) {
-            fast_median_kernel = direct_f64 ? "sm_ndimage_median_5x5_f64" : "sm_ndimage_median_5x5_f32";
-        } else if (plan.fshape[0] == 7 && plan.fshape[1] == 7 && plan.rank == 24) {
-            fast_median_kernel = direct_f64 ? "sm_ndimage_median_7x7_f64" : "sm_ndimage_median_7x7_f32";
-        }
+    switch (gpu_median_side(plan)) {
+    case 3: fast_median_kernel = direct_f64 ? "sm_ndimage_median_3x3_f64" : "sm_ndimage_median_3x3_f32"; break;
+    case 5: fast_median_kernel = direct_f64 ? "sm_ndimage_median_5x5_f64" : "sm_ndimage_median_5x5_f32"; break;
+    case 7: fast_median_kernel = direct_f64 ? "sm_ndimage_median_7x7_f64" : "sm_ndimage_median_7x7_f32"; break;
+    default: break;
     }
 
+    BufferPtr tap_buf, typed_out;
     gpu::Batch batch(context);
-    BufferPtr tap_buf;
+    single_in.encode(batch);
     if (fast_median_kernel) {
         SMNdimageMedian2DParams params{};
         params.height = static_cast<sm_u32>(plan.shape.dims[0]);
@@ -281,16 +318,15 @@ BufferPtr run_gpu_rank(sm_context* context, const RankPlan& plan, const sm_array
                         gpu::bind(tap_buf.get(), context)},
                        grid_for_nd(plan.shape));
     }
-    batch.commit_and_wait();
-    operation.complete();
-
-    if (needs_post_cast) {
-        BufferPtr typed_out = array::allocate(context, elements * array::dtype_size(plan.out_dtype));
-        array::ndimage_cast_from_float(reinterpret_cast<const float*>(read(out_buf.get(), context).data),
-                                       plan.out_dtype, mutable_data(typed_out.get()), elements, /*dense_safe=*/true);
-        return typed_out;
+    if (needs_post_cast)
+        typed_out = gpu::encode_store(context, batch, out_buf.get(), plan.out_dtype, elements, /*dense_safe=*/true);
+    overflow_reason = single_in.run(batch, check_values);
+    if (!overflow_reason.empty()) {
+        if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, overflow_reason);
+        return BufferPtr{};
     }
-    return out_buf;
+    operation.complete();
+    return needs_post_cast ? std::move(typed_out) : std::move(out_buf);
 }
 
 } // namespace sm::detail::ndimage

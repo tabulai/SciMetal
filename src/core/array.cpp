@@ -1,8 +1,14 @@
+#if defined(SM_ENABLE_METAL)
+#include "../runtime/metal_compute.hpp"
+#endif
 #include "array.hpp"
 #include "sm/detail/parallel.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #if defined(__ARM_NEON)
@@ -86,6 +92,69 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
         stats.max_magnitude = max_fin;
         stats.inexact_int = inexact;
     }
+}
+
+#if defined(__ARM_NEON)
+// The loops below for input without infinities, at half their arithmetic: that
+// is what bounds loading while few enough lanes share the memory. Copies (or
+// narrows) and finds the largest magnitude, which NaNs do not count towards;
+// false if that is infinite. |v - 0| is |v|, and turns a signaling NaN, which
+// would wipe out the peak, into a quiet one.
+inline void load_block(const float* in, float* out, float32x4_t& peak, float32x4_t& with_nan) {
+    const float32x4x2_t v = vld1q_f32_x2(in);
+    vst1q_f32_x2(out, v);
+    const float32x4_t zero = vdupq_n_f32(0.0f), a = vabdq_f32(v.val[0], zero), b = vabdq_f32(v.val[1], zero);
+    peak = vmaxnmq_f32(vmaxnmq_f32(peak, a), b);
+    with_nan = vmaxq_f32(vmaxq_f32(with_nan, a), b);
+}
+inline void load_block(const double* in, float* out, float64x2_t& peak, float64x2_t& with_nan) {
+    const float64x2x2_t v = vld1q_f64_x2(in);
+    vst1q_f32(out, vcvt_high_f32_f64(vcvt_f32_f64(v.val[0]), v.val[1]));
+    const float64x2_t zero = vdupq_n_f64(0.0), a = vabdq_f64(v.val[0], zero), b = vabdq_f64(v.val[1], zero);
+    peak = vmaxnmq_f64(vmaxnmq_f64(peak, a), b);
+    with_nan = vmaxq_f64(vmaxq_f64(with_nan, a), b);
+}
+inline float32x4_t zeros(float) { return vdupq_n_f32(0.0f); }
+inline float64x2_t zeros(double) { return vdupq_n_f64(0.0); }
+inline double largest(float32x4_t v) { return static_cast<double>(vmaxnmvq_f32(v)); }
+inline double largest(float64x2_t v) { return vmaxnmvq_f64(v); }
+inline bool any_nan(float32x4_t v) { return std::isnan(vmaxvq_f32(v)); }
+inline bool any_nan(float64x2_t v) { return std::isnan(vmaxvq_f64(v)); }
+template <typename T>
+bool load_measured(const T* __restrict__ in, float* __restrict__ out, uint64_t count, LaneStats& stats) {
+    constexpr uint64_t block = 32 / sizeof(T);
+    auto peak0 = zeros(T{}), peak1 = peak0, peak2 = peak0, peak3 = peak0;
+    auto nan0 = peak0, nan1 = peak0, nan2 = peak0, nan3 = peak0;
+    uint64_t i = 0;
+    for (; i + 4 * block <= count; i += 4 * block) {
+        load_block(in + i, out + i, peak0, nan0);
+        load_block(in + i + block, out + i + block, peak1, nan1);
+        load_block(in + i + 2 * block, out + i + 2 * block, peak2, nan2);
+        load_block(in + i + 3 * block, out + i + 3 * block, peak3, nan3);
+    }
+    double peak = std::max({largest(peak0), largest(peak1), largest(peak2), largest(peak3)});
+    bool has_nan = any_nan(nan0) || any_nan(nan1) || any_nan(nan2) || any_nan(nan3);
+    for (; i < count; ++i) {
+        const double magnitude = std::fabs(static_cast<double>(in[i]));
+        out[i] = static_cast<float>(in[i]);
+        if (std::isnan(magnitude)) has_nan = true;
+        else if (!(magnitude <= peak)) peak = magnitude;
+    }
+    if (!(peak < INFINITY)) return false;
+    stats = {peak, peak, has_nan, false};
+    return true;
+}
+#endif
+
+// Keeps the low 32 bits; false if some value needs more.
+template<class Wide, class Narrow>
+bool narrow_integers(const Wide* __restrict__ in, Narrow* __restrict__ out, uint64_t count) {
+    Wide lost = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        out[i] = static_cast<Narrow>(in[i]);
+        lost |= in[i] ^ static_cast<Wide>(out[i]);
+    }
+    return lost == 0;
 }
 
 void convert_int_or_bool_to_float32(const void* src, uint32_t src_dtype, float* dst, uint64_t elements,
@@ -436,6 +505,9 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
                 const uint64_t count = end - begin;
                 const float* __restrict__ in = static_cast<const float*>(src) + begin;
                 float* __restrict__ out = static_cast<float*>(dst) + begin;
+#if defined(__ARM_NEON)
+                if (load_measured(in, out, count, lane_stats[lane])) return;
+#endif
                 uint64_t i = 0;
                 double lane_max_fin = 0.0;
                 double lane_max_mag = 0.0;
@@ -535,6 +607,9 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
                 const uint64_t count = end - begin;
                 const double* __restrict__ in = static_cast<const double*>(src) + begin;
                 float* __restrict__ out = static_cast<float*>(dst) + begin;
+#if defined(__ARM_NEON)
+                if (load_measured(in, out, count, lane_stats[lane])) return;
+#endif
                 uint64_t i = 0;
                 double lane_max_fin = 0.0;
                 double lane_max_mag = 0.0;
@@ -660,6 +735,18 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
         return;
     }
 
+    if ((src_dtype == SM_INT64 && dst_dtype == SM_INT32) || (src_dtype == SM_UINT64 && dst_dtype == SM_UINT32)) {
+        std::atomic<bool> lost{false};
+        parallel::parallel_for(elements, min_scalars_per_lane, [&](unsigned, uint64_t begin, uint64_t end) {
+            const bool fits = src_dtype == SM_INT64
+                ? narrow_integers(static_cast<const int64_t*>(src) + begin, static_cast<int32_t*>(dst) + begin, end - begin)
+                : narrow_integers(static_cast<const uint64_t*>(src) + begin, static_cast<uint32_t*>(dst) + begin, end - begin);
+            if (!fits) lost.store(true, std::memory_order_relaxed);
+        });
+        if (report) report->inexact_int = lost.load(std::memory_order_relaxed);
+        return;
+    }
+
     // Remaining pair: int/bool -> int/bool via 64-bit integer chunks (exact for int64/uint64).
     parallel::parallel_for(elements, min_scalars_per_lane, [&](unsigned, uint64_t begin, uint64_t end) {
         constexpr uint64_t chunk_elems = 1024;
@@ -717,6 +804,97 @@ BufferPtr load_single(sm_context* context, const sm_array& array, const Shape& s
     return buffer;
 }
 
+namespace {
+void load_banded(sm_context* context, const sm_array& array, const Shape& shape, BufferPtr& buffer, uint32_t src_dtype,
+                 uint32_t single, ConvertReport* report, uint64_t rows, uint32_t bands,
+                 const std::function<void(const sm_buffer*, uint64_t)>& ready,
+                 std::atomic<bool>* nonfinite = nullptr) {
+    constexpr uint32_t max_bands = 64;
+    uint64_t bytes = 0;
+    if (sm_checked_mul(shape.elements, dtype_size(single), &bytes) != SM_OK)
+        throw Error(SM_EOVERFLOW, "single-precision buffer byte size overflows");
+    buffer = allocate(context, bytes);
+    uint8_t* target = mutable_data(buffer.get()); // before the first commit: afterwards it would wait for the GPU
+    const auto* source = static_cast<const uint8_t*>(array.data);
+    const uint64_t row = shape.elements / rows, src_width = dtype_size(src_dtype), dst_width = dtype_size(single);
+    bands = static_cast<uint32_t>(std::clamp<uint64_t>(bands, 1, std::min<uint64_t>(rows, max_bands)));
+    const auto band_begin = [&](uint64_t band) { return rows * band / bands; };
+    // Chunks small enough for convert() to stay on the calling lane.
+    const uint64_t chunk = std::max<uint64_t>(1, min_scalars_per_lane / scalars_per_element(src_dtype) / 2);
+    std::array<uint64_t, max_bands + 1> first_chunk{};
+    std::array<std::atomic<uint64_t>, max_bands> left{};
+    for (uint32_t band = 0; band < bands; ++band) {
+        const uint64_t elements = (band_begin(band + 1) - band_begin(band)) * row;
+        const uint64_t chunks = (elements + chunk - 1) / chunk;
+        first_chunk[band + 1] = first_chunk[band] + chunks;
+        left[band].store(chunks, std::memory_order_relaxed);
+    }
+    std::array<ConvertReport, parallel::max_lanes> seen{};
+    std::atomic<uint64_t> next{0};
+    std::mutex ready_mutex;
+    uint32_t announced = 0;
+    std::atomic<bool> failed{false};
+    parallel::run_lanes(parallel::choose_lanes(shape.elements * scalars_per_element(src_dtype), min_scalars_per_lane),
+                        [&](unsigned lane) {
+        uint32_t band = 0;
+        for (;;) {
+            const uint64_t index = next.fetch_add(1, std::memory_order_relaxed);
+            if (index >= first_chunk[bands] || failed.load(std::memory_order_relaxed)) return;
+            while (index >= first_chunk[band + 1]) ++band;
+            const uint64_t begin = band_begin(band) * row + (index - first_chunk[band]) * chunk;
+            const uint64_t end = std::min(begin + chunk, band_begin(band + 1) * row);
+            ConvertReport part;
+            convert(source + begin * src_width, src_dtype, target + begin * dst_width, single, end - begin,
+                    report ? &part : nullptr);
+            ConvertReport& mine = seen[lane];
+            mine.overflowed |= part.overflowed;
+            mine.inexact_int |= part.inexact_int;
+            mine.has_nonfinite |= part.has_nonfinite;
+            mine.max_finite = std::max(mine.max_finite, part.max_finite);
+            mine.max_magnitude = std::max(mine.max_magnitude, part.max_magnitude);
+            if (nonfinite && part.has_nonfinite) nonfinite->store(true, std::memory_order_relaxed);
+            if (left[band].fetch_sub(1, std::memory_order_acq_rel) != 1) continue;
+            std::lock_guard lock(ready_mutex);
+            uint32_t complete = announced;
+            while (complete < bands && left[complete].load(std::memory_order_acquire) == 0) ++complete;
+            if (complete == announced) continue;
+            announced = complete;
+            try {
+                ready(buffer.get(), band_begin(complete));
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+                throw;
+            }
+        }
+    });
+    if (report) {
+        *report = ConvertReport{};
+        for (const ConvertReport& part : seen) {
+            report->overflowed |= part.overflowed;
+            report->inexact_int |= part.inexact_int;
+            report->has_nonfinite |= part.has_nonfinite;
+            report->max_finite = std::max(report->max_finite, part.max_finite);
+            report->max_magnitude = std::max(report->max_magnitude, part.max_magnitude);
+        }
+    }
+}
+} // namespace
+
+void load_single_banded(sm_context* context, const sm_array& array, const Shape& shape, BufferPtr& target, ConvertReport* report,
+                        bool raw_bool, uint64_t rows, uint32_t bands,
+                        const std::function<void(const sm_buffer*, uint64_t)>& ready,
+                        std::atomic<bool>* nonfinite) {
+    load_banded(context, array, shape, target, raw_bool && array.dtype == SM_BOOL ? uint32_t{SM_UINT8} : array.dtype,
+                single_of(array.dtype), report, rows, bands, ready, nonfinite);
+}
+
+void load_integer_banded(sm_context* context, const sm_array& array, const Shape& shape, BufferPtr& target, uint32_t dtype,
+                         ConvertReport* report, uint64_t rows, uint32_t bands,
+                         const std::function<void(const sm_buffer*, uint64_t)>& ready) {
+    load_banded(context, array, shape, target, array.dtype == SM_BOOL ? uint32_t{SM_UINT8} : array.dtype, dtype, report,
+                rows, bands, ready);
+}
+
 void check_route_info(const sm_route_info* info) {
     if (!info) return;
     if (info->struct_size != sizeof(sm_route_info) || info->abi_version != SM_ARRAY_ABI_VERSION)
@@ -763,6 +941,17 @@ sm_status sm_array_astype(sm_context* context, const sm_array* input, uint32_t d
         array::convert(input->data, input->dtype, sm::detail::mutable_data(buffer.get()), dtype, shape.elements);
         array::publish(out, std::move(buffer), dtype, shape);
     });
+}
+
+void sm_warm_up(void) {
+#if defined(SM_ENABLE_METAL)
+    sm::detail::gpu::warm_up();
+#endif
+}
+void sm_warm_up_finish(void) {
+#if defined(SM_ENABLE_METAL)
+    sm::detail::gpu::warm_up_finish();
+#endif
 }
 
 uint32_t sm_array_capabilities(void) {

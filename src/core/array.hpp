@@ -5,6 +5,7 @@
 #include "sm_array.h"
 #include "sm/detail/storage.hpp"
 
+#include <functional>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -30,6 +31,9 @@ bool is_integer(uint32_t dtype);      // SM_INT8..SM_UINT64
 bool is_signed_int(uint32_t dtype);   // SM_INT8..SM_INT64
 bool is_unsigned_int(uint32_t dtype); // SM_UINT8..SM_UINT64
 bool is_int_or_bool(uint32_t dtype);  // SM_BOOL or SM_INT8..SM_UINT64
+inline bool is_small_int(uint32_t dtype) { // bool and the 8- and 16-bit integers
+    return dtype == SM_BOOL || dtype == SM_INT8 || dtype == SM_INT16 || dtype == SM_UINT8 || dtype == SM_UINT16;
+}
 bool is_real(uint32_t dtype);         // any valid non-complex dtype
 // The single-precision counterpart (SM_COMPLEX64 for complex; SM_FLOAT32 for all real dtypes).
 uint32_t single_of(uint32_t dtype);
@@ -42,6 +46,24 @@ void check_options(const sm_route_options* options);
 // Owned storage whose bytes the caller writes completely before publishing.
 // Comes from the context's buffer cache when a buffer of that capacity is idle.
 BufferPtr allocate(sm_context*, uint64_t bytes);
+
+struct ConvertReport;
+// load_single whose result can be used while it is still being written: the
+// input is taken as `rows` equal rows split into `bands` runs, converted in
+// order, and ready(buffer, n) runs whenever the first n rows are complete, for
+// growing n up to `rows`. Calls come one at a time but on any lane, while the
+// other lanes go on converting, so `ready` should only encode and commit.
+// By the time it hears of a row, `nonfinite` is set if there was a NaN or an
+// infinity up to that row. The buffer goes into `target` before the first call:
+// the GPU may still be reading it when a later one throws.
+void load_single_banded(sm_context*, const sm_array&, const Shape&, BufferPtr& target, ConvertReport*, bool raw_bool, uint64_t rows,
+                        uint32_t bands, const std::function<void(const sm_buffer*, uint64_t)>& ready,
+                        std::atomic<bool>* nonfinite = nullptr);
+// The same for integers that stay integers: `dtype` is the array's own (SM_UINT8
+// for bool, copied as its bytes), or 32 bits for a 64-bit array, where
+// report->inexact_int tells that some value did not fit.
+void load_integer_banded(sm_context*, const sm_array&, const Shape&, BufferPtr& target, uint32_t dtype, ConvertReport*, uint64_t rows,
+                         uint32_t bands, const std::function<void(const sm_buffer*, uint64_t)>& ready);
 
 struct ConvertReport {
     bool overflowed = false;     // finite double magnitude >= 0x1.ffffffp127 (rounded to +-inf in float32)

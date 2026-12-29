@@ -15,6 +15,7 @@ CORRELATE, UNIFORM, MINIMUM, MAXIMUM = 1, 2, 3, 4
 # Boundary modes: SciPy's NI_ExtendMode codes.
 NEAREST, WRAP, REFLECT, MIRROR, CONSTANT = range(5)
 COMBINE_SUM, COMBINE_SQRT_SUM_SQ, COMBINE_SUB, COMBINE_MORPH_LAPLACE, COMBINE_XOR = 1, 2, 3, 4, 5
+DENSE_CHAIN, DENSE_GRADIENT, DENSE_LAPLACE, DENSE_WHITE_TOPHAT, DENSE_BLACK_TOPHAT = 1, 2, 3, 4, 5
 
 
 class Pass(ctypes.Structure):
@@ -105,6 +106,11 @@ def library() -> ctypes.CDLL:
                         ctypes.c_void_p, ctypes.POINTER(_native.Array), ctypes.POINTER(MinMaxOptions),
                         ctypes.POINTER(_native.RouteOptions), ctypes.POINTER(_native.ArrayResult),
                         ctypes.POINTER(_native.RouteInfo)]
+                if hasattr(lib, "sm_ndimage_dense_composite_filter"):
+                    lib.sm_ndimage_dense_composite_filter.argtypes = [
+                        ctypes.c_void_p, ctypes.POINTER(_native.Array), ctypes.POINTER(MinMaxOptions),
+                        ctypes.POINTER(MinMaxOptions), ctypes.c_uint32, ctypes.POINTER(_native.RouteOptions),
+                        ctypes.POINTER(_native.ArrayResult), ctypes.POINTER(_native.RouteInfo)]
                 if hasattr(lib, "sm_ndimage_rank_filter"):
                     lib.sm_ndimage_rank_filter.argtypes = [
                         ctypes.c_void_p, ctypes.POINTER(_native.Array), ctypes.POINTER(RankOptions),
@@ -151,9 +157,10 @@ def separable_filter(function: str, array: np.ndarray, passes, out_dtype=None) -
         slot.kind, slot.axis, slot.mode = kind, axis, mode
         slot.origin, slot.size, slot.cval = origin, size, cval
         if weights is not None:
-            weights = np.require(weights, dtype=np.float64, requirements=("C", "A"))
+            if weights.dtype.char != "d" or not weights.flags.c_contiguous or not weights.flags.aligned:
+                weights = np.require(weights, dtype=np.float64, requirements=("C", "A"))
             keep.append(weights)
-            slot.weights = weights.ctypes.data
+            slot.weights = weights.__array_interface__["data"][0]
     options = _native.route_options()
     info = _native.new_route_info()
     result = _native.ArrayResult()
@@ -254,6 +261,55 @@ def composite_filter(function: str, array: np.ndarray, chains, combine_op: int, 
     return out
 
 
+def _minmax_options(ndim: int, is_max: bool, fshape, origins, footprint, structure, mode: int, cval: float,
+                    out_code: int):
+    """The native options of a dense min/max filter, and the arrays that must outlive their use."""
+    fp_u8 = None if footprint is None else np.require(footprint, dtype=np.uint8, requirements=("C", "A"))
+    st_f64 = None if structure is None else np.require(structure, dtype=np.float64, requirements=("C", "A"))
+    options = MinMaxOptions(
+        struct_size=ctypes.sizeof(MinMaxOptions),
+        abi_version=SM_NDIMAGE_ABI_VERSION,
+        is_max=1 if is_max else 0,
+        mode=mode,
+        out_dtype=out_code,
+        footprint=fp_u8.ctypes.data if fp_u8 is not None else 0,
+        structure=st_f64.ctypes.data if st_f64 is not None else 0,
+        cval=cval,
+    )
+    for d in range(ndim):
+        options.fshape[d] = fshape[d]
+        options.origins[d] = origins[d]
+    return options, (fp_u8, st_f64)
+
+
+def has_dense_composite() -> bool:
+    return hasattr(library(), "sm_ndimage_dense_composite_filter")
+
+
+def dense_composite_filter(function: str, array: np.ndarray, op: int, first, second) -> np.ndarray:
+    """Combine two dense min/max filters of ``array`` in its own dtype.
+
+    ``first`` and ``second`` are ``(is_max, fshape, origins, footprint, structure, mode, cval)``.
+    """
+    lib = library()
+    descriptor, held = _native.as_native(array)
+    (first_opts, keep_first), (second_opts, keep_second) = (
+        _minmax_options(array.ndim, *spec, 0) for spec in (first, second))
+    options = _native.route_options()
+    info = _native.new_route_info()
+    result = _native.ArrayResult()
+    try:
+        _native.check(lib.sm_ndimage_dense_composite_filter(
+            _native.context(), ctypes.byref(descriptor), ctypes.byref(first_opts), ctypes.byref(second_opts), op,
+            ctypes.byref(options), ctypes.byref(result), ctypes.byref(info)))
+    except (ValueError, MemoryError) as refusal:
+        raise _native.NotAccelerated(f"the native filter refused the call: {refusal}") from None
+    del held, keep_first, keep_second
+    out = _native.to_numpy(result)
+    _native.record_route(function, info, input_dtype=array.dtype)
+    return out
+
+
 def minmax_filter(function: str, array: np.ndarray, is_max: bool, fshape, origins,
                   footprint: np.ndarray | None, structure: np.ndarray | None,
                   mode: int, cval: float, out_dtype=None) -> np.ndarray:
@@ -265,25 +321,7 @@ def minmax_filter(function: str, array: np.ndarray, is_max: bool, fshape, origin
     out_code = 0 if out_dtype is None else _native.native_dtype(out_dtype)
     if out_dtype is not None and out_code is None:
         raise _native.NotAccelerated(f"no native path for output dtype {out_dtype}")
-    fp_u8 = None
-    if footprint is not None:
-        fp_u8 = np.require(footprint, dtype=np.uint8, requirements=("C", "A"))
-    st_f64 = None
-    if structure is not None:
-        st_f64 = np.require(structure, dtype=np.float64, requirements=("C", "A"))
-    mm_opts = MinMaxOptions(
-        struct_size=ctypes.sizeof(MinMaxOptions),
-        abi_version=SM_NDIMAGE_ABI_VERSION,
-        is_max=1 if is_max else 0,
-        mode=mode,
-        out_dtype=out_code,
-        footprint=fp_u8.ctypes.data if fp_u8 is not None else 0,
-        structure=st_f64.ctypes.data if st_f64 is not None else 0,
-        cval=cval,
-    )
-    for d in range(array.ndim):
-        mm_opts.fshape[d] = fshape[d]
-        mm_opts.origins[d] = origins[d]
+    mm_opts, keep = _minmax_options(array.ndim, is_max, fshape, origins, footprint, structure, mode, cval, out_code)
     options = _native.route_options()
     info = _native.new_route_info()
     result = _native.ArrayResult()
@@ -293,7 +331,7 @@ def minmax_filter(function: str, array: np.ndarray, is_max: bool, fshape, origin
             ctypes.byref(options), ctypes.byref(result), ctypes.byref(info)))
     except (ValueError, MemoryError) as refusal:
         raise _native.NotAccelerated(f"the native filter refused the call: {refusal}") from None
-    del held, fp_u8, st_f64
+    del held, keep
     out = _native.to_numpy(result)
     _native.record_route(function, info, input_dtype=array.dtype)
     return out

@@ -7,17 +7,25 @@
 // the widened result directly, so no pass ever reads a float64 and no separate
 // conversion pass runs (probes/README.md, rules 1 and 2).
 #include "filters.hpp"
+#include "filters_gpu_fir.hpp"
+#include "linear_times.hpp"
+#include "minmax_tiles.hpp"
 #include "ndimage_kernels.h"
-#include "runtime/metal_compute.hpp"
+#include "core/device_io.hpp"
+#include "sm/detail/trace.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace sm::detail::ndimage {
 namespace {
+constexpr const char nonfinite_reason[] = "NaN and infinities do not spread like in the exact engine; re-routed to CPU";
+
 // One kernel per summation order (ndimage_kernels.h) and destination type.
 constexpr const char* kernels[2][3] = {
     {"sm_ndimage_correlate1d_any_f32", "sm_ndimage_correlate1d_even_f32", "sm_ndimage_correlate1d_odd_f32"},
@@ -110,9 +118,19 @@ uint64_t pass_vh_ext_elems(const Pass& pass) noexcept {
     return pass.outer * (pass.length + pass.size - 1) * pass.inner;
 }
 
+// A run of grid rows of one pass. `first` is a multiple of the threadgroup height.
+struct RowBand {
+    uint64_t first = 0, end = UINT64_MAX;
+};
+void clip_to_band(gpu::Grid& grid, const RowBand& band, uint64_t rows, sm_u32& first_y) {
+    if (band.end == UINT64_MAX) return;
+    first_y = static_cast<sm_u32>(band.first);
+    grid.groups[1] = (std::min(band.end, rows) - band.first + grid.threads[1] - 1) / grid.threads[1];
+}
+
 void encode_minmax_pass(sm_context* context, gpu::Batch& batch, const Pass& pass, const sm_buffer* src,
                         const sm_buffer* dst, bool widen_store, const sm_buffer* vh_prefix,
-                        const sm_buffer* vh_suffix) {
+                        const sm_buffer* vh_suffix, const RowBand& band = {}) {
     static std::atomic<uint32_t> direct_caps[2][2] = {};
     static std::atomic<uint32_t> vh1_caps[2] = {};
     static std::atomic<uint32_t> vh2_caps[2][2] = {};
@@ -150,7 +168,8 @@ void encode_minmax_pass(sm_context* context, gpu::Batch& batch, const Pass& pass
     }
     SMNdimageMinMax1DParams params{};
     const char* kernel = minmax_kernels[wide_idx][is_max];
-    const gpu::Grid grid = grid_for_minmax(pass, threadgroup_capacity(kernel, direct_caps[wide_idx][is_max]), params);
+    gpu::Grid grid = grid_for_minmax(pass, threadgroup_capacity(kernel, direct_caps[wide_idx][is_max]), params);
+    clip_to_band(grid, band, params.extent[1], params.first_y);
     params.length = static_cast<uint32_t>(pass.length);
     params.stride = static_cast<uint32_t>(pass.inner);
     params.taps = static_cast<uint32_t>(pass.size);
@@ -169,6 +188,15 @@ uint32_t symmetry_index(Symmetry symmetry) {
     }
 }
 constexpr double float32_overflow_threshold = 0x1.ffffffp127;
+
+// The end of a run_gpu_fir call: true when it settled the call, one way or the other.
+bool settled_by_fir(const BufferPtr& result, const std::string& refusal, bool bad_input, bool allow_cpu_fallback) {
+    if (!result && !refusal.empty() && !allow_cpu_fallback) {
+        throw Error(SM_ENOTSUP, bad_input ? refusal
+                                          : "values exceed single-precision range; forced GPU cannot fall back to CPU");
+    }
+    return result || !refusal.empty();
+}
 
 bool overflows_float32(double value) noexcept {
     return std::isfinite(value) && std::fabs(value) >= float32_overflow_threshold;
@@ -194,9 +222,46 @@ std::string check_parameters_range(const Plan& plan) {
     return check_passes_parameters_range(plan.passes);
 }
 
+// SciPy stores every stage of a minimum, maximum or grey-morphology filter of an
+// integer array in that integer type, fill values included. Kernels that keep
+// float32 between stages agree only if the type holds the fill value: exactly
+// where the stages are added or subtracted (`combined`), after truncation where
+// they are only compared.
+std::string check_integer_fill(const std::vector<Pass>& passes, uint32_t dtype, bool combined) {
+    double low = 0.0, high = 16777216.0; // beyond 2^24 float32 skips integers
+    switch (dtype) {
+    case SM_BOOL:
+    case SM_UINT8: high = 255.0; break;
+    case SM_INT8: low = -128.0; high = 127.0; break;
+    case SM_UINT16: high = 65535.0; break;
+    case SM_INT16: low = -32768.0; high = 32767.0; break;
+    case SM_UINT32:
+    case SM_UINT64: break;
+    case SM_INT32:
+    case SM_INT64: low = -high; break;
+    default: return {};
+    }
+    for (const Pass& pass : passes) {
+        if (pass.mode != SM_NDIMAGE_CONSTANT || (pass.kind != SM_NDIMAGE_MINIMUM && pass.kind != SM_NDIMAGE_MAXIMUM)) continue;
+        const double whole = std::trunc(pass.cval);
+        if (!(whole >= low && whole <= high) || (combined && whole != pass.cval))
+            return "the integer input type does not hold the constant cval; re-routed to CPU";
+    }
+    return {};
+}
+
+// A product below 2^-126 is lost in float32, a square of anything below 2^-63.
+// Next to values of ordinary size nobody misses them. But where not even the
+// largest result (times taps) could reach these bounds, they would cost more than
+// single precision's own rounding does, and SM_EXECUTION_AUTO keeps the CPU.
+constexpr double least_result = 0x1p-100, least_norm = 0x1p-40;
+constexpr const char* too_small = "values too small for the digits of single precision; re-routed to CPU";
+
+// out_least: the smallest bound of a pass's results, by the taps they sum.
 std::string check_chain_gain_range(const std::vector<Pass>& passes, const array::ConvertReport& report,
-                                   bool input_is_double, double& out_m, double& out_e) {
+                                   bool input_is_double, double& out_m, double& out_e, double& out_least) {
     constexpr double u = 0x1p-24;
+    out_least = INFINITY;
     double m = std::fabs(static_cast<double>(static_cast<float>(report.max_finite)));
     double e = u * m;
     for (const Pass& pass : passes) {
@@ -240,6 +305,7 @@ std::string check_chain_gain_range(const std::vector<Pass>& passes, const array:
         }
         e = gain * e + static_cast<double>(pass.size + 3) * u * gain * m;
         m *= gain;
+        if (m > 0.0) out_least = std::min(out_least, m / static_cast<double>(pass.size));
         if (!std::isfinite(m + e) || m + e >= float32_overflow_threshold) {
             return input_is_double
                        ? "float64 filter gain overflowed float32; re-routed to CPU"
@@ -251,19 +317,22 @@ std::string check_chain_gain_range(const std::vector<Pass>& passes, const array:
     return {};
 }
 
-std::string check_gain_range(const Plan& plan, const array::ConvertReport& report, bool input_is_double) {
-    double m = 0.0, e = 0.0;
-    return check_chain_gain_range(plan.passes, report, input_is_double, m, e);
+std::string check_gain_range(const Plan& plan, const array::ConvertReport& report, bool input_is_double, bool automatic) {
+    double m = 0.0, e = 0.0, least = 0.0;
+    std::string error = check_chain_gain_range(plan.passes, report, input_is_double, m, e, least);
+    if (error.empty() && automatic && least < least_result) error = too_small;
+    return error;
 }
 
 std::string check_composite_gain_range(const CompositePlan& plan, const array::ConvertReport& report,
-                                       bool input_is_double) {
+                                       bool input_is_double, bool automatic) {
     constexpr double u = 0x1p-24;
     const size_t k_count = plan.chains.size();
     double sum_m = 0.0, sum_e = 0.0, sq_sum = 0.0;
     for (size_t k = 0; k < k_count; ++k) {
-        double mk = 0.0, ek = 0.0;
-        std::string err = check_chain_gain_range(plan.chains[k], report, input_is_double, mk, ek);
+        double mk = 0.0, ek = 0.0, least = 0.0;
+        std::string err = check_chain_gain_range(plan.chains[k], report, input_is_double, mk, ek, least);
+        if (err.empty() && automatic && least < least_result) err = too_small;
         if (!err.empty()) return err;
         sum_m += mk;
         sum_e += ek;
@@ -300,14 +369,16 @@ std::string check_composite_gain_range(const CompositePlan& plan, const array::C
                        ? "float64 composite gradient square sum overflowed float32; re-routed to CPU"
                        : "mixed-precision composite gradient square sum overflowed float32; re-routed to CPU";
         }
+        if (automatic && sum_m > 0.0 && std::sqrt(sq_sum) < least_norm) return too_small;
     }
     return {};
 }
 } // namespace
 
 BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, bool allow_cpu_fallback,
-                  std::string& overflow_reason, bool dense_safe) {
+                  std::string& overflow_reason, bool dense_safe, uint32_t* engine, bool finite_only) {
     static std::atomic<uint32_t> capacities[2][3] = {};
+    trace_mark("enter");
     overflow_reason = check_parameters_range(plan);
     if (!overflow_reason.empty()) {
         if (!allow_cpu_fallback) {
@@ -319,28 +390,36 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
     const size_t count = plan.passes.size();
     const uint64_t elements = plan.shape.elements;
     const bool input_is_double = plan.dtype == SM_FLOAT64;
+    if (blocks_pay({plan.shape, plan.dtype, plan.out_dtype ? plan.out_dtype : plan.dtype, {plan.passes}})) {
+        bool bad_input = false;
+        const auto check = [&](const array::ConvertReport& report) -> std::string {
+            const char* error = report.filter_input_range_error();
+            bad_input = error != nullptr;
+            if (!error && finite_only && report.has_nonfinite) return nonfinite_reason;
+            return error ? error : check_gain_range(plan, report, input_is_double, allow_cpu_fallback);
+        };
+        BufferPtr result = run_gpu_fir(context, plan, input, check, overflow_reason, dense_safe, engine);
+        if (settled_by_fir(result, overflow_reason, bad_input, allow_cpu_fallback)) return result;
+    }
     const uint32_t out_dtype = plan.out_dtype ? plan.out_dtype : plan.dtype;
     const bool direct_f64_store = out_dtype == SM_FLOAT64;
     const bool needs_post_cast = array::is_int_or_bool(out_dtype);
-
-    array::ConvertReport report;
-    BufferPtr single[2];
-    single[0] = array::load_single(context, input, plan.shape, &report, /*raw_bool=*/true);
-    if (const char* error = report.filter_input_range_error()) {
-        if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, error);
-        overflow_reason = error;
-        return BufferPtr{};
-    }
-    overflow_reason = check_gain_range(plan, report, input_is_double);
-    if (!overflow_reason.empty()) {
-        single[0].reset();
-        if (!allow_cpu_fallback) {
-            throw Error(SM_ENOTSUP, "values exceed single-precision range; forced GPU cannot fall back to CPU");
+    const auto tiles = plan_minmax_tiles(plan);
+    if (needs_post_cast && !(tiles && tiles->element != SM_FLOAT32)) {
+        overflow_reason = check_integer_fill(plan.passes, plan.dtype, /*combined=*/false);
+        if (!overflow_reason.empty()) {
+            if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, overflow_reason);
+            return BufferPtr{};
         }
-        return BufferPtr{};
+    }
+    if (tiles) {
+        const auto refuse = [&](const array::ConvertReport& report) { return check_gain_range(plan, report, input_is_double, /*automatic=*/false); };
+        BufferPtr result = run_minmax_tiles(context, *tiles, input, refuse, allow_cpu_fallback, finite_only, overflow_reason);
+        if (result || !overflow_reason.empty()) return result;
     }
 
     GpuOperationScope operation(context, true);
+    gpu::doorbell();
 
     // All correlate/uniform passes' weights in one small buffer, narrowed like the data.
     uint64_t total_taps = 0;
@@ -350,9 +429,13 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
         max_vh_elems = std::max(max_vh_elems, pass_vh_ext_elems(pass));
     }
     BufferPtr weights = total_taps ? array::allocate(context, total_taps * sizeof(float)) : BufferPtr();
+    std::vector<uint32_t> weight_offsets(count, 0);
     if (total_taps) {
-        float* w = reinterpret_cast<float*>(mutable_data(weights.get()));
-        for (const Pass& pass : plan.passes) {
+        float* const all = reinterpret_cast<float*>(mutable_data(weights.get()));
+        float* w = all;
+        for (size_t i = 0; i < count; ++i) {
+            const Pass& pass = plan.passes[i];
+            weight_offsets[i] = static_cast<uint32_t>(w - all);
             if (pass.kind == SM_NDIMAGE_UNIFORM) {
                 std::fill_n(w, pass.size, static_cast<float>(1.0 / static_cast<double>(pass.size)));
                 w += pass.size;
@@ -368,53 +451,138 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
     // Pass i reads buffer i % 2 and writes the other one; a float64 result has
     // its own buffer, written by the last pass. Integer/bool results write
     // float32 then post-cast on P-cores.
+    BufferPtr single[2];
     if (count > 1 || !direct_f64_store) single[1] = array::allocate(context, elements * sizeof(float));
     BufferPtr wide = direct_f64_store ? array::allocate(context, elements * sizeof(double)) : BufferPtr();
+    trace_mark("encode0");
 
-    gpu::Batch batch(context);
-    uint32_t weight_offset = 0;
-    for (size_t i = 0; i < count; ++i) {
+    const sm_buffer* slots[2] = {nullptr, single[1].get()}; // slot 0, the input, exists once loading has begun
+    const auto encode = [&](gpu::Batch& batch, size_t i, const RowBand& band) {
+        const sm_buffer* source = slots[i % 2];
         const Pass& pass = plan.passes[i];
         const bool last = i + 1 == count;
-        const sm_buffer* destination = last && direct_f64_store ? wide.get() : single[(i + 1) % 2].get();
+        const sm_buffer* destination = last && direct_f64_store ? wide.get() : slots[(i + 1) % 2];
         if (pass.kind == SM_NDIMAGE_MINIMUM || pass.kind == SM_NDIMAGE_MAXIMUM) {
-            encode_minmax_pass(context, batch, pass, single[i % 2].get(), destination, last && direct_f64_store,
-                               vh_prefix.get(), vh_suffix.get());
-            continue;
+            encode_minmax_pass(context, batch, pass, source, destination, last && direct_f64_store,
+                               vh_prefix.get(), vh_suffix.get(), band);
+            return;
         }
         const uint32_t wide_store = last && direct_f64_store, order = symmetry_index(pass.symmetry);
         const char* kernel = kernels[wide_store][order];
         const uint32_t capacity = threadgroup_capacity(kernel, capacities[wide_store][order]);
         SMNdimageCorrelateParams params{};
-        const gpu::Grid grid = grid_for(pass, capacity, params);
+        gpu::Grid grid = grid_for(pass, capacity, params);
+        clip_to_band(grid, band, params.extent[1], params.first_y);
         params.length = static_cast<uint32_t>(pass.length);
         params.stride = static_cast<uint32_t>(pass.inner);
         params.taps = static_cast<uint32_t>(pass.size);
-        params.weight_offset = weight_offset;
+        params.weight_offset = weight_offsets[i];
         params.before = static_cast<uint32_t>(pass.before);
         params.mode = pass.mode;
         params.cval = static_cast<float>(pass.cval);
         batch.dispatch(kernel, params,
-                       {gpu::bind(single[i % 2].get(), context), gpu::bind(destination, context),
+                       {gpu::bind(source, context), gpu::bind(destination, context),
                         gpu::bind(weights.get(), context)},
                        grid);
-        weight_offset += params.taps;
+    };
+
+    // The first pass starts on the leading rows while the rest of the input is
+    // still being narrowed. Its lines are rows (contiguous axis) or it steps
+    // along the rows (axis 0); a band then needs `reach` more rows than it
+    // writes. Wrapped edges read the far end of the array: no bands for them.
+    const Pass& head = plan.passes.front();
+    const bool contiguous = head.inner == 1;
+    const uint64_t rows = contiguous ? head.outer : head.length;
+    const uint64_t reach = contiguous ? 0 : std::max(head.before, head.size - 1 - head.before);
+    constexpr uint64_t row_step = 32; // a multiple of every threadgroup height grid_for_extents picks here
+    constexpr uint32_t bands = 4;
+    const uint64_t row_threads = contiguous ? head.length : head.inner; // 32 or more: groups are at most 32 rows high
+    const bool banded = elements >= (uint64_t{1} << 20) && rows >= 512 && 4 * reach < rows &&
+                        row_threads >= 32 &&
+                        (contiguous || (head.outer == 1 && head.mode != SM_NDIMAGE_WRAP)) &&
+                        !pass_vh_ext_elems(head);
+    array::ConvertReport report;
+    BufferPtr typed;
+    std::unique_ptr<gpu::Input> direct;
+    if (array::is_small_int(input.dtype) || find_owned(context, input.data, elements * array::dtype_size(input.dtype)))
+        direct = std::make_unique<gpu::Input>(context, input, plan.shape, /*raw_bool=*/true);
+    std::vector<std::unique_ptr<gpu::Batch>> batches;
+    const auto encode_cast = [&](gpu::Batch& batch) {
+        if (needs_post_cast)
+            typed = gpu::encode_store(context, batch, slots[count % 2], out_dtype, elements, dense_safe);
+    };
+    if (direct) {
+        slots[0] = direct->get();
+        // An input bound in place is the caller's array: later passes must not write to it.
+        if (count > 1) {
+            single[0] = array::allocate(context, elements * sizeof(float));
+            batches.push_back(std::make_unique<gpu::Batch>(context));
+            direct->encode(*batches.back());
+            encode(*batches.back(), 0, {});
+            slots[0] = single[0].get();
+            for (size_t i = 1; i < count; ++i) encode(*batches.back(), i, {});
+        } else {
+            batches.push_back(std::make_unique<gpu::Batch>(context));
+            direct->encode(*batches.back());
+            encode(*batches.back(), 0, {});
+        }
+        encode_cast(*batches.back());
+    } else if (banded) {
+        uint64_t done = 0;
+        array::load_single_banded(
+            context, input, plan.shape, single[0], &report, /*raw_bool=*/true, rows, bands,
+            [&](const sm_buffer* source, uint64_t loaded) {
+                const uint64_t end = loaded == rows ? rows : (loaded - std::min(loaded, reach)) / row_step * row_step;
+                if (end <= done) return;
+                slots[0] = source;
+                batches.push_back(std::make_unique<gpu::Batch>(context));
+                encode(*batches.back(), 0, {done, end});
+                done = end;
+                if (loaded == rows) {
+                    for (size_t i = 1; i < count; ++i) encode(*batches.back(), i, {});
+                    encode_cast(*batches.back());
+                }
+                batches.back()->commit();
+            });
+    } else {
+        single[0] = array::load_single(context, input, plan.shape, &report, /*raw_bool=*/true);
     }
-    batch.commit_and_wait();
+    // The values decide last whether single precision can carry this call. By
+    // then the GPU may be at work on it: a refused result is dropped.
+    bool bad_input = false;
+    const auto check_values = [&](const array::ConvertReport& values) -> std::string {
+        const char* error = values.filter_input_range_error();
+        bad_input = error != nullptr;
+        if (!error && finite_only && values.has_nonfinite) return nonfinite_reason;
+        return error ? error : check_gain_range(plan, values, input_is_double, allow_cpu_fallback);
+    };
+    overflow_reason = direct ? direct->run(*batches.back(), check_values) : check_values(report);
+    if (!overflow_reason.empty()) {
+        batches.clear(); // waits
+        if (!allow_cpu_fallback) {
+            throw Error(SM_ENOTSUP, bad_input
+                                        ? overflow_reason
+                                        : "values exceed single-precision range; forced GPU cannot fall back to CPU");
+        }
+        return BufferPtr{};
+    }
+    if (batches.empty()) {
+        batches.push_back(std::make_unique<gpu::Batch>(context));
+        slots[0] = single[0].get();
+        for (size_t i = 0; i < count; ++i) encode(*batches.back(), i, {});
+        encode_cast(*batches.back());
+        batches.back()->commit();
+    }
+    trace_mark("loaded");
+    if (!direct) for (auto& batch : batches) batch->wait();
+    trace_mark("waited");
     operation.complete();
     if (direct_f64_store) return wide;
-    if (needs_post_cast) {
-        BufferPtr out_buf = array::allocate(context, elements * array::dtype_size(out_dtype));
-        array::ndimage_cast_from_float(
-            reinterpret_cast<const float*>(read(single[count % 2].get(), context).data),
-            out_dtype, mutable_data(out_buf.get()), elements, dense_safe);
-        return out_buf;
-    }
-    return std::move(single[count % 2]);
+    return needs_post_cast ? std::move(typed) : std::move(single[count % 2]);
 }
 
 BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, const sm_array& input,
-                            bool allow_cpu_fallback, std::string& overflow_reason) {
+                            bool allow_cpu_fallback, std::string& overflow_reason, uint32_t* engine, bool finite_only) {
     static std::atomic<uint32_t> capacities[2][3] = {};
     for (const auto& chain : plan.chains) {
         overflow_reason = check_passes_parameters_range(chain);
@@ -428,24 +596,37 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
 
     const uint64_t elements = plan.shape.elements;
     const bool input_is_double = plan.in_dtype == SM_FLOAT64;
+    if (blocks_pay({plan.shape, plan.in_dtype, plan.out_dtype, plan.chains})) {
+        bool bad_input = false;
+        const auto check = [&](const array::ConvertReport& report) -> std::string {
+            const char* error = report.filter_input_range_error();
+            bad_input = error != nullptr;
+            if (!error && finite_only && report.has_nonfinite) return nonfinite_reason;
+            return error ? error : check_composite_gain_range(plan, report, input_is_double, allow_cpu_fallback);
+        };
+        BufferPtr result = run_gpu_fir(context, plan, input, check, overflow_reason, engine);
+        if (settled_by_fir(result, overflow_reason, bad_input, allow_cpu_fallback)) return result;
+    }
     const bool direct_f64_store = plan.out_dtype == SM_FLOAT64;
     const bool needs_post_cast = array::is_int_or_bool(plan.out_dtype);
+    const auto tiles = plan_minmax_tiles(plan);
+    for (const auto& chain : plan.chains) {
+        if (tiles && tiles->element != SM_FLOAT32) break; // works in the integer type itself
+        overflow_reason = check_integer_fill(chain, plan.in_dtype, /*combined=*/true);
+        if (overflow_reason.empty()) continue;
+        if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, overflow_reason);
+        return BufferPtr{};
+    }
+    if (tiles) {
+        const auto refuse = [&](const array::ConvertReport& report) {
+            return check_composite_gain_range(plan, report, input_is_double, /*automatic=*/false);
+        };
+        BufferPtr result = run_minmax_tiles(context, *tiles, input, refuse, allow_cpu_fallback, finite_only, overflow_reason);
+        if (result || !overflow_reason.empty()) return result;
+    }
 
-    array::ConvertReport report;
-    BufferPtr single_in = array::load_single(context, input, plan.shape, &report, /*raw_bool=*/true);
-    if (const char* error = report.filter_input_range_error()) {
-        if (!allow_cpu_fallback) throw Error(SM_ENOTSUP, error);
-        overflow_reason = error;
-        return BufferPtr{};
-    }
-    overflow_reason = check_composite_gain_range(plan, report, input_is_double);
-    if (!overflow_reason.empty()) {
-        single_in.reset();
-        if (!allow_cpu_fallback) {
-            throw Error(SM_ENOTSUP, "values exceed single-precision range; forced GPU cannot fall back to CPU");
-        }
-        return BufferPtr{};
-    }
+    gpu::doorbell();
+    const gpu::Input single_in(context, input, plan.shape, /*raw_bool=*/true);
 
     GpuOperationScope operation(context, true);
 
@@ -501,7 +682,9 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
     const uint64_t gpu_out_bytes = needs_post_cast ? f32_bytes : elements * array::dtype_size(plan.out_dtype);
     BufferPtr out_buf = array::allocate(context, gpu_out_bytes);
 
+    BufferPtr typed_out;
     gpu::Batch batch(context);
+    single_in.encode(batch);
     uint32_t weight_offset = 0;
 
     auto encode_chain = [&](const std::vector<Pass>& chain, const sm_buffer* dst_buf, bool widen_last) -> const sm_buffer* {
@@ -598,15 +781,24 @@ BufferPtr run_gpu_composite(sm_context* context, const CompositePlan& plan, cons
         }
     }
 
-    batch.commit_and_wait();
-    operation.complete();
-    if (needs_post_cast) {
-        BufferPtr typed_out = array::allocate(context, elements * array::dtype_size(plan.out_dtype));
-        array::ndimage_cast_from_float(
-            reinterpret_cast<const float*>(read(out_buf.get(), context).data),
-            plan.out_dtype, mutable_data(typed_out.get()), elements, /*dense_safe=*/false);
-        return typed_out;
+    if (needs_post_cast)
+        typed_out = gpu::encode_store(context, batch, out_buf.get(), plan.out_dtype, elements, /*dense_safe=*/false);
+    bool bad_input = false;
+    overflow_reason = single_in.run(batch, [&](const array::ConvertReport& values) -> std::string {
+        const char* error = values.filter_input_range_error();
+        bad_input = error != nullptr;
+        if (!error && finite_only && values.has_nonfinite) return nonfinite_reason;
+        return error ? error : check_composite_gain_range(plan, values, input_is_double, allow_cpu_fallback);
+    });
+    if (!overflow_reason.empty()) {
+        if (!allow_cpu_fallback) {
+            throw Error(SM_ENOTSUP, bad_input
+                                        ? overflow_reason
+                                        : "values exceed single-precision range; forced GPU cannot fall back to CPU");
+        }
+        return BufferPtr{};
     }
-    return out_buf;
+    operation.complete();
+    return needs_post_cast ? std::move(typed_out) : std::move(out_buf);
 }
 } // namespace sm::detail::ndimage

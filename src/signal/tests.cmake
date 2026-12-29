@@ -7,3 +7,7 @@ if(SM_ENABLE_METAL)
   target_include_directories(sm_signal_convolve_test SYSTEM PRIVATE "${SM_METAL_CPP_DIR}")
 endif()
 sm_add_gpu_test(signal_convolve sm_signal_convolve_test PLAIN VALIDATED)
+if(SM_ENABLE_METAL)
+  # Keep this shader-validation workload off the queue of other GPU tests.
+  set_tests_properties(signal_convolve_validated PROPERTIES RUN_SERIAL TRUE)
+endif()

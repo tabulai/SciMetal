@@ -3,6 +3,7 @@
 #include "sm/detail/backend.hpp"
 
 namespace sm::detail {
+RawAllocation allocate_ready_metal(uint64_t capacity) { return allocate_metal(capacity); }
 RawAllocation allocate_metal(uint64_t) {
     throw Error(SM_ENOTSUP, "Metal storage is disabled in this build");
 }
@@ -12,6 +13,7 @@ void prepare_cached_metal(RawAllocation&) {
 void discard_cached_metal(RawAllocation&) {
     throw Error(SM_ENOTSUP, "Metal storage is disabled in this build");
 }
+void map_for_gpu(void*) {}
 RawAllocation wrap_metal_pages(const void*, uint64_t, std::shared_ptr<void>) {
     throw Error(SM_ENOTSUP, "Metal no-copy storage is disabled in this build");
 }

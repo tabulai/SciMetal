@@ -2,6 +2,7 @@
 // Executes pad/OA-chunk -> forward FFT(in1) -> forward FFT(in2) ->
 // spectral multiply -> inverse FFT -> OA-combine/crop/widen in ONE gpu::Batch.
 #include "fft_conv.hpp"
+#include "fused_conv.hpp"
 #include "signal_kernels.h"
 #include "core/router.hpp"
 #include "fft/engine.hpp"
@@ -235,6 +236,10 @@ void build_logical_spec_shapes(const FftConvPlan& plan, std::vector<uint32_t>& d
     d_b.resize(w);
 }
 
+std::optional<fused::Problem> describe(const sm_array& in1, const sm_array& in2, const FftConvPlan& plan) {
+    return plan.swapped ? fused::describe(in2, in1, plan) : fused::describe(in1, in2, plan);
+}
+
 } // namespace
 
 BufferPtr run_fft_conv_gpu(sm_context* context, const sm_array& in1_orig, const sm_array& in2_orig,
@@ -255,6 +260,15 @@ BufferPtr run_fft_conv_gpu(sm_context* context, const sm_array& in1_orig, const 
     }
     if (route_options.execution == SM_EXECUTION_AUTO && plan_in.effective_fft_elements < fft_gpu_min_elements) {
         throw Error(SM_ENOTSUP, "the signal FFT convolution is below the GPU crossover; SciPy's is used");
+    }
+    if (route_options.precision != SM_PRECISION_STRICT) {
+        const auto problem = describe(in1_orig, in2_orig, plan_in);
+        BufferPtr result = problem ? fused::run_gpu(context, *problem, plan_in.effective_fft_elements) : BufferPtr{};
+        if (result) {
+            if (out_nf_flags) *out_nf_flags = 0; // it takes finite values only
+            out_compute_dtype = array::single_of(plan_in.out_dtype);
+            return result;
+        }
     }
 
     const fft::Limits limits = fft::device_limits();
@@ -618,6 +632,62 @@ BufferPtr run_fft_conv_gpu(sm_context* context, const sm_array& in1_orig, const 
         }
         throw;
     }
+}
+
+namespace {
+// Elements of the full result, by which the Python layer keeps small calls with SciPy.
+double full_elements(const FftConvPlan& plan) {
+    double total = 1;
+    for (uint32_t a = 0; a < plan.ndim; ++a) {
+        const uint64_t n1 = plan.s1.dims[a], n2 = plan.s2.dims[a];
+        total *= static_cast<double>((plan.axis_mask >> a & 1) != 0 ? n1 + n2 - 1 : std::max(n1, n2));
+    }
+    return total;
+}
+} // namespace
+
+BufferPtr run_fft_conv(sm_context* context, const sm_array& in1, const sm_array& in2,
+                       const FftConvPlan& plan, const sm_route_options& route_options, uint32_t& out_engine,
+                       uint32_t& out_compute_dtype, uint32_t* out_nf_flags) {
+    const fused::Only only = fused::only_engine();
+    if (route_options.execution == SM_EXECUTION_AUTO && route_options.precision != SM_PRECISION_STRICT &&
+        storage_kind(context) == SM_BUFFER_METAL && only != fused::Only::gpu) {
+        const auto problem = describe(in1, in2, plan);
+        // Calls too small for the GPU keep the double precision that SciPy gives them.
+        const bool exact = std::min(full_elements(plan), static_cast<double>(plan.effective_fft_elements)) <
+                           static_cast<double>(fft_gpu_min_elements);
+        // A result much smaller than its transforms (mode 'valid', nearly equal lengths) keeps its route.
+        if (problem && plan.out_shape.elements >= (plan.s1.elements + plan.s2.elements) / 16) {
+            const double limit = exact || only == fused::Only::cpu ? INFINITY : fused::gpu_time(*problem, plan.effective_fft_elements);
+            BufferPtr result = fused::run_cpu(context, *problem, limit, exact, out_compute_dtype);
+            if (result) {
+                if (out_nf_flags) *out_nf_flags = 0; // it takes finite values only
+                out_engine = SM_EXECUTION_CPU;
+                return result;
+            }
+        }
+        if (problem && exact) throw Error(SM_ENOTSUP, "the signal FFT convolution is below the GPU crossover; SciPy's is used");
+    }
+    out_engine = SM_EXECUTION_GPU;
+    return run_fft_conv_gpu(context, in1, in2, plan, route_options, out_compute_dtype, out_nf_flags);
+}
+
+BufferPtr run_fft_conv_within(sm_context* context, const sm_array& in1, const sm_array& in2, const FftConvPlan& plan,
+                              double time_limit, bool exact, uint32_t& out_engine, uint32_t& out_compute_dtype) {
+    if (plan.axis_count == 0 || storage_kind(context) != SM_BUFFER_METAL) return {};
+    const auto problem = describe(in1, in2, plan);
+    if (!problem) return {};
+    const fused::Only only = fused::only_engine();
+    const double cpu = only == fused::Only::gpu ? INFINITY : fused::cpu_time(*problem, exact);
+    const double gpu = exact || only == fused::Only::cpu ? INFINITY : fused::gpu_time(*problem, UINT64_MAX);
+    if (std::min(cpu, gpu) > time_limit) return {};
+    if (cpu <= gpu) {
+        out_engine = SM_EXECUTION_CPU;
+        return fused::run_cpu(context, *problem, INFINITY, exact, out_compute_dtype);
+    }
+    out_engine = SM_EXECUTION_GPU;
+    out_compute_dtype = array::single_of(plan.out_dtype);
+    return fused::run_gpu(context, *problem, UINT64_MAX);
 }
 
 } // namespace sm::detail::signal

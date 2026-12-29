@@ -24,14 +24,21 @@ extern "C" {
  *   precision or whose gain exceeds single-precision range are re-routed to the
  *   CPU engine under SM_EXECUTION_AUTO (recording the reason in sm_route_info)
  *   or return SM_ENOTSUP under SM_EXECUTION_GPU.
- * - FFT / Overlap-Add GPU: GPU-only (single precision). In one command buffer
+ * - FFT / Overlap-Add GPU: single precision. In one command buffer
  *   per call, pads/chunks inputs, runs forward FFTs, multiplies spectra, runs
  *   inverse FFT, and overlap-adds / crops / widens to the promoted output
  *   dtype. Error is O(u * max|output|) (typically ~1e-6 * max|output| or
  *   ~1e-6 * ||in1||_2 * ||in2||_2); entries much smaller than max|output| can
- *   be dominated by u * max|output|. Double-precision calls under
- *   SM_PRECISION_STRICT, SM_EXECUTION_CPU, builds without Metal, calls below
- *   the GPU crossover, or double-precision inputs whose magnitudes fall outside
+ *   be dominated by u * max|output|. Outside strict precision, finite inputs
+ *   that are both real or both complex, along one or two axes, take fused
+ *   kernels with fewer passes over memory and a smaller error.
+ * - FFT CPU: takes such calls under SM_EXECUTION_AUTO without strict precision
+ *   if it expects to finish before the GPU, and reports SM_EXECUTION_CPU. Calls
+ *   below the GPU crossover are computed in input precision, others in input
+ *   or single precision (see compute_dtype).
+ * - Double-precision FFT calls under SM_PRECISION_STRICT, any FFT call under
+ *   SM_EXECUTION_CPU, builds without Metal, calls below the GPU crossover that
+ *   the CPU engine does not take, or double-precision inputs whose magnitudes fall outside
  *   [2^-100, 2^96] or whose product peak1 * peak2 * overlap_elems > 2^124
  *   return SM_ENOTSUP so callers fall through to SciPy (threaded via
  *   scipy.fft.set_workers).
@@ -97,11 +104,12 @@ sm_status sm_signal_convolve(sm_context* context, const sm_array* in1, const sm_
                              sm_array_result* out, sm_route_info* info);
 
 /* Direct 2-D convolution or correlation with the accumulation order from the official
- * SciPy 1.18.1 macOS arm64 _sigtools builds. Both inputs must have the same
- * dtype (SM_FLOAT32 or SM_FLOAT64). Use strict precision, CPU or AUTO
- * execution, and SM_SIGNAL_CENTER_2D_CORR for the 2-D modes. The caller
- * verifies the reference build. Nondefault FPCR or nonfinite output returns
- * SM_ENOTSUP so the caller can delegate to SciPy. */
+ * SciPy 1.18.1 macOS arm64 _sigtools builds. The inputs may have any real
+ * dtypes that NumPy promotes to SM_FLOAT32 or SM_FLOAT64, which is the dtype of
+ * the arithmetic and of the result. Use strict precision, CPU or AUTO execution,
+ * and SM_SIGNAL_CENTER_2D_CORR for the 2-D modes. The caller verifies the
+ * reference build. Nondefault FPCR or nonfinite output returns SM_ENOTSUP so the
+ * caller can delegate to SciPy. */
 sm_status sm_signal_convolve_scipy_fir(sm_context* context, const sm_array* in1, const sm_array* in2,
                                        const sm_signal_conv_options* options, const sm_route_options* route_options,
                                        sm_array_result* out, sm_route_info* info);
@@ -117,6 +125,56 @@ sm_status sm_signal_fftconvolve(sm_context* context, const sm_array* in1, const 
  * GPU only, fast/refined policies. Uses the existing array ABI. */
 sm_status sm_signal_freqz_sos(sm_context* context, const sm_array* sos, const sm_array* phase,
                               const sm_route_options* options, sm_array_result* out, sm_route_info* info);
+
+/* The frequencies of a response sweep: `points` values in the dtype of the
+ * sections, in the caller's units of `sample_rate`, or, when `values` is null,
+ * the even grid i * step in radians. */
+typedef struct sm_sos_grid {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint64_t points;
+    const void* values;
+    double step;
+    double sample_rate;
+    uint64_t reserved[2];
+} sm_sos_grid;
+
+/* scipy.signal.freqz_sos for float32 or float64 sections (1..128, 6): the
+ * reported frequencies (same dtype) and the complex response (complex64 or
+ * complex128). The CPU engine performs NumPy's own sequence of rounded
+ * operations, so its results equal SciPy's on the NumPy builds it was written
+ * against (2.x arm64 wheels); callers compare a sample before relying on it.
+ * SM_EXECUTION_GPU selects the single-precision kernel of sm_signal_freqz_sos
+ * with its guards. Non-finite responses decline with SM_ENOTSUP. */
+sm_status sm_signal_sos_sweep(sm_context* context, const sm_array* sos, const sm_sos_grid* grid,
+                              const sm_route_options* options, sm_array_result* frequencies,
+                              sm_array_result* response, sm_route_info* info);
+
+/* A Savitzky-Golay filter: out[i] is the sum of weights[j] * x[i - (window - 1)
+ * / 2 + j]. left and right, both or neither, give the first and last window / 2
+ * outputs of a line as linear maps of its first and last `window` samples: rows
+ * of `window` weights. Without them `mode` (an sm_ndimage_mode) and `cval`
+ * extend the line. */
+typedef struct sm_savgol_plan {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint64_t window;
+    const double* weights;
+    const double* left;
+    const double* right;
+    uint32_t mode;
+    uint32_t reserved0;
+    double cval;
+    uint64_t reserved[2];
+} sm_savgol_plan;
+
+/* Filters a float32 or float64 array along its last axis on the CPU. Results
+ * away from fitted ends carry the bits of scipy.ndimage.convolve1d, except that
+ * SM_EXECUTION_AUTO computes large inputs in single precision, unless their
+ * values make that inaccurate; the route info reports it as the compute dtype.
+ * SM_ENOTSUP for short lines, non-finite fitted ends and SM_EXECUTION_GPU. */
+sm_status sm_signal_savgol_filter(sm_context* context, const sm_array* in, const sm_savgol_plan* plan,
+                                  const sm_route_options* options, sm_array_result* out, sm_route_info* info);
 
 sm_status sm_signal_choose_conv_method(sm_context* context, uint32_t dtype1, uint32_t ndim1, const uint64_t* shape1,
                                        uint32_t dtype2, uint32_t ndim2, const uint64_t* shape2, uint32_t mode,

@@ -3,6 +3,9 @@
 #include "sm_kernels.h"
 using namespace metal;
 
+// gpu::doorbell(): a dispatch that only wakes the GPU.
+kernel void sm_doorbell() {}
+
 kernel void sm_smoke_saxpy2d(constant SMSmokeParams& p [[buffer(0)]],
                              device const float* x [[buffer(1)]],
                              device float* y [[buffer(2)]],

@@ -3,6 +3,7 @@
 #include "sm_signal.h"
 #include "core/array.hpp"
 #include "fft/plan.hpp"
+#include "signal/fir_cpu.hpp"
 #if defined(SM_TEST_METAL)
 #include "fft/engine.hpp"
 #include "runtime/metal_compute.hpp"
@@ -337,6 +338,28 @@ void test_next_fast_len() {
     const fft::Limits reduced{2048, 1024};
     CHECK(fft::next_fast_len(2000, true, true, reduced) == 2000);
     CHECK(fft::next_fast_len(2049, true, true, reduced) == 4096);
+}
+
+template <class T> void test_fir_edges() {
+    // Full correlation starts before x. Exercise both partial blocks and
+    // blocks with no common taps, including the smaller vector tails.
+    for (int64_t n : {17, 65, 257}) {
+        for (int64_t taps : {2, 17, 66}) {
+            const sm::detail::signal::Fir fir{n, taps, 1 - taps, n + taps - 1};
+            std::vector<T> x(n), w(taps), out(fir.outputs);
+            for (int64_t i = 0; i < n; ++i) x[i] = static_cast<T>(std::sin(i + 1.0));
+            for (int64_t k = 0; k < taps; ++k) w[k] = static_cast<T>(std::cos(k + 1.0));
+            sm::detail::signal::run_fir(fir, x.data(), w.data(), out.data());
+            for (int64_t i = 0; i < fir.outputs; ++i) {
+                T expected = 0;
+                for (int64_t k = 0; k < taps; ++k) {
+                    const int64_t at = i + fir.start + k;
+                    if (at >= 0 && at < n) expected = std::fma(x[at], w[k], expected);
+                }
+                CHECK(std::memcmp(&expected, &out[i], sizeof(T)) == 0);
+            }
+        }
+    }
 }
 
 void test_strict_correlate2d_swapped_valid() {
@@ -994,8 +1017,30 @@ void test_fft_and_oa_gpu() {
         CHECK(sm_signal_fftconvolve(ctx, &a1, &a2, &opts, &r, &out, nullptr) == SM_ENOTSUP);
         r = route_opts(SM_EXECUTION_CPU, SM_PRECISION_FAST);
         CHECK(sm_signal_fftconvolve(ctx, &a1, &a2, &opts, &r, &out, nullptr) == SM_ENOTSUP);
-        r = route_opts(SM_EXECUTION_AUTO, SM_PRECISION_FAST);
+        r = route_opts(SM_EXECUTION_AUTO, SM_PRECISION_STRICT);
         CHECK(sm_signal_fftconvolve(ctx, &a1, &a2, &opts, &r, &out, nullptr) == SM_ENOTSUP);
+        // Below the crossover the CPU engine does not take one real and one complex input...
+        r = route_opts(SM_EXECUTION_AUTO, SM_PRECISION_FAST);
+        const auto b3 = pack(d2, SM_COMPLEX128);
+        const sm_array a3 = describe({17}, SM_COMPLEX128, b3.data());
+        CHECK(sm_signal_fftconvolve(ctx, &a1, &a3, &opts, &r, &out, nullptr) == SM_ENOTSUP);
+        // ... but others, in double precision and without the GPU.
+        {
+            std::vector<uint64_t> ref_shape;
+            const auto ref = ref_conv(d1, {64}, d2, {17}, SM_SIGNAL_FULL, false, SM_SIGNAL_BOUNDARY_FILL,
+                                      {0, 0}, SM_SIGNAL_CENTER_ND, {}, ref_shape);
+            const auto before = exec_info();
+            sm_route_info info = new_info();
+            CHECK(sm_signal_fftconvolve(ctx, &a1, &a2, &opts, &r, &out, &info) == SM_OK);
+            CHECK(info.engine == SM_EXECUTION_CPU);
+            CHECK(info.compute_dtype == SM_FLOAT64);
+            CHECK(exec_info().gpu_command_buffers == before.gpu_command_buffers);
+            const auto got = unpack(out);
+            sm_buffer_release(out.buffer);
+            out = {};
+            CHECK(got.size() == ref.size());
+            CHECK(max_abs_diff(got, ref) <= 1e-14 * std::max(1.0, max_norm(ref)));
+        }
 
         // Magnitude > 2^96
         std::vector<double> huge(64, 1e30);
@@ -1661,6 +1706,8 @@ int main() {
     CHECK(sm_context_create(&opts, &ctx) == SM_OK);
 
     test_next_fast_len();
+    test_fir_edges<float>();
+    test_fir_edges<double>();
     test_direct_paths();
     test_strict_correlate2d_swapped_valid();
     test_mixed_real_complex_nan_semantics();

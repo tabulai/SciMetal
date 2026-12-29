@@ -88,6 +88,23 @@ MTL::ComputePipelineState* resolve_pipeline(const char* kernel, const Specializa
 // one, lowers it. Builds the pipeline if needed.
 uint32_t max_threads_per_group(const char* kernel, const Specialization* specialization = nullptr);
 
+// Builds pipelines for kernels written at run time, whose shape depends on a
+// call's arguments. It takes milliseconds (tens of them the first time macOS
+// sees the source) and may run on any thread. The caller caches the result;
+// the pipelines stay valid for the life of the process.
+std::vector<MTL::ComputePipelineState*> compile_pipelines(const std::string& source,
+                                                          std::initializer_list<const char*> kernels);
+
+// Wakes an idle GPU while the caller is still preparing its input: the GPU
+// powers down after about 2 ms and then takes a further 0.35-0.5 ms to start a
+// command buffer. Returns at once; does nothing while the GPU is still awake.
+void doorbell() noexcept;
+// Device, library, queue, first command buffer and the most used pipelines, on another thread.
+void warm_up() noexcept;
+void warm_up_finish() noexcept;
+// Keeps the GPU awake for this long after each call (0, the default, does not).
+void set_linger(uint64_t nanoseconds) noexcept;
+
 class Batch {
 public:
     explicit Batch(sm_context*);
@@ -164,7 +181,20 @@ public:
         uint64_t host_wait_ns = 0;  // commit -> waitUntilCompleted
         uint64_t complete_ns = 0;   // complete_sync_gpu_batch
     };
-    void commit_and_wait(Timing* timing = nullptr);
+    void commit_and_wait(Timing* timing = nullptr) { commit(timing); wait(timing); }
+    // The same in two steps, so the CPU can go on preparing input for the next
+    // batch while this one runs. Buffers a batch binds must outlive its wait():
+    // declare batches after them, since a batch destroyed early waits first.
+    void commit(Timing* timing = nullptr);
+    void wait(Timing* timing = nullptr);
+    // wait() for a batch whose last dispatch stores `value` in *flag: returns
+    // as soon as the flag shows, 0.1 ms before Metal reports the command
+    // buffer complete. Requires keep_resources() before commit(), so that the
+    // command buffer itself keeps what it binds alive until then. Falls back
+    // to waiting for completion after a few milliseconds (rendezvous.hpp).
+    void wait_flag(const volatile uint32_t* flag, uint32_t value, Timing* timing = nullptr);
+    void keep_resources() { retained_ = true; }
+    bool committed() const { return committed_; }
     // Commits without waiting, signaling the runtime MTLSharedEvent and marking
     // `outputs` with that producer event so downstream GPU batches chain via
     // encodeWait and host reads synchronize automatically.
@@ -172,6 +202,10 @@ public:
     void commit_async(const std::vector<const sm_buffer*>& outputs);
 
 private:
+    PreparedGpuBatch prepared_;
+    uint64_t submitted_ns_ = 0;
+    bool waited_ = false;
+    bool retained_ = false;
     template<class Params> static constexpr void check_params() {
         static_assert(std::is_trivially_copyable_v<Params>, "kernel parameters are copied with setBytes");
         static_assert(sizeof(Params) % 8 == 0, "kernel parameter structs are a multiple of 8 bytes");

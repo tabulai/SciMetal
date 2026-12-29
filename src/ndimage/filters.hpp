@@ -8,6 +8,7 @@
 #include "sm_ndimage.h"
 #include "core/array.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -79,6 +80,36 @@ inline bool minmax_identity(const Pass& pass) noexcept {
            (pass.size == 1 || (pass.length == 1 && pass.mode != SM_NDIMAGE_CONSTANT));
 }
 
+// A pass with the same samples in the window at every position, and no more than
+// 2 * length + 1 positions if the window reaches past both ends everywhere. For
+// filters that only ask which samples there are, not where or how often.
+inline Pass shortened(Pass pass) noexcept {
+    const uint64_t n = pass.length;
+    if (!n || pass.size <= n) return pass;
+    switch (pass.mode) {
+    case SM_NDIMAGE_REFLECT: // repeats after 2 n positions
+        if (pass.size >= 2 * n) pass.before = pass.after = n;
+        break;
+    case SM_NDIMAGE_MIRROR:
+        if (n > 1 && pass.size >= 2 * n - 2) pass.before = pass.after = n - 1;
+        break;
+    case SM_NDIMAGE_WRAP:
+        pass.before = n / 2, pass.after = n - 1 - n / 2;
+        break;
+    default: // one value beyond each end, the constant or the last sample
+        pass.before = std::min(pass.before, n), pass.after = std::min(pass.after, n);
+    }
+    pass.size = pass.before + pass.after + 1;
+    return pass;
+}
+// Whether that changes some window, and with it perhaps the sample it begins with.
+inline bool shortens(const std::vector<Pass>& passes) noexcept {
+    return std::any_of(passes.begin(), passes.end(), [](const Pass& pass) {
+        const Pass less = shortened(pass);
+        return (pass.kind == SM_NDIMAGE_MINIMUM || pass.kind == SM_NDIMAGE_MAXIMUM) && (less.size != pass.size || less.before != pass.before);
+    });
+}
+
 // True when a 1-D min/max pass is eligible for the 2-pass van Herk GPU path
 // (window > 64, enough blocks for GPU occupancy, and extended buffer fits 32-bit indices).
 inline bool gpu_minmax_use_vanherk(const Pass& pass) noexcept {
@@ -98,20 +129,36 @@ inline bool gpu_minmax_use_vanherk(const Pass& pass) noexcept {
     return total_blocks >= 512;
 }
 
-// CPU engine: every pass in double precision on the performance cores.
-BufferPtr run_cpu(sm_context*, const Plan&, const void* input);
-BufferPtr run_cpu_composite(sm_context*, const CompositePlan&, const void* input);
+// CPU engine: every pass in double precision on the performance cores. Minima and maxima
+// `like_gpu` may give a zero of either sign where the window holds both, and in every pass
+// the NaN that a window begins with, or else ignore NaNs; SciPy's have them in other places.
+BufferPtr run_cpu(sm_context*, const Plan&, const void* input, bool like_gpu = false);
+BufferPtr run_cpu_composite(sm_context*, const CompositePlan&, const void* input, bool like_gpu = false);
+
+// Minimum and maximum passes in the array's own type (minmax_simd.cpp). They return
+// false, with `output` undefined, for plans and data they leave to the passes above.
+bool run_cpu_minmax(sm_context*, const Plan&, const void* input, void* output, bool like_gpu);
+bool run_cpu_minmax_composite(sm_context*, const CompositePlan&, const void* input, void* output, bool like_gpu);
+// One such pass over floating-point data with NaNs or zeros of both signs, in SciPy's order
+// (minmax_exact.cpp). Its result replaces the output (sign 0), or is added to it (1) or
+// subtracted from it (-1). False, with the output untouched if sign is not 0, for what it leaves.
+bool run_cpu_minmax_exact(const Pass&, uint32_t dtype, const void* input, void* output, int sign);
 
 // GPU engine: single precision, one command buffer. gpu_supports says whether
 // the plan fits the kernels' 32-bit indexing and the single-buffer time budget.
 // If the input range or filter gain rules out float32 execution: when
 // `allow_cpu_fallback` is true (SM_EXECUTION_AUTO), returns null and writes the
 // reason to `overflow_reason` before any GPU operation begins; when false
-// (SM_EXECUTION_GPU), throws SM_ENOTSUP.
+// (SM_EXECUTION_GPU), throws SM_ENOTSUP. A caller that passes `engine` allows
+// the performance cores to take part of the work, or all of it, still in single
+// precision (filters_cpu_fir.hpp): it is set to SM_EXECUTION_CPU if the GPU had
+// no part in the result. `finite_only` refuses NaN and infinities as well (only
+// NaN for minimum and maximum filters).
 bool gpu_supports(const Plan&) noexcept;
 bool gpu_supports_composite(const CompositePlan&) noexcept;
 BufferPtr run_gpu(sm_context*, const Plan&, const sm_array& input, bool allow_cpu_fallback,
-                  std::string& overflow_reason, bool dense_safe = false);
+                  std::string& overflow_reason, bool dense_safe = false, uint32_t* engine = nullptr,
+                  bool finite_only = false);
 BufferPtr run_gpu_composite(sm_context*, const CompositePlan&, const sm_array& input, bool allow_cpu_fallback,
-                            std::string& overflow_reason);
+                            std::string& overflow_reason, uint32_t* engine = nullptr, bool finite_only = false);
 } // namespace sm::detail::ndimage

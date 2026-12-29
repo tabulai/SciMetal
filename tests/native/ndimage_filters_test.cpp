@@ -634,6 +634,7 @@ void test_routing() {
     g0.weights = g1.weights = gaussian(12, 3.0, 0);
 
     // AUTO keeps a small array on the CPU under every policy; forced CPU is honoured.
+    unsetenv("SCIMETAL_SUMS");
     for (uint32_t precision : {SM_PRECISION_FAST, SM_PRECISION_REFINED, SM_PRECISION_STRICT}) {
         for (uint32_t execution : {SM_EXECUTION_AUTO, SM_EXECUTION_CPU}) {
             const Outcome outcome = run(small_data, small, SM_FLOAT64, {g0, g1}, execution, precision);
@@ -641,6 +642,7 @@ void test_routing() {
             CHECK(outcome.info.compute_dtype == SM_FLOAT64);
         }
     }
+    setenv("SCIMETAL_SUMS", "single", 1);
     // The CPU engine does not depend on scheduling: repeated runs are identical.
     {
         const std::vector<uint64_t> shape = {257, 300};
@@ -677,28 +679,42 @@ void test_routing() {
         CHECK(after.gpu_command_buffers == before.gpu_command_buffers + 1);
         CHECK(after.gpu_dispatches == before.gpu_dispatches + 3);
     }
-    // AUTO on a large array: the GPU under fast and refined, the CPU under
+    // AUTO on a large array: single precision under fast and refined, on the
+    // GPU, the performance cores or both; the CPU's double precision under
     // strict for both dtypes (SciPy's float32 results come from double sums).
     {
         const std::vector<uint64_t> large = {1536, 2048};
         const std::vector<double> data = make_data(product(large), 5);
         const Outcome fast = run(data, large, SM_FLOAT64, {g0, g1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST);
-        CHECK(fast.status == SM_OK && fast.info.engine == SM_EXECUTION_GPU && fast.info.compute_dtype == SM_FLOAT32);
+        CHECK(fast.status == SM_OK && fast.info.compute_dtype == SM_FLOAT32);
         const Outcome strict = run(data, large, SM_FLOAT64, {g0, g1}, SM_EXECUTION_AUTO, SM_PRECISION_STRICT);
         CHECK(strict.status == SM_OK && strict.info.engine == SM_EXECUTION_CPU);
         CHECK(max_difference(fast.values, strict.values) <= budget(data, large, {g0, g1}, unit32, false));
         const Outcome strict32 = run(data, large, SM_FLOAT32, {g0, g1}, SM_EXECUTION_AUTO, SM_PRECISION_STRICT);
         CHECK(strict32.status == SM_OK && strict32.info.engine == SM_EXECUTION_CPU);
         const Outcome refined = run(data, large, SM_FLOAT32, {g0, g1}, SM_EXECUTION_AUTO, SM_PRECISION_REFINED);
-        CHECK(refined.status == SM_OK && refined.info.engine == SM_EXECUTION_GPU);
+        CHECK(refined.status == SM_OK && refined.info.compute_dtype == SM_FLOAT32);
         // A long uniform window stays on the CPU, whose running sum does not
         // grow with the window, even in a call that is otherwise GPU-sized.
         Spec wide;
         wide.kind = SM_NDIMAGE_UNIFORM;
         wide.axis = 1;
         wide.size = 2001;
+        unsetenv("SCIMETAL_SUMS"); // as the router expects
         const Outcome uniform = run(data, large, SM_FLOAT64, {g0, wide}, SM_EXECUTION_AUTO, SM_PRECISION_FAST);
         CHECK(uniform.status == SM_OK && uniform.info.engine == SM_EXECUTION_CPU);
+        CHECK(uniform.info.compute_dtype == SM_FLOAT64);
+        // Mirrored windows of a few dozen taps are what single precision gains most on, a single pass of 3 taps the least.
+        Spec long0 = g0, long1 = g1, brief;
+        long0.weights = long1.weights = std::vector<double>(41, 1.0 / 41);
+        brief.axis = 1;
+        brief.weights = {0.25, 0.5, 0.25};
+        CHECK(run(data, large, SM_FLOAT64, {long0, long1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype == SM_FLOAT32);
+        CHECK(run(data, large, SM_FLOAT64, {brief}, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype == SM_FLOAT64);
+        CHECK(run(small_data, small, SM_FLOAT64, {long0, long1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype == SM_FLOAT64);
+        setenv("SCIMETAL_SUMS", "exact", 1);
+        CHECK(run(data, large, SM_FLOAT64, {long0, long1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype == SM_FLOAT64);
+        setenv("SCIMETAL_SUMS", "single", 1);
     }
     // Released results and scratch return to the buffer cache: steady-state
     // calls allocate nothing.
@@ -726,11 +742,11 @@ void test_overflow_guard() {
     g1.axis = 1;
     g0.weights = g1.weights = gaussian(12, 3.0, 0);
 
-    // Normal data runs on GPU with empty reason.
+    // Normal data runs in single precision with empty reason.
     {
         const std::vector<double> normal = make_data(n, 7);
         const Outcome ok = run(normal, large, SM_FLOAT64, {g0, g1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST);
-        CHECK(ok.status == SM_OK && ok.info.engine == SM_EXECUTION_GPU && ok.info.compute_dtype == SM_FLOAT32);
+        CHECK(ok.status == SM_OK && ok.info.compute_dtype == SM_FLOAT32);
         CHECK(ok.info.reason[0] == '\0');
     }
 
@@ -808,7 +824,8 @@ void test_overflow_guard() {
         CHECK(run(data, large, SM_FLOAT64, {wpass}, SM_EXECUTION_GPU, SM_PRECISION_FAST).status == SM_ENOTSUP);
     }
 
-    // 4. Pre-existing [inf, -inf, nan] with cval=inf must still run on the GPU!
+    // 4. Pre-existing [inf, -inf, nan] with cval=inf must still run in single precision,
+    // under AUTO (on the GPU, the performance cores or both) as on the GPU alone.
     {
         std::vector<double> data = make_data(n, 8);
         data[10] = std::numeric_limits<double>::infinity();
@@ -817,35 +834,41 @@ void test_overflow_guard() {
         Spec cpass = g0;
         cpass.mode = SM_NDIMAGE_CONSTANT;
         cpass.cval = std::numeric_limits<double>::infinity();
-        const sm_execution_info before = counters();
-        const Outcome special = run(data, large, SM_FLOAT64, {cpass, g1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST);
-        const sm_execution_info after = counters();
-        CHECK(special.status == SM_OK && special.info.engine == SM_EXECUTION_GPU);
-        CHECK(special.info.compute_dtype == SM_FLOAT32 && special.info.reason[0] == '\0');
-        CHECK(after.gpu_operations == before.gpu_operations + 1);
+        for (uint32_t execution : {SM_EXECUTION_AUTO, SM_EXECUTION_GPU}) {
+            const sm_execution_info before = counters();
+            const Outcome special = run(data, large, SM_FLOAT64, {cpass, g1}, execution, SM_PRECISION_FAST);
+            const sm_execution_info after = counters();
+            CHECK(special.status == SM_OK && (execution == SM_EXECUTION_AUTO || special.info.engine == SM_EXECUTION_GPU));
+            CHECK(special.info.compute_dtype == SM_FLOAT32 && special.info.reason[0] == '\0');
+            CHECK(after.gpu_operations == before.gpu_operations + (special.info.engine == SM_EXECUTION_GPU));
+        }
     }
 
-    // 5. mode != CONSTANT with cval = 1e39 stays on GPU; mode == CONSTANT with cval = -1e39 re-routes/declines.
+    // 5. mode != CONSTANT with cval = 1e39 stays in single precision; mode == CONSTANT with cval = -1e39
+    // re-routes/declines.
     {
         const std::vector<double> data = make_data(n, 9);
         Spec rpass = g0;
         rpass.mode = SM_NDIMAGE_REFLECT;
         rpass.cval = 1e39;
-        const sm_execution_info before = counters();
-        const Outcome reflect_ok = run(data, large, SM_FLOAT64, {rpass, g1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST);
-        const sm_execution_info after = counters();
-        CHECK(reflect_ok.status == SM_OK && reflect_ok.info.engine == SM_EXECUTION_GPU);
-        CHECK(reflect_ok.info.compute_dtype == SM_FLOAT32 && reflect_ok.info.reason[0] == '\0');
-        CHECK(after.gpu_operations == before.gpu_operations + 1);
+        for (uint32_t execution : {SM_EXECUTION_AUTO, SM_EXECUTION_GPU}) {
+            const sm_execution_info before = counters();
+            const Outcome reflect_ok = run(data, large, SM_FLOAT64, {rpass, g1}, execution, SM_PRECISION_FAST);
+            const sm_execution_info after = counters();
+            CHECK(reflect_ok.status == SM_OK && (execution == SM_EXECUTION_AUTO || reflect_ok.info.engine == SM_EXECUTION_GPU));
+            CHECK(reflect_ok.info.compute_dtype == SM_FLOAT32 && reflect_ok.info.reason[0] == '\0');
+            CHECK(after.gpu_operations == before.gpu_operations + (reflect_ok.info.engine == SM_EXECUTION_GPU));
+        }
 
         Spec neg_cpass = g0;
         neg_cpass.mode = SM_NDIMAGE_CONSTANT;
         neg_cpass.cval = -1e39;
         const Outcome cpu_ref = run(data, large, SM_FLOAT64, {neg_cpass, g1}, SM_EXECUTION_CPU, SM_PRECISION_FAST);
+        const sm_execution_info before = counters();
         const Outcome auto_neg = run(data, large, SM_FLOAT64, {neg_cpass, g1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST);
         CHECK(auto_neg.status == SM_OK && auto_neg.info.engine == SM_EXECUTION_CPU);
         CHECK(auto_neg.info.compute_dtype == SM_FLOAT64 && auto_neg.info.reason[0] != '\0');
-        CHECK(counters().gpu_operations == after.gpu_operations);
+        CHECK(counters().gpu_operations == before.gpu_operations);
         CHECK(auto_neg.values == cpu_ref.values);
         CHECK(run(data, large, SM_FLOAT64, {neg_cpass, g1}, SM_EXECUTION_GPU, SM_PRECISION_FAST).status == SM_ENOTSUP);
     }
@@ -860,7 +883,7 @@ void test_overflow_guard() {
         u1.axis = 1;
         u1.size = 5;
         const std::vector<double> normal = make_data(n, 10);
-        CHECK(run(normal, large, SM_FLOAT64, {u0, u1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.engine == SM_EXECUTION_GPU);
+        CHECK(run(normal, large, SM_FLOAT64, {u0, u1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype == SM_FLOAT32);
 
         const std::vector<double> two_e38(n, 2e38);
         const Outcome u_ref = run(two_e38, large, SM_FLOAT64, {u0, u1}, SM_EXECUTION_CPU, SM_PRECISION_FAST);
@@ -878,7 +901,7 @@ void test_overflow_guard() {
         id_sym.axis = 0;
         id_sym.weights = {0.0, 1.0, 0.0};
         const std::vector<Spec> six_id_sym(6, id_sym);
-        CHECK(run(normal, large, SM_FLOAT64, six_id_sym, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.engine == SM_EXECUTION_GPU);
+        CHECK(run(normal, large, SM_FLOAT64, six_id_sym, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype == SM_FLOAT32);
         const sm_execution_info before_id = counters();
         const Outcome id_auto = run(two_e38, large, SM_FLOAT64, six_id_sym, SM_EXECUTION_AUTO, SM_PRECISION_FAST);
         CHECK(id_auto.status == SM_OK && id_auto.info.engine == SM_EXECUTION_CPU);
@@ -894,7 +917,7 @@ void test_overflow_guard() {
         anti.axis = 0;
         anti.weights = {-0.1, 0.0, 0.1};
         const std::vector<Spec> six_anti(6, anti);
-        CHECK(run(normal, large, SM_FLOAT64, six_anti, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.engine == SM_EXECUTION_GPU);
+        CHECK(run(normal, large, SM_FLOAT64, six_anti, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype == SM_FLOAT32);
         const Outcome anti_ref = run(alt_2e38, large, SM_FLOAT64, six_anti, SM_EXECUTION_CPU, SM_PRECISION_FAST);
         const sm_execution_info before_anti = counters();
         const Outcome anti_auto = run(alt_2e38, large, SM_FLOAT64, six_anti, SM_EXECUTION_AUTO, SM_PRECISION_FAST);
@@ -920,7 +943,7 @@ void test_overflow_guard() {
         pad.axis = 0;
         pad.weights = {0.5, 0.5};
         const std::vector<Spec> gts_asym = {grow, shrink, pad, pad, pad, pad};
-        CHECK(run(normal, large, SM_FLOAT64, gts_asym, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.engine == SM_EXECUTION_GPU);
+        CHECK(run(normal, large, SM_FLOAT64, gts_asym, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype == SM_FLOAT32);
 
         const Outcome gts_ref = run(one_e38, large, SM_FLOAT64, gts_asym, SM_EXECUTION_CPU, SM_PRECISION_FAST);
         const sm_execution_info before_gts = counters();
@@ -939,7 +962,7 @@ void test_overflow_guard() {
         gauss_shrink.axis = 1;
         gauss_shrink.weights = gaussian(40, 10.0, 1);
         const std::vector<Spec> gts_gauss = {sym_grow, gauss_shrink};
-        CHECK(run(normal, large, SM_FLOAT64, gts_gauss, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.engine == SM_EXECUTION_GPU);
+        CHECK(run(normal, large, SM_FLOAT64, gts_gauss, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype == SM_FLOAT32);
 
         const Outcome gauss_ref = run(one_e38, large, SM_FLOAT64, gts_gauss, SM_EXECUTION_CPU, SM_PRECISION_FAST);
         const sm_execution_info before_gauss = counters();
@@ -960,8 +983,8 @@ void test_overflow_guard() {
 
         auto check_flt_max_guard = [&](const std::vector<uint64_t>& shape, const std::vector<double>& data,
                                        const std::vector<double>& normal_data, const std::vector<Spec>& passes) {
-            CHECK(run(normal_data, shape, SM_FLOAT64, passes, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.engine ==
-                  SM_EXECUTION_GPU);
+            CHECK(run(normal_data, shape, SM_FLOAT64, passes, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype ==
+                  SM_FLOAT32);
             const Outcome ref = run(data, shape, SM_FLOAT64, passes, SM_EXECUTION_CPU, SM_PRECISION_FAST);
             CHECK(ref.status == SM_OK);
             const sm_execution_info before = counters();
@@ -978,7 +1001,7 @@ void test_overflow_guard() {
         for (double val : {flt_max, 3.402823e38}) {
             const std::vector<double> data_large(n, val);
             const std::vector<double> data_wide(nw, val);
-            for (uint64_t sz : {uint64_t{10}, uint64_t{20}, uint64_t{24}}) {
+            for (uint64_t sz : {uint64_t{10}, uint64_t{12}, uint64_t{14}}) { // wider ones stay on the CPU's running sum
                 Spec p0, p1;
                 p0.kind = SM_NDIMAGE_UNIFORM;
                 p0.axis = 0;
@@ -1023,8 +1046,8 @@ void test_overflow_guard() {
             n1.size = 10;
             n1.mode = SM_NDIMAGE_CONSTANT;
             n1.cval = 0.0;
-            CHECK(run(unit, large, SM_FLOAT64, {n0, n1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.engine ==
-                  SM_EXECUTION_GPU);
+            CHECK(run(unit, large, SM_FLOAT64, {n0, n1}, SM_EXECUTION_AUTO, SM_PRECISION_FAST).info.compute_dtype ==
+                  SM_FLOAT32);
 
             Spec c0 = n0, c1 = n1;
             c0.cval = flt_max;
@@ -1621,7 +1644,7 @@ void test_integer_and_bool_dtypes() {
             info.struct_size = sizeof(info);
             info.abi_version = SM_ARRAY_ABI_VERSION;
             CHECK(sm_ndimage_separable_filter(ctx, &a_ok, lpasses.data(), 2, &auto_fast, &res, &info) == SM_OK);
-            CHECK(info.engine == SM_EXECUTION_GPU && info.compute_dtype == SM_FLOAT32);
+            CHECK(info.compute_dtype == SM_FLOAT32);
             sm_buffer_release(res.buffer);
         }
 
@@ -1753,6 +1776,8 @@ int main() {
     options.memory_limit_bytes = uint64_t{2} << 30;
     CHECK(sm_context_create(&options, &ctx) == SM_OK);
 
+    // Under AUTO the filters below shall reach single precision wherever they may (core/router.hpp).
+    setenv("SCIMETAL_SUMS", "single", 1);
     test_validation();
     test_grid();
     test_sequences();

@@ -1,15 +1,19 @@
 #include "metal_compute.hpp"
 #include "pipeline_cache.hpp"
 #include "../kernels/sm_kernels.h"
+#include "sm/detail/trace.hpp"
 
 #include <dispatch/dispatch.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <time.h>
 #include <unordered_map>
 
 extern "C" {
@@ -47,7 +51,9 @@ struct Runtime {
 // Created on the first GPU route: CPU execution never initializes Metal.
 Runtime& runtime() {
     require_original_process();
-    static const std::unique_ptr<Runtime> instance = [] {
+    // Never destroyed: timers and background preparation may still use it while
+    // the process exits, and the system reclaims it all then anyway.
+    static Runtime* const instance = [] {
         AutoreleasePool pool;
         auto result = std::make_unique<Runtime>();
         result->device = shared_device();
@@ -61,7 +67,7 @@ Runtime& runtime() {
         result->library = result->device->device->newLibrary(data, &error);
         dispatch_release(data);
         if (!result->library) throw Error(SM_EBACKEND, "embedded Metal library failed to load: " + describe(error));
-        return result;
+        return result.release();
     }();
     return *instance;
 }
@@ -179,6 +185,32 @@ void warm_pipeline(const char* kernel, const Specialization* specialization) { p
 MTL::ComputePipelineState* resolve_pipeline(const char* kernel, const Specialization* specialization) {
     return pipeline(kernel, specialization);
 }
+std::vector<MTL::ComputePipelineState*> compile_pipelines(const std::string& source,
+                                                          std::initializer_list<const char*> kernels) {
+    auto& state = runtime();
+    AutoreleasePool pool;
+    NS::Error* error = nullptr;
+    MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
+    options->setLanguageVersion(MTL::LanguageVersion3_1);
+    options->setMathMode(MTL::MathModeSafe); // as the embedded library is built
+    MTL::Library* library = state.device->device->newLibrary(NS::String::string(source.c_str(), NS::UTF8StringEncoding),
+                                                             options, &error);
+    options->release();
+    if (!library) throw Error(SM_EBACKEND, "Metal kernel compilation failed: " + describe(error));
+    std::vector<PipelinePtr<MTL::ComputePipelineState>> built;
+    for (const char* name : kernels) {
+        MTL::Function* function = library->newFunction(NS::String::string(name, NS::UTF8StringEncoding));
+        error = nullptr;
+        built.emplace_back(function ? state.device->device->newComputePipelineState(function, &error) : nullptr);
+        if (function) function->release();
+        if (!built.back()) break;
+    }
+    library->release();
+    if (!built.back()) throw Error(SM_EBACKEND, "Metal pipeline creation failed for a compiled kernel: " + describe(error));
+    std::vector<MTL::ComputePipelineState*> out;
+    for (auto& pipeline : built) out.push_back(pipeline.release());
+    return out;
+}
 uint32_t max_threads_per_group(const char* kernel, const Specialization* specialization) {
     return static_cast<uint32_t>(pipeline(kernel, specialization)->maxTotalThreadsPerThreadgroup());
 }
@@ -193,7 +225,7 @@ MTL::Buffer* resource(const sm_buffer* buffer, sm_context* context) {
 
 Binding bind(const sm_buffer* buffer, sm_context* context) {
     const auto view = device_view(buffer, context);
-    return {static_cast<MTL::Buffer*>(view.resource), is_scratch_slice(buffer) ? view.offset : 0, buffer};
+    return {static_cast<MTL::Buffer*>(view.resource), binds_at_offset(buffer) ? view.offset : 0, buffer};
 }
 
 Batch::Batch(sm_context* context) : context_(context) {
@@ -202,6 +234,10 @@ Batch::Batch(sm_context* context) : context_(context) {
 Batch::~Batch() {
     // An abandoned batch is never committed: no work is submitted.
     if (::getpid() != metal_process) return;
+    if (committed_ && !waited_ && command_) { // unretained references: the GPU must be done before buffers go
+        AutoreleasePool pool;
+        command_->waitUntilCompleted();
+    }
     if (command_) command_->release();
 }
 Grid Grid::linear(uint64_t threadgroups) {
@@ -396,49 +432,172 @@ PreparedGpuBatch Batch::encode_batch(const sm_buffer* const* outputs, size_t out
     rollback.prepared = nullptr;
     return prepared;
 }
-void Batch::commit_and_wait(Timing* timing) {
-    if (committed_) throw Error(SM_ESTATE, "GPU batch committed twice");
-    auto& state = runtime();
-    PreparedGpuBatch prepared;
-    std::chrono::steady_clock::time_point entered, submitted;
-    if (timing) entered = std::chrono::steady_clock::now();
-    {
+namespace {
+// CLOCK_UPTIME_RAW is the clock of GPUStartTime and GPUEndTime.
+uint64_t uptime_ns() noexcept { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+std::atomic<uint64_t> gpu_last_active_ns{0};
+constexpr uint64_t gpu_awake_ns = 1'000'000;
+
+void ring(uint64_t unless_active_within) noexcept {
+    try {
+        const uint64_t last = gpu_last_active_ns.load(std::memory_order_relaxed);
+        if (last && uptime_ns() - last < unless_active_within) return;
+        auto& state = runtime();
+        MTL::ComputePipelineState* nop = pipeline("sm_doorbell");
         AutoreleasePool pool;
         std::lock_guard submit_lock(state.submit_mutex);
-        command_ = state.queue->commandBufferWithUnretainedReferences();
-        if (!command_) throw Error(SM_EBACKEND, "Metal command buffer creation failed");
-        command_->retain();
-        prepared = encode_batch(nullptr, 0);
-        BatchRollbackGuard rollback{&prepared};
-        committed_ = true;
-        submitted = std::chrono::steady_clock::now();
-        command_->commit();
-        rollback.prepared = nullptr;
-    }
-    {
-        AutoreleasePool wait_pool;
-        command_->waitUntilCompleted();
-        const auto waited = std::chrono::steady_clock::now();
-        const uint64_t host_wait_ns = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(waited - submitted).count());
-        record_host_wait(context_, host_wait_ns);
-        const double seconds = command_->GPUEndTime() - command_->GPUStartTime();
-        const uint64_t gpu_ns = seconds > 0 ? static_cast<uint64_t>(seconds * 1e9) : 0;
-        record_gpu(context_, 0, 1, dispatches_, gpu_ns);
-        if (command_->status() != MTL::CommandBufferStatusCompleted)
-            throw Error(SM_EBACKEND, "Metal command buffer failed: " + describe(command_->error()));
-        complete_sync_gpu_batch(context_, prepared);
-        if (timing) {
-            const auto done = std::chrono::steady_clock::now();
-            timing->encode_ns = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(submitted - entered).count());
-            timing->gpu_ns = gpu_ns;
-            timing->host_wait_ns = host_wait_ns;
-            timing->complete_ns = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(done - waited).count());
-        }
+        MTL::CommandBuffer* command = state.queue->commandBufferWithUnretainedReferences();
+        MTL::ComputeCommandEncoder* encoder = command ? command->computeCommandEncoder() : nullptr;
+        if (!encoder) return;
+        encoder->setComputePipelineState(nop);
+        encoder->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
+        encoder->endEncoding();
+        command->commit();
+        gpu_last_active_ns.store(uptime_ns(), std::memory_order_relaxed);
+    } catch (...) { // only a hint: the call itself reports any real failure
     }
 }
+
+// Lingering: for a set time after each call a timer keeps ringing, so the next
+// call of an interactive or mixed CPU/GPU loop finds the GPU awake.
+constexpr uint64_t linger_tick_ns = 800'000;
+std::atomic<uint64_t> linger_ns{[] {
+    const char* value = std::getenv("SCIMETAL_GPU_LINGER_MS");
+    const double ms = value ? std::atof(value) : 0.0;
+    return ms > 0.0 ? static_cast<uint64_t>(std::min(ms, 10'000.0) * 1e6) : uint64_t{0};
+}()};
+std::atomic<uint64_t> linger_until_ns{0};
+std::atomic<bool> lingering{false};
+void start_lingering() noexcept {
+    const uint64_t span = linger_ns.load(std::memory_order_relaxed);
+    if (!span) return;
+    linger_until_ns.store(uptime_ns() + span, std::memory_order_relaxed);
+    if (lingering.exchange(true)) return;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT,
+                                                     dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+    if (!timer) { lingering.store(false); return; }
+    dispatch_set_context(timer, timer);
+    dispatch_source_set_event_handler_f(timer, [](void* context) {
+        if (uptime_ns() < linger_until_ns.load(std::memory_order_relaxed)) return ring(linger_tick_ns / 2);
+        auto* source = static_cast<dispatch_source_t>(context);
+        lingering.store(false);
+        dispatch_source_cancel(source);
+    });
+    dispatch_source_set_cancel_handler_f(timer, [](void* context) { dispatch_release(static_cast<dispatch_source_t>(context)); });
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, linger_tick_ns), linger_tick_ns, 0);
+    dispatch_resume(timer);
+}
+} // namespace
+
+void doorbell() noexcept { ring(gpu_awake_ns); }
+
+namespace {
+dispatch_group_t warm_up_group() {
+    static dispatch_group_t group = dispatch_group_create();
+    return group;
+}
+} // namespace
+
+void warm_up() noexcept {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        dispatch_group_async_f(warm_up_group(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), nullptr,
+                               [](void*) {
+            // A failure is the first GPU call's to report.
+            try {
+                runtime();
+                doorbell();
+                for (const char* kernel : {"sm_io_peaks_f32", "sm_io_narrow", "sm_io_store_8"}) pipeline(kernel);
+            } catch (...) {}
+        });
+    });
+}
+
+void warm_up_finish() noexcept {
+    if (::getpid() != metal_process) return;
+    set_linger(0);
+    linger_until_ns.store(0, std::memory_order_relaxed);
+    dispatch_group_wait(warm_up_group(), DISPATCH_TIME_FOREVER);
+}
+void set_linger(uint64_t nanoseconds) noexcept { linger_ns.store(nanoseconds, std::memory_order_relaxed); }
+
+void Batch::commit(Timing* timing) {
+    if (committed_) throw Error(SM_ESTATE, "GPU batch committed twice");
+    auto& state = runtime();
+    const uint64_t entered = timing ? uptime_ns() : 0;
+    AutoreleasePool pool;
+    std::lock_guard submit_lock(state.submit_mutex);
+    command_ = retained_ ? state.queue->commandBuffer() : state.queue->commandBufferWithUnretainedReferences();
+    if (!command_) throw Error(SM_EBACKEND, "Metal command buffer creation failed");
+    command_->retain();
+    prepared_ = encode_batch(nullptr, 0);
+    committed_ = true;
+    submitted_ns_ = uptime_ns();
+    command_->commit();
+    if (timing) timing->encode_ns = submitted_ns_ - entered;
+}
+
+void Batch::wait(Timing* timing) {
+    if (!committed_) throw Error(SM_ESTATE, "GPU batch waited for before commit");
+    if (waited_) return;
+    waited_ = true;
+    AutoreleasePool wait_pool;
+    command_->waitUntilCompleted();
+    const uint64_t waited = uptime_ns();
+    gpu_last_active_ns.store(waited, std::memory_order_relaxed);
+    start_lingering();
+    record_host_wait(context_, waited - submitted_ns_);
+    const double seconds = command_->GPUEndTime() - command_->GPUStartTime();
+    const uint64_t gpu_ns = seconds > 0 ? static_cast<uint64_t>(seconds * 1e9) : 0;
+    record_gpu(context_, 0, 1, dispatches_, gpu_ns);
+    if (trace_enabled()) {
+        std::fprintf(stderr, "GPU n=%llu commit>gpuS %.0f gpu %.0f total_wait %.0f us\n",
+                     static_cast<unsigned long long>(dispatches_), command_->GPUStartTime() * 1e6 - submitted_ns_ * 1e-3,
+                     seconds * 1e6, (waited - submitted_ns_) * 1e-3);
+        std::fprintf(stderr, "T commit %llu\nT kernS %.0f\nT kernE %.0f\nT gpuS %.0f\nT gpuE %.0f\n", static_cast<unsigned long long>(submitted_ns_),
+                     command_->kernelStartTime() * 1e9, command_->kernelEndTime() * 1e9, command_->GPUStartTime() * 1e9, command_->GPUEndTime() * 1e9);
+    }
+    if (command_->status() != MTL::CommandBufferStatusCompleted)
+        throw Error(SM_EBACKEND, "Metal command buffer failed: " + describe(command_->error()));
+    complete_sync_gpu_batch(context_, prepared_);
+    if (timing) {
+        timing->gpu_ns = gpu_ns;
+        timing->host_wait_ns = waited - submitted_ns_;
+        timing->complete_ns = uptime_ns() - waited;
+    }
+}
+
+void Batch::wait_flag(const volatile uint32_t* flag, uint32_t value, Timing* timing) {
+    if (!committed_) throw Error(SM_ESTATE, "GPU batch waited for before commit");
+    if (waited_) return;
+    if (!retained_) throw Error(SM_ESTATE, "GPU batch polled without keep_resources()");
+    // Polling keeps a core busy, which is worth it for the short waits this is
+    // for; and a command buffer that failed never sets its flag. So look at
+    // its status now and then, and leave long waits to the system.
+    constexpr uint64_t poll_ns = 4'000'000;
+    const uint64_t entered = uptime_ns();
+    for (uint32_t spins = 0; *flag != value; ++spins) {
+        for (int pause = 0; pause < 8; ++pause) __builtin_arm_yield();
+        if (spins % 1024 == 1023 &&
+            (uptime_ns() - entered > poll_ns || command_->status() >= MTL::CommandBufferStatusCompleted))
+            return wait(timing);
+    }
+    if (trace_enabled()) return wait(timing); // the trace reports the GPU's own times
+    waited_ = true;
+    const uint64_t waited = uptime_ns();
+    gpu_last_active_ns.store(waited, std::memory_order_relaxed);
+    record_host_wait(context_, waited - submitted_ns_);
+    // The GPU's times are not known yet; the time since commit bounds them.
+    const uint64_t gpu_ns = waited - submitted_ns_;
+    record_gpu(context_, 0, 1, dispatches_, gpu_ns);
+    complete_sync_gpu_batch(context_, prepared_);
+    if (timing) {
+        timing->gpu_ns = waited - entered;
+        timing->host_wait_ns = waited - entered;
+        timing->complete_ns = uptime_ns() - waited;
+    }
+}
+
 void Batch::commit_async(std::initializer_list<const sm_buffer*> outputs) {
     commit_async_impl(outputs.begin(), outputs.size());
 }
@@ -465,6 +624,7 @@ void Batch::commit_async_impl(const sm_buffer* const* outputs, size_t count) {
                                                        context_state_handle(context_), std::move(pins));
         attach_async_gpu_batch(context_, prepared, outputs, count, state.event, ticket, submission);
         committed_ = true;
+        waited_ = true; // the submission record owns completion
         command_->commit();
         rollback.prepared = nullptr;
     }

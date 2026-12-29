@@ -76,6 +76,13 @@ typedef enum sm_capability {
 } sm_capability;
 uint32_t sm_array_capabilities(void);
 
+/* Starts Metal on a background thread and returns at once, so that the first
+ * GPU call finds the device, the kernel library and the queue ready.
+ * sm_warm_up_finish waits for that thread; call it before the process exits.
+ * Both do nothing in a build without Metal. */
+void sm_warm_up(void);
+void sm_warm_up_finish(void);
+
 /* Copies `input` into a new array of `dtype`, converting among real dtypes
  * (float32, float64, bool, signed/unsigned 8..64-bit integers matching NumPy
  * astype semantics on arm64) or between single and double complex precision.
