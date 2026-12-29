@@ -889,6 +889,9 @@ BufferPtr allocate_owned_impl(sm_context* context, Reservation::Impl* reservatio
     bool reused = false;
     {
         // Combined single-lock admission (when unreserved) and Metal cache checkout.
+        // Admission intentionally precedes cache reuse (preserving the exact
+        // reserve()+allocate_reserved() eviction contract tested by
+        // buffer_cache_test.cpp::eviction_under_budget_pressure).
         const bool need_lock = (reservation == nullptr) || (state.kind == SM_BUFFER_METAL);
         if (need_lock) {
             std::unique_lock lock(state.mutex);

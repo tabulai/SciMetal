@@ -661,7 +661,7 @@ void Batch::commit(Timing* timing) {
     if (committed_) throw Error(SM_ESTATE, "GPU batch committed twice");
     auto& state = runtime();
     const uint64_t entered = timing ? uptime_ns() : 0;
-    const bool use_fast_flag = !retained_ && !trace_enabled() && !commands_.empty() && state.fast_flag_enabled;
+    const bool use_fast_flag = !timing && !retained_ && !trace_enabled() && !commands_.empty() && state.fast_flag_enabled;
     MTL::Buffer* sig_buf = nullptr;
     uint64_t sig_offset = 0;
     uint32_t sig_ticket = 0;

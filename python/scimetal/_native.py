@@ -387,11 +387,12 @@ def astype(array: np.ndarray, dtype) -> np.ndarray:
 
 
 def _disown() -> None:
-    """In a forked child: this process cannot use Metal, so every call goes to SciPy."""
+    """In a forked child: inherited Metal/context state cannot be used, so fall through to SciPy."""
     global _context_state, _context_handle
-    _fork_state[0] = True
-    _context_state = (0, -1)
-    _context_handle = 0
+    if _context_state is not None or _warm:
+        _fork_state[0] = True
+        _context_state = (0, -1)
+        _context_handle = 0
 
 
 if hasattr(os, "register_at_fork"):
