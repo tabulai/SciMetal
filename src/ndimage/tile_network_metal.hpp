@@ -29,6 +29,8 @@ static_assert(sizeof(Params) == 64);
 
 // Kernel `filter`. Buffers: 0 Params, 1 the input, 2 the output, 3 a word set
 // to 1 when -0 occurs in a tile with a zero result.
-std::string kernel_source(const Program&, Value, Store);
+// When `native_float` is true (for Value::Float32 on finite inputs), emits a
+// pure native-float kernel without key()/bits() conversion or zero-sign scan.
+std::string kernel_source(const Program&, Value, Store, bool native_float = false);
 
 } // namespace sm::detail::ndimage::tiles

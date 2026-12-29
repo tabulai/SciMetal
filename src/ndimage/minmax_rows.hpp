@@ -106,6 +106,8 @@ public:
             const size_t runs = static_cast<size_t>(last_ - first_);
             if (steps_.size() > 1) runs_[0].reserve(runs);
             if (steps_.size() > 2) runs_[1].reserve(runs);
+        } else {
+            extended_.reserve(count);
         }
         if (plan.rows.size > 1 && plan.rows.mode == SM_NDIMAGE_CONSTANT)
             std::fill_n(constant_.reserve(count), count, plan.rows.fill);
@@ -171,6 +173,39 @@ public:
             if (ordered_) return plan_.is_max ? whole_row<Kernels<T, true, true>>(r, out) : whole_row<Kernels<T, false, true>>(r, out);
         if (plan_.is_max) whole_row<Kernels<T, true>>(r, out);
         else whole_row<Kernels<T, false>>(r, out);
+    }
+
+    // Writes output row r with optional fused tophat combine (store_mode: 0=store, 1=v-orig, 2=orig-v),
+    // returning true when every stored floating-point output is guaranteed to be a nonzero number.
+    // Falls back to non-fused path and sets *checked=false when not applicable.
+    bool row_fused(int64_t r, int store_mode, const T* orig, T* out, bool& checked, bool stream = false) {
+        const bool fast_horiz = plan_.columns.size <= 15 || sizeof(T) == 8;
+        const bool can_fuse = !nans_ && plan_.group.size < 2 && channels_ == 1 && plan_.columns.size <= 512 &&
+                              (fast_horiz || store_mode != 0);
+        if (!can_fuse) {
+            checked = false;
+            if (store_mode == 0) {
+                row(r, out);
+                return false;
+            }
+            return false;
+        }
+        checked = true;
+        auto dispatch_mode = [&]<class K>() __attribute__((always_inline)) -> bool {
+            if (stream) {
+                if (store_mode == 0) return row_of_fused<K, 0, true>(r, orig, out);
+                if (store_mode == 1) return row_of_fused<K, 1, true>(r, orig, out);
+                return row_of_fused<K, 2, true>(r, orig, out);
+            }
+            if (store_mode == 0) return row_of_fused<K, 0, false>(r, orig, out);
+            if (store_mode == 1) return row_of_fused<K, 1, false>(r, orig, out);
+            return row_of_fused<K, 2, false>(r, orig, out);
+        };
+        if constexpr (std::is_floating_point_v<T>)
+            if (ordered_) return plan_.is_max ? dispatch_mode.template operator()<Kernels<T, true, true>>()
+                                              : dispatch_mode.template operator()<Kernels<T, false, true>>();
+        return plan_.is_max ? dispatch_mode.template operator()<Kernels<T, true>>()
+                            : dispatch_mode.template operator()<Kernels<T, false>>();
     }
 
 private:
@@ -239,6 +274,71 @@ private:
         if (sideways) across<K>(out);
     }
 
+    template<class K, int StoreMode, bool Stream = false> bool row_of_fused(int64_t r, const T* orig, T* out) {
+        const size_t count = static_cast<size_t>(input_right_ - input_left_);
+        const size_t out_n = static_cast<size_t>(right_ - left_);
+        const bool sideways = plan_.columns.size > 1;
+        T* const down = (sideways || StoreMode != 0) ? extended_.get() + (input_left_ - base_) : out;
+        const int64_t top = r - plan_.rows.before, size = plan_.rows.size;
+        if (size == 1) {
+            const T* const row = input_row(top);
+            next_row_ = r + 1;
+            if (sideways) {
+                bool ok = true;
+                if (across_in_place_fused<K, StoreMode, Stream>(row - input_left_, orig, out, ok)) return ok;
+                std::memcpy(down, row, count * sizeof(T));
+                return across_fused<K, StoreMode, Stream>(orig, out);
+            }
+            return K::template slide_horizontal<StoreMode, Stream>(row, orig, out, out_n, 1);
+        }
+        if (by_blocks()) {
+            blocks<K>(r, top, down, count);
+        } else {
+            if (r != next_row_) gather(top, size);
+            const T* rows[max_inputs];
+            for (int64_t i = 0; i < size; ++i) rows[i] = input_row(top + i);
+            K::reduces[static_cast<size_t>(size)](rows, down, count);
+        }
+        next_row_ = r + 1;
+        if (sideways) return across_fused<K, StoreMode, Stream>(orig, out);
+        if constexpr (StoreMode != 0) return K::template slide_horizontal<StoreMode, Stream>(down, orig, out, out_n, 1);
+        if constexpr (std::is_floating_point_v<T>) return simd::all_nonzero_numbers(out, out_n);
+        return true;
+    }
+
+    template<class K, int StoreMode, bool Stream = false> bool across_fused(const T* orig, T* out) {
+        T* const at = extended_.get() - base_;
+        extend_row(at, at, first_, last_);
+        return K::template slide_horizontal<StoreMode, Stream>(at + first_, orig, out, static_cast<size_t>(right_ - left_),
+                                                               plan_.columns.size);
+    }
+
+    template<class K, int StoreMode, bool Stream = false> bool across_in_place_fused(const T* row, const T* orig, T* out, bool& all_nonzero) {
+        const int64_t csize = plan_.columns.size;
+        const int64_t span = csize - 1;
+        const int64_t out_n = right_ - left_;
+        const int64_t from = std::max<int64_t>(0, -first_);
+        const int64_t to = std::min(out_n, width_ - span - first_);
+        if (to - from < 128) return false;
+        T* const at = extended_.get() - base_;
+        bool ok = true;
+        if (from > 0) {
+            extend_row(row, at, first_, first_ + from + span);
+            std::copy(row, row + first_ + from + span, at);
+            ok &= K::template slide_horizontal<StoreMode, false>(at + first_, orig, out, static_cast<size_t>(from), csize);
+        }
+        ok &= K::template slide_horizontal<StoreMode, Stream>(row + first_ + from, orig ? orig + from : nullptr, out + from,
+                                                              static_cast<size_t>(to - from), csize);
+        if (to < out_n) {
+            extend_row(row, at, first_ + to, last_);
+            std::copy(row + first_ + to, row + width_, at + first_ + to);
+            ok &= K::template slide_horizontal<StoreMode, false>(at + first_ + to, orig ? orig + to : nullptr, out + to,
+                                                                 static_cast<size_t>(out_n - to), csize);
+        }
+        all_nonzero = ok;
+        return true;
+    }
+
     // van Herk and Gil-Werman: a window of `size` rows is the end of one block
     // of rows and the beginning of the next. Running extremes of both take
     // three operations per result, whatever the size.
@@ -272,7 +372,11 @@ private:
         T* const at = extended_.get() - base_;
         extend_row(at, at, first_, last_);
         const bool nans = nans_ && take_nans<K>(at + first_, raw_line_.get(), static_cast<size_t>(last_ - first_));
-        join_runs<K>(0, at + first_, out);
+        if (channels_ == 1 && plan_.columns.size >= 2 && (plan_.columns.size <= 15 || (sizeof(T) == 8 && plan_.columns.size <= 512))) {
+            K::template slide_horizontal<-1>(at + first_, nullptr, out, static_cast<size_t>(right_ - left_), plan_.columns.size);
+        } else {
+            join_runs<K>(0, at + first_, out);
+        }
         if constexpr (std::is_floating_point_v<T>)
             if (nans) simd::put_nans(raw_line_.get(), out, static_cast<size_t>(right_ - left_));
     }
@@ -403,6 +507,157 @@ private:
     std::vector<uint64_t> stamps_;
     uint64_t clock_ = 0;
     Stage* below_ = nullptr;
+    const T* input_ = nullptr;
+    int64_t next_row_ = -1, block_ = 0;
+};
+
+// Joint Min + Max stage for morphological_gradient (Mode 0: max - min) and
+// morphological_laplace (Mode 1: ((max + min) - x) - x) over identical rectangular
+// windows. Reads each input row ONCE and computes both extrema simultaneously in NEON.
+template<class T> class DualStage {
+public:
+    DualStage(const StagePlan<T>& plan, int64_t height, int64_t width, int64_t left, int64_t right, bool laplace)
+        : plan_(plan), height_(height), width_(width), left_(left), right_(right), laplace_(laplace) {
+        const Window<T>& w = plan.columns;
+        first_ = left - w.before;
+        last_ = right + (w.size - 1 - w.before);
+        input_left_ = std::max<int64_t>(first_, 0);
+        input_right_ = std::min(last_, width);
+        const auto include = [&](int64_t from, int64_t to, std::vector<int64_t>& sources) {
+            for (int64_t c = from; c < to; ++c) {
+                const int64_t pixel = extend(c, width, w.mode);
+                sources.push_back(pixel);
+                if (pixel < 0) continue;
+                input_left_ = std::min(input_left_, pixel);
+                input_right_ = std::max(input_right_, pixel + 1);
+            }
+        };
+        include(first_, std::min<int64_t>(0, last_), before_);
+        include(std::max(width, first_), last_, after_);
+        base_ = std::min(input_left_, first_);
+        const size_t count = static_cast<size_t>(input_right_ - input_left_);
+        pitch_ = (count * sizeof(T) + 127) / 128 * 128 / sizeof(T) + 64 / sizeof(T);
+        const size_t ext_len = static_cast<size_t>(std::max(input_right_, last_) - base_);
+        ext_lo_.reserve(ext_len);
+        ext_hi_.reserve(ext_len);
+        if (plan.rows.size > 1 && plan.rows.mode == SM_NDIMAGE_CONSTANT)
+            std::fill_n(constant_.reserve(count), count, plan.rows.fill);
+        if (by_blocks()) {
+            suf_lo_.reserve(pitch_ * static_cast<size_t>(plan.rows.size));
+            suf_hi_.reserve(pitch_ * static_cast<size_t>(plan.rows.size));
+            carry_lo_.reserve(pitch_);
+            carry_hi_.reserve(pitch_);
+        }
+    }
+
+    int64_t input_left() const noexcept { return input_left_; }
+    int64_t input_right() const noexcept { return input_right_; }
+    void keep_order() noexcept { ordered_ = true; }
+    void begin(const T* input) noexcept { input_ = input; next_row_ = -1; }
+
+    // Writes combined gradient/laplace output row r; returns true when every float output is nonzero.
+    bool row(int64_t r, const T* orig, T* out, bool stream = false) {
+        if constexpr (std::is_floating_point_v<T>)
+            if (ordered_) return laplace_ ? run_row<true, 1, false>(r, orig, out) : run_row<true, 0, false>(r, orig, out);
+        if (stream) return laplace_ ? run_row<false, 1, true>(r, orig, out) : run_row<false, 0, true>(r, orig, out);
+        return laplace_ ? run_row<false, 1, false>(r, orig, out) : run_row<false, 0, false>(r, orig, out);
+    }
+
+private:
+    bool by_blocks() const noexcept { return plan_.rows.size > max_inputs; }
+    T* suf_lo(int64_t i) const noexcept { return suf_lo_.get() + static_cast<size_t>(i) * pitch_; }
+    T* suf_hi(int64_t i) const noexcept { return suf_hi_.get() + static_cast<size_t>(i) * pitch_; }
+
+    const T* input_row(int64_t t) const noexcept {
+        if (t < 0 || t >= height_) {
+            t = extend(t, height_, plan_.rows.mode);
+            if (t < 0) return constant_.get();
+        }
+        return input_ + t * width_ + input_left_;
+    }
+
+    void extend_pair(const T* row_lo, const T* row_hi, T* at_lo, T* at_hi, int64_t from, int64_t to) const noexcept {
+        const T fill = plan_.columns.fill;
+        for (int64_t c = std::max(from, first_); c < std::min<int64_t>(0, to); ++c) {
+            const int64_t s = before_[static_cast<size_t>(c - first_)];
+            at_lo[c] = s < 0 ? fill : row_lo[s];
+            at_hi[c] = s < 0 ? fill : row_hi[s];
+        }
+        const int64_t start = std::max(width_, first_);
+        for (int64_t c = std::max(from, start); c < to; ++c) {
+            const int64_t s = after_[static_cast<size_t>(c - start)];
+            at_lo[c] = s < 0 ? fill : row_lo[s];
+            at_hi[c] = s < 0 ? fill : row_hi[s];
+        }
+    }
+
+    template<bool Ordered, int Mode, bool Stream = false> bool run_row(int64_t r, const T* orig, T* out) {
+        using DK = DualKernels<T, Ordered>;
+        const size_t count = static_cast<size_t>(input_right_ - input_left_);
+        const size_t out_n = static_cast<size_t>(right_ - left_);
+        const int64_t top = r - plan_.rows.before, size = plan_.rows.size;
+        T* const down_lo = ext_lo_.get() + (input_left_ - base_);
+        T* const down_hi = ext_hi_.get() + (input_left_ - base_);
+        if (size == 1) {
+            const T* const src = input_row(top);
+            next_row_ = r + 1;
+            std::memcpy(down_lo, src, count * sizeof(T));
+            std::memcpy(down_hi, src, count * sizeof(T));
+        } else if (by_blocks()) {
+            if (r != next_row_ || top == block_ + size) {
+                block_ = top;
+                const T* const last = input_row(top + size - 1);
+                std::memcpy(suf_lo(size - 1), last, count * sizeof(T));
+                std::memcpy(suf_hi(size - 1), last, count * sizeof(T));
+                for (int64_t i = size - 2; i >= 0; --i) {
+                    DK::reduce2(input_row(top + i), suf_lo(i + 1), suf_hi(i + 1),
+                                i ? suf_lo(i) : down_lo, i ? suf_hi(i) : down_hi, count);
+                }
+            } else {
+                const int64_t i = top - block_;
+                const T* const row = input_row(block_ + size + i - 1);
+                if (i == 1) {
+                    // For Ordered: suffix precedes row in window order; swap operands cleanly via reduce_many.
+                    if constexpr (Ordered) {
+                        const T* p_lo[2] = {suf_lo(1), row};
+                        const T* p_hi[2] = {suf_hi(1), row};
+                        Kernels<T, false, true>::reduces[2](p_lo, down_lo, count);
+                        Kernels<T, true, true>::reduces[2](p_hi, down_hi, count);
+                    } else {
+                        DK::reduce2(row, suf_lo(1), suf_hi(1), down_lo, down_hi, count);
+                    }
+                    std::memcpy(carry_lo_.get(), row, count * sizeof(T));
+                    std::memcpy(carry_hi_.get(), row, count * sizeof(T));
+                } else {
+                    DK::advance(carry_lo_.get(), carry_hi_.get(), row, suf_lo(i), suf_hi(i),
+                                carry_lo_.get(), carry_hi_.get(), down_lo, down_hi, count);
+                }
+            }
+            next_row_ = r + 1;
+        } else {
+            const T* rows[max_inputs];
+            for (int64_t i = 0; i < size; ++i) rows[i] = input_row(top + i);
+            DK::reduce_many(rows, static_cast<size_t>(size), down_lo, down_hi, count);
+            next_row_ = r + 1;
+        }
+        if (plan_.columns.size > 1) {
+            T* const at_lo = ext_lo_.get() - base_;
+            T* const at_hi = ext_hi_.get() - base_;
+            extend_pair(at_lo, at_hi, at_lo, at_hi, first_, last_);
+            return DK::template slide_horizontal_combine<Mode, Stream>(at_lo + first_, at_hi + first_, orig, out, out_n,
+                                                                       plan_.columns.size);
+        }
+        return DK::template slide_horizontal_combine<Mode, Stream>(down_lo, down_hi, orig, out, out_n, 1);
+    }
+
+    StagePlan<T> plan_;
+    int64_t height_, width_, left_, right_;
+    bool laplace_;
+    int64_t first_ = 0, last_ = 0, input_left_ = 0, input_right_ = 0, base_ = 0;
+    std::vector<int64_t> before_, after_;
+    size_t pitch_ = 0;
+    Scratch<T> ext_lo_, ext_hi_, constant_, suf_lo_, suf_hi_, carry_lo_, carry_hi_;
+    bool ordered_ = false;
     const T* input_ = nullptr;
     int64_t next_row_ = -1, block_ = 0;
 };

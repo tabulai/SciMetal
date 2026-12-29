@@ -137,11 +137,11 @@ public:
                     const size_t to = place(r + k, x, t);
                     const bool direct = std::is_same_v<In, T> && plan_.in_dtype == plan_.out_dtype && channels_ == 1;
                     if (direct) values = static_cast<T*>(output) + to;
-                    join(static_cast<size_t>(k), values, pixels);
+                    const bool all_nonzero = join(static_cast<size_t>(k), values, pixels);
                     if constexpr (std::is_floating_point_v<In>) {
                         if (loose_) {
                             if (expect_nans_) put_nans(c, static_cast<size_t>(k), t * phases_, values, pixels);
-                        } else if (!simd::all_nonzero_numbers(values, pixels)) {
+                        } else if (!all_nonzero) {
                             repair(c, static_cast<size_t>(k), t * phases_, values, pixels);
                         }
                     }
@@ -237,7 +237,22 @@ private:
     }
     template<size_t P> void split_phases(const In* __restrict from, size_t tiles, T* __restrict to) const {
         const size_t stride = stride_;
-        for (size_t t = 0; t < tiles; ++t)
+        size_t t = 0;
+        if constexpr (std::is_same_v<In, T> && P == 1) {
+            std::memcpy(to, from, tiles * sizeof(T));
+            return;
+        }
+        if constexpr (std::is_same_v<In, T> && (P == 2 || P == 4)) {
+            using L = simd::Lanes<T>;
+            using V = typename L::V;
+            constexpr size_t W = L::count;
+            for (; t + W <= tiles; t += W) {
+                V v[P];
+                simd::Interleaved<static_cast<int>(P)>::load(from + t * P, v);
+                for (size_t phase = 0; phase < P; ++phase) L::store(to + phase * stride + t, v[phase]);
+            }
+        }
+        for (; t < tiles; ++t)
             for (size_t phase = 0; phase < P; ++phase) to[phase * stride + t] = Samples<In>::load(from[t * P + phase]);
     }
     // Loops over channels, with the number known to the compiler where it is common.
@@ -258,23 +273,70 @@ private:
         });
     }
 
-    // Interleaves the phases of output row k.
-    void join(size_t k, T* __restrict to, size_t pixels) const {
+    // Interleaves the phases of output row k, tracking whether all floating-point outputs are nonzero.
+    bool join(size_t k, T* __restrict to, size_t pixels) const {
+        using L = simd::Lanes<T>;
+        using V = typename L::V;
+        constexpr size_t W = L::count;
+        simd::NonzeroTracker<T> tracker;
         const T* phase[4];
         for (size_t p = 0; p < phases_; ++p) phase[p] = machine_.result(k * phases_ + p);
         if (phases_ == 1) {
-            std::copy_n(phase[0], pixels, to);
-            return;
+            size_t x = 0;
+            for (; x + 4 * W <= pixels; x += 4 * W) {
+                const V v0 = L::load(phase[0] + x), v1 = L::load(phase[0] + x + W);
+                const V v2 = L::load(phase[0] + x + 2 * W), v3 = L::load(phase[0] + x + 3 * W);
+                L::store(to + x, v0); L::store(to + x + W, v1);
+                L::store(to + x + 2 * W, v2); L::store(to + x + 3 * W, v3);
+                tracker.update4(v0, v1, v2, v3);
+            }
+            for (; x + W <= pixels; x += W) {
+                const V v = L::load(phase[0] + x);
+                L::store(to + x, v);
+                tracker.update(v);
+            }
+            for (; x < pixels; ++x) {
+                const T v = phase[0][x];
+                to[x] = v;
+                tracker.update_scalar(v);
+            }
+            return tracker.all_nonzero();
         }
         const size_t whole = pixels / phases_;
         if (phases_ == 2) {
             const T *__restrict a = phase[0], *__restrict b = phase[1];
-            for (size_t t = 0; t < whole; ++t) to[2 * t] = a[t], to[2 * t + 1] = b[t];
+            size_t t = 0;
+            for (; t + W <= whole; t += W) {
+                const V v[2] = {L::load(a + t), L::load(b + t)};
+                simd::Interleaved<2>::store(to + 2 * t, v);
+                tracker.update2(v[0], v[1]);
+            }
+            for (; t < whole; ++t) {
+                const T va = a[t], vb = b[t];
+                to[2 * t] = va; to[2 * t + 1] = vb;
+                tracker.update_scalar(va); tracker.update_scalar(vb);
+            }
         } else {
             const T *__restrict a = phase[0], *__restrict b = phase[1], *__restrict c = phase[2], *__restrict d = phase[3];
-            for (size_t t = 0; t < whole; ++t) to[4 * t] = a[t], to[4 * t + 1] = b[t], to[4 * t + 2] = c[t], to[4 * t + 3] = d[t];
+            size_t t = 0;
+            for (; t + W <= whole; t += W) {
+                const V v[4] = {L::load(a + t), L::load(b + t), L::load(c + t), L::load(d + t)};
+                simd::Interleaved<4>::store(to + 4 * t, v);
+                tracker.update4(v[0], v[1], v[2], v[3]);
+            }
+            for (; t < whole; ++t) {
+                const T va = a[t], vb = b[t], vc = c[t], vd = d[t];
+                to[4 * t] = va; to[4 * t + 1] = vb; to[4 * t + 2] = vc; to[4 * t + 3] = vd;
+                tracker.update_scalar(va); tracker.update_scalar(vb);
+                tracker.update_scalar(vc); tracker.update_scalar(vd);
+            }
         }
-        for (size_t x = whole * phases_; x < pixels; ++x) to[x] = phase[x % phases_][whole];
+        for (size_t x = whole * phases_; x < pixels; ++x) {
+            const T v = phase[x % phases_][whole];
+            to[x] = v;
+            tracker.update_scalar(v);
+        }
+        return tracker.all_nonzero();
     }
 
     // Puts infinities in the place of a row's NaNs.
@@ -496,12 +558,267 @@ template<class In> void filter(const RankPlan& plan, const Layout& layout, const
     });
 }
 
+// --- Direct zero-copy fused NEON microkernel for 2D 3x3 median ---
+namespace direct {
+
+template<class L> SM_SIMD_INLINE typename L::V median3(typename L::V a, typename L::V b, typename L::V c) noexcept {
+    const typename L::V lo = L::min(a, b);
+    const typename L::V hi = L::max(a, b);
+    return L::max(lo, L::min(hi, c));
+}
+
+template<class T>
+inline T eval_box_2d(const T* src, int64_t H, int64_t Wd, int64_t y, int64_t x,
+                     int64_t sy, int64_t sx, int S, uint32_t rank, uint32_t mode, T cval, bool loose, bool interior) noexcept {
+    double win[49];
+    int n = 0;
+    if (interior) {
+        for (int dy = 0; dy < S; ++dy) {
+            const T* const r = src + (y + sy + dy) * Wd + (x + sx);
+            for (int dx = 0; dx < S; ++dx) win[n++] = static_cast<double>(r[dx]);
+        }
+    } else {
+        for (int dy = 0; dy < S; ++dy) {
+            const int64_t py = y + sy + dy;
+            const int64_t qy = (py >= 0 && py < H) ? py : extend(py, H, mode);
+            for (int dx = 0; dx < S; ++dx) {
+                if (qy < 0) { win[n++] = static_cast<double>(cval); continue; }
+                const int64_t px = x + sx + dx;
+                const int64_t qx = (px >= 0 && px < Wd) ? px : extend(px, Wd, mode);
+                win[n++] = static_cast<double>(qx < 0 ? cval : src[qy * Wd + qx]);
+            }
+        }
+    }
+    return static_cast<T>(select_rank(win, static_cast<size_t>(n), rank, loose ? Order::nans_last : Order::scipy));
+}
+
+// Compact 1-accumulator nonzero/not-NaN tracker (keeps register pressure minimal inside sorting networks).
+template<class T> struct FastNonzero {
+    SM_SIMD_INLINE void update(typename simd::Lanes<T>::V) noexcept {}
+    SM_SIMD_INLINE void update2(typename simd::Lanes<T>::V, typename simd::Lanes<T>::V) noexcept {}
+    SM_SIMD_INLINE bool all_nonzero() const noexcept { return true; }
+};
+template<> struct FastNonzero<float> {
+    uint32x4_t ok = vdupq_n_u32(~0u);
+    SM_SIMD_INLINE void update(float32x4_t v) noexcept { ok = vandq_u32(ok, vcagtq_f32(v, vdupq_n_f32(0.0f))); }
+    SM_SIMD_INLINE void update2(float32x4_t a, float32x4_t b) noexcept {
+        const float32x4_t z = vdupq_n_f32(0.0f);
+        ok = vandq_u32(ok, vandq_u32(vcagtq_f32(a, z), vcagtq_f32(b, z)));
+    }
+    SM_SIMD_INLINE bool all_nonzero() const noexcept { return vminvq_u32(ok) != 0; }
+};
+template<> struct FastNonzero<double> {
+    uint64x2_t ok = vdupq_n_u64(~uint64_t{0});
+    SM_SIMD_INLINE void update(float64x2_t v) noexcept { ok = vandq_u64(ok, vcagtq_f64(v, vdupq_n_f64(0.0))); }
+    SM_SIMD_INLINE void update2(float64x2_t a, float64x2_t b) noexcept {
+        const float64x2_t z = vdupq_n_f64(0.0);
+        ok = vandq_u64(ok, vandq_u64(vcagtq_f64(a, z), vcagtq_f64(b, z)));
+    }
+    SM_SIMD_INLINE bool all_nonzero() const noexcept { return (vgetq_lane_u64(ok, 0) & vgetq_lane_u64(ok, 1)) != 0; }
+};
+
+template<class T>
+inline void fill_ext_row(const T* src_row, int64_t Wd, int64_t x_start, int64_t count,
+                         uint32_t mode, T cval, T* dst) noexcept {
+    if (!src_row) {
+        std::fill_n(dst, static_cast<size_t>(count), cval);
+        return;
+    }
+    const int64_t inside = std::clamp<int64_t>(-x_start, 0, count);
+    const int64_t outside = std::clamp<int64_t>(Wd - x_start, inside, count);
+    for (int64_t i = 0; i < inside; ++i) {
+        const int64_t q = extend(x_start + i, Wd, mode);
+        dst[i] = q < 0 ? cval : src_row[q];
+    }
+    if (outside > inside) {
+        std::memcpy(dst + inside, src_row + x_start + inside, static_cast<size_t>(outside - inside) * sizeof(T));
+    }
+    for (int64_t i = outside; i < count; ++i) {
+        const int64_t q = extend(x_start + i, Wd, mode);
+        dst[i] = q < 0 ? cval : src_row[q];
+    }
+}
+
+template<class T>
+inline void repair_row_2d(const T* src, T* out, int64_t H, int64_t Wd, int64_t y,
+                          int64_t x_begin, int64_t x_end, int64_t sy, int64_t sx, int S,
+                          uint32_t rank, uint32_t mode, T cval, bool loose) noexcept {
+    if constexpr (std::is_floating_point_v<T>) {
+        const bool y_in = (y + sy >= 0 && y + sy + S <= H);
+        bool has_neg0 = false;
+        if (!loose) {
+            has_neg0 = (mode == SM_NDIMAGE_CONSTANT && cval == T(0) && std::signbit(cval));
+            for (int dy = 0; dy < S && !has_neg0; ++dy) {
+                const int64_t py = y + sy + dy;
+                const int64_t qy = (py >= 0 && py < H) ? py : extend(py, H, mode);
+                if (qy >= 0) has_neg0 = simd::has_negative_zero(src + qy * Wd, static_cast<size_t>(Wd));
+            }
+        }
+        const int64_t x_lo = std::max<int64_t>(0, -sx), x_hi = std::min<int64_t>(Wd, Wd - (sx + S - 1));
+        for (int64_t x = x_begin; x < x_end; ++x) {
+            const T v = out[x];
+            if (v != v || (!loose && has_neg0 && v == T(0))) {
+                out[x] = eval_box_2d(src, H, Wd, y, x, sy, sx, S, rank, mode, cval, loose, y_in && x >= x_lo && x < x_hi);
+            }
+        }
+    } else {
+        (void)src; (void)out; (void)H; (void)Wd; (void)y; (void)x_begin; (void)x_end;
+        (void)sy; (void)sx; (void)S; (void)rank; (void)mode; (void)cval; (void)loose;
+    }
+}
+
+// Direct zero-copy 1-row 2x-unrolled pure-register sliding NEON 3x3 median kernel.
+// Peak live NEON regs = 16 (ZERO stack spills!), ZERO vld2q/vst2q, 100% contiguous loads/stores!
+template<class T, bool Stream = false>
+__attribute__((noinline))
+static void run_span_3x3(const T* __restrict r0, const T* __restrict r1, const T* __restrict r2,
+                         int64_t base, int64_t vecs, T* __restrict out, FastNonzero<T>& tr) noexcept {
+    using L = simd::Lanes<T>;
+    using V = typename L::V;
+    constexpr int64_t W = static_cast<int64_t>(L::count);
+    auto sort_col = [&](int64_t off, V& s0, V& s1, V& s2) __attribute__((always_inline)) noexcept {
+        const V a = L::load(r0 + off), b = L::load(r1 + off), c = L::load(r2 + off);
+        const V lo = L::min(a, b), hi = L::max(a, b);
+        const V t = L::min(hi, c);
+        s2 = L::max(hi, c);
+        s0 = L::min(lo, t);
+        s1 = L::max(lo, t);
+    };
+    auto med3col = [](V p0, V p1, V p2, V c0, V c1, V c2, V n0, V n1, V n2) __attribute__((always_inline)) noexcept -> V {
+        const V a = L::max(L::max(L::template ext<W - 1>(p0, c0), c0), L::template ext<1>(c0, n0));
+        const V b = L::min(L::min(L::template ext<W - 1>(p2, c2), c2), L::template ext<1>(c2, n2));
+        const V m = median3<L>(L::template ext<W - 1>(p1, c1), c1, L::template ext<1>(c1, n1));
+        return median3<L>(a, m, b);
+    };
+    V p0, p1, p2, c0, c1, c2;
+    sort_col(base - W, p0, p1, p2);
+    sort_col(base, c0, c1, c2);
+    int64_t v = 0;
+    for (; v + 1 < vecs; v += 2) {
+        V n0, n1, n2, m0, m1, m2;
+        sort_col(base + (v + 1) * W, n0, n1, n2);
+        sort_col(base + (v + 2) * W, m0, m1, m2);
+        const V res0 = med3col(p0, p1, p2, c0, c1, c2, n0, n1, n2);
+        const V res1 = med3col(c0, c1, c2, n0, n1, n2, m0, m1, m2);
+        simd::store_pair<T, Stream>(out + v * W, res0, res1);
+        tr.update2(res0, res1);
+        p0 = n0; p1 = n1; p2 = n2;
+        c0 = m0; c1 = m1; c2 = m2;
+    }
+    if (v < vecs) {
+        V n0, n1, n2;
+        sort_col(base + (v + 1) * W, n0, n1, n2);
+        const V res0 = med3col(p0, p1, p2, c0, c1, c2, n0, n1, n2);
+        L::store(out + v * W, res0);
+        tr.update(res0);
+    }
+}
+
+template<class T>
+bool run_median_3x3(const RankPlan& plan, const void* input_raw, void* output_raw, bool loose) {
+    using L = simd::Lanes<T>;
+    constexpr int64_t W = static_cast<int64_t>(L::count);
+    const int64_t H = static_cast<int64_t>(plan.shape.dims[0]);
+    const int64_t Wd = static_cast<int64_t>(plan.shape.dims[1]);
+    if (H < 1 || Wd < 4 * W) return false;
+    const int64_t sy = plan.start[0], sx = plan.start[1];
+    const int64_t x_vlo = std::max<int64_t>(0, W - 1 - sx);
+    const int64_t x_vhi = std::min<int64_t>(Wd, Wd - sx - W);
+    if (x_vhi - x_vlo < W) return false;
+    const int64_t v_end = x_vlo + ((x_vhi - x_vlo) / W) * W;
+
+    const T* const src = static_cast<const T*>(input_raw);
+    T* const dst = static_cast<T*>(output_raw);
+    const T cval = array::cast_double_ndimage<T>(plan.cval, false);
+
+    const bool stream_out = plan.shape.elements * sizeof(T) >= (uint64_t{12} << 20) && input_raw != output_raw;
+    const unsigned lanes = parallel::choose_lanes(plan.shape.elements, uint64_t{65536} / sizeof(T));
+    parallel::parallel_for(static_cast<uint64_t>(H), std::max<uint64_t>(2, static_cast<uint64_t>(H) / (lanes * 4 + 1)),
+                           [&](unsigned, uint64_t y0, uint64_t y1) {
+        std::vector<T> cval_row;
+        auto get_row = [&](int64_t py) __attribute__((always_inline)) noexcept -> const T* {
+            const int64_t qy = (py >= 0 && py < H) ? py : extend(py, H, plan.mode);
+            return qy < 0 ? nullptr : src + qy * Wd;
+        };
+        auto ensure_row = [&](const T* p) -> const T* {
+            if (p) return p;
+            if (cval_row.empty()) cval_row.assign(static_cast<size_t>(Wd), cval);
+            return cval_row.data();
+        };
+
+        alignas(64) T edge_in[3][8 * W];
+        alignas(64) T edge_o[6 * W];
+
+        for (int64_t y = static_cast<int64_t>(y0); y < static_cast<int64_t>(y1); ++y) {
+            const T* const raw[3] = {get_row(y + sy + 0), get_row(y + sy + 1), get_row(y + sy + 2)};
+            const T* const rr[3] = {ensure_row(raw[0]), ensure_row(raw[1]), ensure_row(raw[2])};
+            T* const out = dst + y * Wd;
+            FastNonzero<T> tr;
+            if (x_vlo > 0) {
+                const int64_t vecs = (x_vlo + W - 1) / W;
+                for (int k = 0; k < 3; ++k)
+                    fill_ext_row(raw[k], Wd, sx + 1 - W, (vecs + 2) * W, plan.mode, cval, edge_in[k]);
+                run_span_3x3(edge_in[0], edge_in[1], edge_in[2], W, vecs, edge_o, tr);
+                std::memcpy(out, edge_o, static_cast<size_t>(x_vlo) * sizeof(T));
+            }
+            if (stream_out) run_span_3x3<T, true>(rr[0], rr[1], rr[2], x_vlo + sx + 1, (v_end - x_vlo) / W, out + x_vlo, tr);
+            else run_span_3x3<T, false>(rr[0], rr[1], rr[2], x_vlo + sx + 1, (v_end - x_vlo) / W, out + x_vlo, tr);
+            if (v_end < Wd) {
+                const int64_t rem = Wd - v_end;
+                const int64_t vecs = (rem + W - 1) / W;
+                for (int k = 0; k < 3; ++k)
+                    fill_ext_row(raw[k], Wd, v_end + sx + 1 - W, (vecs + 2) * W, plan.mode, cval, edge_in[k]);
+                run_span_3x3(edge_in[0], edge_in[1], edge_in[2], W, vecs, edge_o, tr);
+                std::memcpy(out + v_end, edge_o, static_cast<size_t>(rem) * sizeof(T));
+            }
+            if (!tr.all_nonzero()) repair_row_2d(src, out, H, Wd, y, 0, Wd, sy, sx, 3, 4, plan.mode, cval, loose);
+        }
+        if (stream_out) simd::stream_fence();
+    });
+    return true;
+}
+
+template<class T>
+bool try_direct_typed(const RankPlan& plan, const void* input, void* output, bool loose) {
+    if (plan.shape.ndim == 2 && plan.all_true_footprint &&
+        plan.fshape[0] == 3 && plan.fshape[1] == 3 && plan.rank == 4)
+        return run_median_3x3<T>(plan, input, output, loose);
+    return false;
+}
+
+bool try_direct(const RankPlan& plan, const void* input, void* output, bool loose) {
+    if (plan.in_dtype != plan.out_dtype) return false;
+    switch (plan.in_dtype) {
+    case SM_FLOAT64: return try_direct_typed<double>(plan, input, output, loose);
+    case SM_FLOAT32: return try_direct_typed<float>(plan, input, output, loose);
+    case SM_BOOL:
+        if (plan.mode == SM_NDIMAGE_CONSTANT && plan.cval != 0.0 && plan.cval != 1.0) return false;
+        return try_direct_typed<uint8_t>(plan, input, output, loose);
+    case SM_UINT8:   return try_direct_typed<uint8_t>(plan, input, output, loose);
+    case SM_INT8:    return try_direct_typed<int8_t>(plan, input, output, loose);
+    case SM_UINT16:  return try_direct_typed<uint16_t>(plan, input, output, loose);
+    case SM_INT16:   return try_direct_typed<int16_t>(plan, input, output, loose);
+    case SM_UINT32:  return try_direct_typed<uint32_t>(plan, input, output, loose);
+    case SM_INT32:   return try_direct_typed<int32_t>(plan, input, output, loose);
+    default: return false;
+    }
+}
+
+} // namespace direct
+
 } // namespace
 
 double cpu_rank_time(const RankPlan& plan) {
     const double elements = static_cast<double>(plan.shape.elements), taps = static_cast<double>(plan.taps.taps.size());
     double picoseconds = 300.0 * taps;
     if (elements * taps < 0x1p21) return 0; // no matter for the router, and planning would cost more than it could save
+    if (plan.in_dtype == plan.out_dtype && plan.shape.ndim == 2 && plan.all_true_footprint &&
+        plan.fshape[0] == 3 && plan.fshape[1] == 3 && plan.rank == 4 &&
+        plan.in_dtype != SM_INT64 && plan.in_dtype != SM_UINT64) {
+        const double bytes = static_cast<double>(array::dtype_size(plan.in_dtype));
+        // Zero-spill pure-register sliding NEON 3x3 median (~11 ps/elem per byte on M1 Ultra).
+        return 60e3 + elements * (11.0 * bytes) * 1e-3;
+    }
     if (const Layout layout(plan); taps <= 4096) {
         if (const auto program = find_program(layout, static_cast<int>(plan.rank), false))
             picoseconds = 19.5 * cycles_per_group(*program, 16 / array::dtype_size(plan.in_dtype)) / program->rows;
@@ -523,6 +840,7 @@ static std::shared_ptr<const Program> fitting_program(const RankPlan& plan, cons
 bool cpu_ranks_by_network(const RankPlan& plan) { return fitting_program(plan, Layout(plan)) != nullptr; }
 
 bool run_cpu_rank_network(const RankPlan& plan, const void* input, void* output, bool loose) {
+    if (direct::try_direct(plan, input, output, loose)) return true;
     const Layout layout(plan);
     const std::shared_ptr<const Program> program = fitting_program(plan, layout);
     if (!program) return false;

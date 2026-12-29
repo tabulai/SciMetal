@@ -48,8 +48,10 @@ template<class T> uint64_t count_nans(const T* in, uint64_t n, bool all) {
         while (all || !found.load(std::memory_order_relaxed)) {
             const uint64_t begin = next->fetch_add(block, std::memory_order_relaxed);
             if (begin >= n) return;
+            const uint64_t end = std::min(begin + block, n);
+            if (!simd::has_nan(in + begin, static_cast<size_t>(end - begin))) continue;
             uint32_t nans = 0;
-            for (uint64_t i = begin; i < std::min(begin + block, n); ++i) nans += in[i] != in[i];
+            for (uint64_t i = begin; i < end; ++i) nans += in[i] != in[i];
             if (nans) found.fetch_add(nans, std::memory_order_relaxed);
         }
     });

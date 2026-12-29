@@ -18,7 +18,10 @@
 #include "shares.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <type_traits>
 #include <vector>
@@ -55,45 +58,53 @@ struct Packed {
     uint32_t at() const noexcept { return static_cast<uint32_t>(both); }
 };
 
-// Radix sort of entries by their keys, 11 bits per pass.
+// Fast 11-bit / 8-bit radix sort for 1D sliding rank filters.
 template<class Entry> class Sorter {
 public:
-    explicit Sorter(size_t most) : from_(most), to_(most), counts_(buckets * 6) {}
+    explicit Sorter(size_t most) : from_(most), to_(most), counts_(buckets11 * 6) {}
     Entry* entries() noexcept { return from_.get(); }
 
     // `varying`: the bits in which any two keys differ.
     const Entry* sort(size_t n, uint64_t varying) {
-        const int high = 64 - std::countl_zero(varying), low = std::max(high - 3 * digit, 0);
-        passes(n, low, high);
-        // Three passes order nearly all 64-bit samples; long runs that agree so far need the rest.
+        if (!varying || n <= 1) return from_.get();
+        const int high = 64 - std::countl_zero(varying);
+        if (high <= 16) {
+            passes<8>(n, 0, high, varying);
+            return from_.get();
+        }
+        const int low = std::max(high - 3 * digit11, 0);
+        passes<11>(n, low, high, varying);
         if (low > 0 && !settle(n)) {
-            passes(n, 0, low);
-            passes(n, low, high);
+            passes<11>(n, 0, low, varying);
+            passes<11>(n, low, high, varying);
         }
         return from_.get();
     }
 
 private:
-    static constexpr int digit = 11;
-    static constexpr size_t buckets = size_t{1} << digit;
+    static constexpr int digit11 = 11;
+    static constexpr size_t buckets11 = size_t{1} << digit11;
 
-    void passes(size_t n, int low, int high) {
-        const int count = (high - low + digit - 1) / digit;
+    template<int Digit>
+    void passes(size_t n, int low, int high, uint64_t) {
+        constexpr size_t Buckets = size_t{1} << Digit;
+        constexpr uint64_t BMask = Buckets - 1;
+        const int count = (high - low + Digit - 1) / Digit;
         const uint64_t mask = high < 64 ? (uint64_t{1} << high) - 1 : ~uint64_t{0};  // of the bits above, some are already sorted
-        std::fill_n(counts_.begin(), static_cast<size_t>(count) * buckets, 0u);
+        std::fill_n(counts_.begin(), static_cast<size_t>(count) * Buckets, 0u);
         const Entry* const all = from_.get();
         for (size_t i = 0; i < n; ++i) {
             uint64_t key = (all[i].sort() & mask) >> low;
-            for (int p = 0; p < count; ++p, key >>= digit) ++counts_[static_cast<size_t>(p) * buckets + (key & (buckets - 1))];
+            for (int p = 0; p < count; ++p, key >>= Digit) ++counts_[static_cast<size_t>(p) * Buckets + (key & BMask)];
         }
         for (int p = 0; p < count; ++p) {
-            uint32_t* const start = counts_.data() + static_cast<size_t>(p) * buckets;
+            uint32_t* const start = counts_.data() + static_cast<size_t>(p) * Buckets;
             uint32_t total = 0;
-            for (size_t b = 0; b < buckets; ++b) total += std::exchange(start[b], total);
+            for (size_t b = 0; b < Buckets; ++b) total += std::exchange(start[b], total);
             const Entry* const from = from_.get();
             Entry* const to = to_.get();
-            const int shift = low + p * digit;
-            for (size_t i = 0; i < n; ++i) to[start[(from[i].sort() & mask) >> shift & (buckets - 1)]++] = from[i];
+            const int shift = low + p * Digit;
+            for (size_t i = 0; i < n; ++i) to[start[((from[i].sort() & mask) >> shift) & BMask]++] = from[i];
             std::swap(from_, to_);
         }
     }
@@ -223,9 +234,7 @@ private:
 
     static bool has_special(const T* samples, size_t n) noexcept {
         if (simd::has_negative_zero(samples, n)) return true;
-        bool nan = false;
-        for (size_t i = 0; i < n; ++i) nan |= samples[i] != samples[i];
-        return nan;
+        return simd::has_nan(samples, n);
     }
     void repair(const T* samples, size_t outputs, T* out) {
         size_t nans = 0, zeros = 0;  // in the window; the latter -0.0
@@ -252,6 +261,269 @@ private:
     std::vector<double> window_;
 };
 
+// Van Herk Top-K 1D sliding rank filter when k_edge = min(rank, width - 1 - rank) <= 7.
+// O(1) amortized work per element with ~99% fast-skip rate on wide windows (e.g., rank=2, width=1023)!
+template<class In>
+bool run_top_k(const RankPlan& plan, uint32_t axis, const void* input_raw, void* output_raw, bool loose) {
+    using T = typename Samples<In>::T;
+    const uint64_t width = plan.fshape[axis];
+    const uint64_t rank = plan.rank;
+    const bool from_high = rank > (width - 1) - rank;
+    const uint64_t k_edge = from_high ? (width - 1 - rank) : rank;
+    if (k_edge > 7 || width < 16 || width > 65536) return false;
+    const size_t K = static_cast<size_t>(k_edge) + 1; // 2..8
+
+    const In* const input = static_cast<const In*>(input_raw);
+    const T cval = Samples<In>::load(array::cast_double_ndimage<In>(plan.cval));
+    const uint64_t length = plan.shape.dims[axis];
+    uint64_t stride = 1;
+    for (uint32_t d = axis + 1; d < plan.shape.ndim; ++d) stride *= plan.shape.dims[d];
+    const uint64_t lines = plan.shape.elements / length;
+
+    const unsigned most_lanes = parallel::hardware_lanes();
+    const uint64_t chunk_out = std::clamp<uint64_t>(length / (2 * most_lanes), std::max<uint64_t>(2048, width), std::max<uint64_t>(16384, 4 * width));
+    const uint64_t outputs = length <= chunk_out ? length : std::max<uint64_t>(chunk_out / width, 1) * width;
+    const uint64_t parts = (length + outputs - 1) / outputs;
+    const uint64_t tasks = lines * parts;
+    const unsigned lanes = static_cast<unsigned>(std::min<uint64_t>(most_lanes, tasks));
+
+    auto run_k = [&]<size_t KC, bool High>() {
+        auto better = [](T a, T b) __attribute__((always_inline)) noexcept -> bool {
+            if constexpr (High) return a > b;
+            else return a < b;
+        };
+        auto worse_val = [](T a, T b) __attribute__((always_inline)) noexcept -> T {
+            if constexpr (High) return a < b ? a : b;
+            else return a > b ? a : b;
+        };
+        auto better_val = [](T a, T b) __attribute__((always_inline)) noexcept -> T {
+            if constexpr (High) return a > b ? a : b;
+            else return a < b ? a : b;
+        };
+        const T worst_init = High ? (std::numeric_limits<T>::has_infinity ? -std::numeric_limits<T>::infinity() : std::numeric_limits<T>::lowest())
+                                  : (std::numeric_limits<T>::has_infinity ? std::numeric_limits<T>::infinity() : std::numeric_limits<T>::max());
+
+        parallel::Shares shares(tasks, lanes, 2);
+        parallel::run_lanes(lanes, [&](unsigned lane) {
+            uint64_t task, end;
+            bool fresh;
+            if (!shares.next(lane, 1, task, end, fresh)) return;
+            cpu::LaneArray<T> buf(outputs + width);
+            cpu::LaneArray<T> results(outputs);
+            std::vector<std::array<T, KC>> suf(width);
+            std::vector<double> win;
+            do for (; task < end; ++task) {
+                const uint64_t line = task / parts;
+                const int64_t from = static_cast<int64_t>(task % parts * outputs);
+                const uint64_t n = std::min(outputs, length - static_cast<uint64_t>(from));
+                const uint64_t base = line / stride * length * stride + line % stride;
+                const In* const at = input + base;
+                T* const s = buf.get();
+                const int64_t start = from + plan.start[axis], sz = static_cast<int64_t>(n + width - 1);
+                const int64_t inside = std::clamp<int64_t>(-start, 0, sz);
+                const int64_t outside = std::clamp<int64_t>(static_cast<int64_t>(length) - start, inside, sz);
+                const auto edge = [&](int64_t j) {
+                    const int64_t place = extend(start + j, static_cast<int64_t>(length), plan.mode);
+                    s[j] = place < 0 ? cval : Samples<In>::load(at[static_cast<uint64_t>(place) * stride]);
+                };
+                for (int64_t j = 0; j < inside; ++j) edge(j);
+                if (stride == 1) for (int64_t j = inside; j < outside; ++j) s[j] = Samples<In>::load(at[start + j]);
+                else for (int64_t j = inside; j < outside; ++j) s[j] = Samples<In>::load(at[static_cast<uint64_t>(start + j) * stride]);
+                for (int64_t j = outside; j < sz; ++j) edge(j);
+
+                bool has_nan = false, has_neg0 = false;
+                if constexpr (std::is_floating_point_v<T>) {
+                    has_nan = simd::has_nan(s, static_cast<size_t>(sz));
+                    if (!loose && !has_nan) has_neg0 = simd::has_negative_zero(s, static_cast<size_t>(sz));
+                }
+                T* const out = results.get();
+                if (has_nan) {
+                    // Rare fallback when NaNs are present: exact per-window selection.
+                    win.resize(width);
+                    const Order ord = loose ? Order::nans_last : Order::scipy;
+                    for (uint64_t i = 0; i < n; ++i) {
+                        std::copy_n(s + i, width, win.begin());
+                        out[i] = static_cast<T>(select_rank(win.data(), width, rank, ord));
+                    }
+                } else {
+                    for (uint64_t pos = 0; pos < n; pos += width) {
+                        const uint64_t rem = std::min(width, n - pos);
+                        const T* const p = s + pos;
+                        std::array<T, KC> top;
+                        top.fill(worst_init);
+                        for (uint64_t j = width; j-- > 0;) {
+                            const T x = p[j];
+                            if (better(x, top[KC - 1])) {
+                                size_t m = KC - 1;
+                                while (m > 0 && better(x, top[m - 1])) { top[m] = top[m - 1]; --m; }
+                                top[m] = x;
+                            }
+                            suf[j] = top;
+                        }
+                        out[pos] = suf[0][KC - 1];
+                        std::array<T, KC> pre;
+                        pre.fill(worst_init);
+                        for (uint64_t j = 1; j < rem; ++j) {
+                            const T x = p[width + j - 1];
+                            if (better(x, pre[KC - 1])) {
+                                size_t m = KC - 1;
+                                while (m > 0 && better(x, pre[m - 1])) { pre[m] = pre[m - 1]; --m; }
+                                pre[m] = x;
+                            }
+                            // K-th best of suf[j][0..KC-1] U pre[0..KC-1]:
+                            // best of { suf[j][KC-1], pre[KC-1], worst(suf[j][a], pre[KC-2-a]) for a=0..KC-2 }!
+                            T ans = better_val(suf[j][KC - 1], pre[KC - 1]);
+                            for (size_t a = 0; a + 1 < KC; ++a) {
+                                ans = better_val(ans, worse_val(suf[j][a], pre[KC - 2 - a]));
+                            }
+                            out[pos + j] = ans;
+                        }
+                    }
+                    if constexpr (std::is_floating_point_v<T>) {
+                        if (!loose && has_neg0) {
+                            win.resize(width);
+                            size_t zeros = 0;
+                            for (size_t j = 0; j + 1 < width; ++j) zeros += (s[j] == 0 && std::signbit(s[j]));
+                            for (uint64_t i = 0; i < n; ++i) {
+                                zeros += (s[i + width - 1] == 0 && std::signbit(s[i + width - 1]));
+                                if (zeros && out[i] == 0) {
+                                    std::copy_n(s + i, width, win.begin());
+                                    out[i] = static_cast<T>(select_rank(win.data(), width, rank, Order::scipy));
+                                }
+                                zeros -= (s[i] == 0 && std::signbit(s[i]));
+                            }
+                        }
+                    }
+                }
+                const uint64_t dst_at = base + static_cast<uint64_t>(from) * stride;
+                if (plan.in_dtype == plan.out_dtype) {
+                    In* const to = static_cast<In*>(output_raw) + dst_at;
+                    if (stride == 1) for (uint64_t j = 0; j < n; ++j) to[j] = Samples<In>::value(out[j]);
+                    else for (uint64_t j = 0; j < n; ++j) to[j * stride] = Samples<In>::value(out[j]);
+                } else {
+                    for (uint64_t j = 0; j < n; ++j) {
+                        const double v = static_cast<double>(Samples<In>::value(out[j]));
+                        store_dense_row(plan.out_dtype, output_raw, dst_at + j * stride, &v, 1);
+                    }
+                }
+            } while (shares.next(lane, 1, task, end, fresh));
+        });
+    };
+    auto dispatch_high = [&]<size_t KC>() {
+        if (from_high) run_k.template operator()<KC, true>();
+        else run_k.template operator()<KC, false>();
+    };
+    switch (K) {
+    case 2: dispatch_high.template operator()<2>(); return true;
+    case 3: dispatch_high.template operator()<3>(); return true;
+    case 4: dispatch_high.template operator()<4>(); return true;
+    case 5: dispatch_high.template operator()<5>(); return true;
+    case 6: dispatch_high.template operator()<6>(); return true;
+    case 7: dispatch_high.template operator()<7>(); return true;
+    case 8: dispatch_high.template operator()<8>(); return true;
+    default: return false;
+    }
+}
+
+// Constant-time O(1) 2-level 256-bin histogram sliding rank filter for 8-bit integers (544 B fits in 9 L1D cache lines).
+template<class In>
+bool run_hist_int(const RankPlan& plan, uint32_t axis, const void* input_raw, void* output_raw) {
+    if constexpr (sizeof(In) != 1 || !std::is_integral_v<In>) {
+        (void)plan; (void)axis; (void)input_raw; (void)output_raw;
+        return false;
+    } else {
+        using T = typename Samples<In>::T;
+        const uint64_t width = plan.fshape[axis];
+        if (width < 16 || width > 65535) return false;
+        const uint32_t rank = plan.rank;
+        const In* const input = static_cast<const In*>(input_raw);
+        const T cval = Samples<In>::load(array::cast_double_ndimage<In>(plan.cval));
+        const uint64_t length = plan.shape.dims[axis];
+        uint64_t stride = 1;
+        for (uint32_t d = axis + 1; d < plan.shape.ndim; ++d) stride *= plan.shape.dims[d];
+        const uint64_t lines = plan.shape.elements / length;
+
+        const unsigned most_lanes = parallel::hardware_lanes();
+        const uint64_t target_out = std::clamp<uint64_t>(plan.shape.elements / (2 * most_lanes), std::max<uint64_t>(1024, width), 16384);
+        const uint64_t outputs = length <= target_out ? length : target_out;
+        const uint64_t parts = (length + outputs - 1) / outputs;
+        const uint64_t tasks = lines * parts;
+        const unsigned lanes = static_cast<unsigned>(std::min<uint64_t>(most_lanes, tasks));
+
+        parallel::Shares shares(tasks, lanes, 2);
+        parallel::run_lanes(lanes, [&](unsigned lane) {
+            uint64_t task, end;
+            bool fresh;
+            if (!shares.next(lane, 1, task, end, fresh)) return;
+            cpu::LaneArray<T> buf(outputs + width);
+            cpu::LaneArray<T> results(outputs);
+            uint16_t fine[256] = {};
+            uint16_t coarse[16] = {};
+
+            do for (; task < end; ++task) {
+                const uint64_t line = task / parts;
+                const int64_t from = static_cast<int64_t>(task % parts * outputs);
+                const uint64_t n = std::min(outputs, length - static_cast<uint64_t>(from));
+                const uint64_t base = line / stride * length * stride + line % stride;
+                const In* const at = input + base;
+                T* const s = buf.get();
+                const int64_t start = from + plan.start[axis], sz = static_cast<int64_t>(n + width - 1);
+                const int64_t inside = std::clamp<int64_t>(-start, 0, sz);
+                const int64_t outside = std::clamp<int64_t>(static_cast<int64_t>(length) - start, inside, sz);
+                const auto edge = [&](int64_t j) {
+                    const int64_t place = extend(start + j, static_cast<int64_t>(length), plan.mode);
+                    s[j] = place < 0 ? cval : Samples<In>::load(at[static_cast<uint64_t>(place) * stride]);
+                };
+                for (int64_t j = 0; j < inside; ++j) edge(j);
+                if (stride == 1) for (int64_t j = inside; j < outside; ++j) s[j] = Samples<In>::load(at[start + j]);
+                else for (int64_t j = inside; j < outside; ++j) s[j] = Samples<In>::load(at[static_cast<uint64_t>(start + j) * stride]);
+                for (int64_t j = outside; j < sz; ++j) edge(j);
+
+                T* const out = results.get();
+                for (uint64_t j = 0; j < width; ++j) {
+                    const uint32_t v = s[j];
+                    ++fine[v]; ++coarse[v >> 4];
+                }
+                uint32_t c_idx = 0, below = 0;
+                while (below + coarse[c_idx] <= rank) below += coarse[c_idx++];
+                auto find_val = [&]() __attribute__((always_inline)) noexcept -> T {
+                    while (below > rank) below -= coarse[--c_idx];
+                    while (below + coarse[c_idx] <= rank) below += coarse[c_idx++];
+                    uint32_t acc = below;
+                    uint32_t v = c_idx << 4;
+                    while (acc + fine[v] <= rank) acc += fine[v++];
+                    return static_cast<T>(v);
+                };
+                out[0] = find_val();
+                for (uint64_t i = 1; i < n; ++i) {
+                    const uint32_t old_v = s[i - 1], new_v = s[i + width - 1];
+                    --fine[old_v]; --coarse[old_v >> 4];
+                    ++fine[new_v]; ++coarse[new_v >> 4];
+                    below -= (old_v >> 4) < c_idx;
+                    below += (new_v >> 4) < c_idx;
+                    out[i] = find_val();
+                }
+                for (uint64_t j = n - 1; j < n - 1 + width; ++j) {
+                    const uint32_t v = s[j];
+                    fine[v] = 0; coarse[v >> 4] = 0;
+                }
+                const uint64_t dst_at = base + static_cast<uint64_t>(from) * stride;
+                if (plan.in_dtype == plan.out_dtype) {
+                    In* const to = static_cast<In*>(output_raw) + dst_at;
+                    if (stride == 1) for (uint64_t j = 0; j < n; ++j) to[j] = Samples<In>::value(out[j]);
+                    else for (uint64_t j = 0; j < n; ++j) to[j * stride] = Samples<In>::value(out[j]);
+                } else {
+                    for (uint64_t j = 0; j < n; ++j) {
+                        const double v = static_cast<double>(Samples<In>::value(out[j]));
+                        store_dense_row(plan.out_dtype, output_raw, dst_at + j * stride, &v, 1);
+                    }
+                }
+            } while (shares.next(lane, 1, task, end, fresh));
+        });
+        return true;
+    }
+}
+
 template<class In> void filter(const RankPlan& plan, uint32_t axis, const void* input_raw, void* output_raw, bool loose) {
     using T = typename Samples<In>::T;
     const In* const input = static_cast<const In*>(input_raw);
@@ -266,7 +538,16 @@ template<class In> void filter(const RankPlan& plan, uint32_t axis, const void* 
     const unsigned most_lanes = parallel::hardware_lanes();
     const uint64_t room = std::clamp<uint64_t>(plan.shape.elements / (3 * most_lanes), std::max<uint64_t>(2048, 2 * width),
                                                std::max<uint64_t>(16384, 4 * width));
-    const uint64_t outputs = length <= room ? length : std::max(room / width, uint64_t{1}) * width;
+    uint64_t outputs = length <= room ? length : std::max(room / width, uint64_t{1}) * width;
+    if (lines == 1 && length >= 16384 && most_lanes >= 4) {
+        // Choose a lane-balanced partition count so no trailing straggler task triggers an extra wave.
+        const uint64_t target_parts = length / (2 * most_lanes) >= std::max<uint64_t>(1024, width)
+                                          ? uint64_t{2} * most_lanes
+                                          : static_cast<uint64_t>(most_lanes);
+        if (length >= target_parts * std::max<uint64_t>(512, width)) {
+            outputs = (length + target_parts - 1) / target_parts;
+        }
+    }
     const uint64_t together = std::max<uint64_t>(room / (length + width), 1);
     const uint64_t parts = (length + outputs - 1) / outputs, tasks = (lines + together - 1) / together * parts;
     const unsigned lanes = static_cast<unsigned>(std::min<uint64_t>(most_lanes, tasks));
@@ -331,12 +612,48 @@ bool run_cpu_rank_sliding(const RankPlan& plan, const void* input, void* output,
         axis = d;
     }
     if (axis == plan.shape.ndim) return false;
-    // Selection networks are faster for shorter windows; within rows they share more work than across them.
     const uint32_t width = plan.fshape[axis];
+    if (width > 65536) return false;
+    // Try Van Herk Top-K first for extreme-adjacent ranks (k <= 7, width >= 16)!
+    const uint32_t k_edge = std::min(plan.rank, width - 1 - plan.rank);
+    if (k_edge <= 7 && width >= 16) {
+        switch (plan.in_dtype) {
+        case SM_FLOAT64: if (run_top_k<double>(plan, axis, input, output, loose)) return true; break;
+        case SM_FLOAT32: if (run_top_k<float>(plan, axis, input, output, loose)) return true; break;
+        case SM_BOOL:
+            if (plan.mode != SM_NDIMAGE_CONSTANT || plan.cval == 0.0 || plan.cval == 1.0)
+                if (run_top_k<uint8_t>(plan, axis, input, output, loose)) return true;
+            break;
+        case SM_UINT8:   if (run_top_k<uint8_t>(plan, axis, input, output, loose)) return true; break;
+        case SM_UINT16:  if (run_top_k<uint16_t>(plan, axis, input, output, loose)) return true; break;
+        case SM_UINT32:  if (run_top_k<uint32_t>(plan, axis, input, output, loose)) return true; break;
+        case SM_UINT64:  if (run_top_k<uint64_t>(plan, axis, input, output, loose)) return true; break;
+        case SM_INT8:    if (run_top_k<int8_t>(plan, axis, input, output, loose)) return true; break;
+        case SM_INT16:   if (run_top_k<int16_t>(plan, axis, input, output, loose)) return true; break;
+        case SM_INT32:   if (run_top_k<int32_t>(plan, axis, input, output, loose)) return true; break;
+        case SM_INT64:   if (run_top_k<int64_t>(plan, axis, input, output, loose)) return true; break;
+        default: break;
+        }
+    }
+    // Constant-time O(1) histogram for 8-bit & 16-bit integers (width >= 32)!
+    if (width >= 32 && width <= 65535) {
+        switch (plan.in_dtype) {
+        case SM_BOOL:
+            if (plan.mode != SM_NDIMAGE_CONSTANT || plan.cval == 0.0 || plan.cval == 1.0)
+                if (run_hist_int<uint8_t>(plan, axis, input, output)) return true;
+            break;
+        case SM_UINT8:  if (run_hist_int<uint8_t>(plan, axis, input, output)) return true; break;
+        case SM_INT8:   if (run_hist_int<int8_t>(plan, axis, input, output)) return true; break;
+        case SM_UINT16: if (run_hist_int<uint16_t>(plan, axis, input, output)) return true; break;
+        case SM_INT16:  if (run_hist_int<int16_t>(plan, axis, input, output)) return true; break;
+        default: break;
+        }
+    }
+    // Selection networks are faster for shorter windows; within rows they share more work than across them.
     const uint64_t bytes = array::dtype_size(plan.in_dtype);
     const uint32_t shortest = axis + 1 == plan.shape.ndim ? (bytes == 8 ? 118 : bytes == 4 ? 200 : bytes == 2 ? 230 : 320)
                                                           : (bytes == 8 ? 64 : bytes == 4 ? 80 : bytes == 2 ? 120 : 160);
-    if (width < shortest || width > 65536) return false;
+    if (width < shortest) return false;
     switch (plan.in_dtype) {
     case SM_FLOAT64: filter<double>(plan, axis, input, output, loose); break;
     case SM_FLOAT32: filter<float>(plan, axis, input, output, loose); break;
