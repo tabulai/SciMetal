@@ -320,8 +320,7 @@ inline DDF ddf_add_norenorm(DDF acc, DDF m) {
     return DDF{s, (e + acc.lo) + m.lo};
 }
 inline DDF ddf_renorm(DDF a) {
-    const float hi = a.hi + a.lo;
-    return DDF{hi, a.lo - (hi - a.hi)};
+    return ddf_two_sum(a.hi, a.lo);
 }
 inline DDF ddf_mul_f(float x, float wh, float wl) {
     const float p = x * wh;

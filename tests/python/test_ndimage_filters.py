@@ -1794,9 +1794,18 @@ def test_strict_gpu_linear_and_dense_bit_identical(gpu):
                     assert_identical(got_c, sn.correlate(a, w_dt, mode=mode, cval=cval), f"dense5 {dt} {mode}")
                 got_v = mn.convolve(a, w11.astype(dt), mode="reflect")
                 assert_identical(got_v, sn.convolve(a, w11.astype(dt), mode="reflect"), f"dense11 {dt}")
-            elif dt in (np.uint8, np.uint16):
-                got_c = mn.correlate(a, w5, mode="reflect")
-                assert_identical(got_c, sn.correlate(a, w5, mode="reflect"), f"dense5 {dt}")
+            else:
+                # Integer gaussian_laplace & gaussian_gradient_magnitude (native int output + output=float32).
+                for fn in ("gaussian_laplace", "gaussian_gradient_magnitude"):
+                    got_i = getattr(mn, fn)(a, 3.0, mode="reflect")
+                    rt_i = scimetal.last_route()
+                    assert rt_i.engine == "cpu" and rt_i.compute_dtype == "float64"
+                    assert_identical(got_i, getattr(sn, fn)(a, 3.0, mode="reflect"), f"{fn} {dt}")
+                    got_f = getattr(mn, fn)(a, 3.0, output=np.float32, mode="reflect")
+                    assert_identical(got_f, getattr(sn, fn)(a, 3.0, output=np.float32, mode="reflect"), f"{fn} {dt}->f32")
+                if dt in (np.uint8, np.uint16):
+                    got_c = mn.correlate(a, w5, mode="reflect")
+                    assert_identical(got_c, sn.correlate(a, w5, mode="reflect"), f"dense5 {dt}")
 
     # 3-D volume strict GPU path (f32 DF + f64 FP64).
     for dt in (np.float32, np.float64):

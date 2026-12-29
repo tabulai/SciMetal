@@ -356,14 +356,12 @@ BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TapTable& ta
         // - GPU load (CPU->shared buf, 2-band async commit): f64=24, f32=13, u16=7, u8=4 ps/elem
         // - GPU kernel: 14 + 0.65*K + 2.2*out_w ps/elem; wakeup late ~ 340 us (overlapped with band 1 load!)
         const double crowding = parallel::Crowding::factor();
-        const bool is_u8_cpu = (spec.in_dtype == SM_UINT8 || spec.in_dtype == SM_INT8);
-        const double cpu_ps = is_u8_cpu ? (28.0 + 6.4 * K) : std::max(10.0 * (in_w + out_w), 26.0 + 5.0 * K);
-        const double cpu_work = elems_k * cpu_ps * crowding;
-        const double load_ps = (in_w == 8 ? 30.0 : in_w == 4 ? 16.0 : in_w == 2 ? 9.0 : 5.0) * crowding;
-        const double gpu_kernel = elems_k * (14.0 + 0.90 * K + 3.0 * out_w);
-        constexpr double gpu_late = 300e3;
+        const double cpu_work = elems_k * std::max(5.5 * (in_w + out_w), 18.0 + 1.85 * K) * crowding;
+        const double load_ps = (in_w == 8 ? 24.0 : in_w == 4 ? 13.0 : in_w == 2 ? 7.0 : 4.0) * crowding;
+        const double gpu_kernel = elems_k * (14.0 + 0.50 * K + 2.2 * out_w);
+        constexpr double gpu_late = 340e3;
         // Band 0 (half of gpu_rows) wakes the GPU while band 1 loads, then CPU runs (1-g) while GPU finishes:
-        // gpu_late + (gpu_kernel + 0.5*load) * g == load * g + cpu_work * (1 - g)
+        // gpu_late + (gpu_kernel - 0.5*load) * g == cpu_work * (1 - g)
         const double load_all = elems_k * load_ps;
         double g_frac = std::clamp((cpu_work - gpu_late) / std::max(1.0, cpu_work + gpu_kernel - 0.5 * load_all), 0.0, 0.88);
         const double split_ns = std::max(gpu_late + (gpu_kernel + 0.5 * load_all) * g_frac,
@@ -696,9 +694,12 @@ BufferPtr run_strict_gpu(sm_context* ctx, const StencilSpec& spec, const TapTabl
     }
 
     const uint64_t K = taps.taps.size();
+    // 16-core NEON double-precision dense kernel already saturates 5x5 float32/float64;
+    // GPU DF wins strongly on integer inputs (u8/i8/u16/i16) and >= 7x7 float32, and GPU FP64 on >= 7x7 large float64.
+    if ((is_f64 || spec.in_dtype == SM_FLOAT32) && K < 49) return BufferPtr{};
     uint64_t work = 0;
     if (sm_checked_mul(elements, K, &work) != SM_OK) work = UINT64_MAX;
-    if (work < (is_f64 ? (uint64_t{200} << 20) : (uint64_t{100} << 20))) return BufferPtr{};
+    if (work < (is_f64 ? (uint64_t{800} << 20) : (uint64_t{100} << 20))) return BufferPtr{};
 
     const uint64_t in_es = array::dtype_size(spec.in_dtype);
     const uint64_t out_es = array::dtype_size(spec.out_dtype);

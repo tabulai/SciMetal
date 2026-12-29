@@ -1352,8 +1352,7 @@ inline DF df_add_norenorm(DF acc, DF m) {
     return DF{s, (e + acc.lo) + m.lo};
 }
 inline DF df_renorm(DF a) {
-    const float hi = a.hi + a.lo;
-    return DF{hi, a.lo - (hi - a.hi)};
+    return df_two_sum(a.hi, a.lo);
 }
 inline DF df_mul_f(float x, DF w) {
     const float p = x * w.hi;
@@ -1564,6 +1563,8 @@ inline void emit_strict_df(DF s0, DF s1, float slack0, float slack1, bool tile_o
             const bool ok1 = tile_ok && df_int_safe(s1, slack1, i1);
             store_strict_int(d, d_idx, wrap_strict_int(i0) + wrap_strict_int(i1));
             if (!ok0 || !ok1) record_fixup(hdr_u32, fixup_coords, pass_slot, max_fixups, coord);
+        } else {
+            mark_overflow(hdr_u32, pass_slot);
         }
     }
 }

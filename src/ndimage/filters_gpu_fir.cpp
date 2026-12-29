@@ -714,7 +714,7 @@ struct Balance {
     }
     struct Division { double part, nanoseconds; };
     static Division divide(double elements, double load, double lanes, const Program& program, uint32_t out_dtype) {
-        double gpu = out_dtype == SM_FLOAT64 ? 22.0 : 0.0;
+        double gpu = (program.stages.size() <= 2 && out_dtype == SM_FLOAT64) ? 22.0 : 0.0;
         for (size_t i = 0; i < program.stages.size();) {
             const Fuse2D f2d = i >= program.pivot ? can_fuse_2d(program, i) : Fuse2D::None;
             if (f2d != Fuse2D::None) {
@@ -1030,10 +1030,12 @@ bool build_strict_plan(const Plan& plan, const Rows& rows, Program& program) {
 }
 
 bool build_strict_composite(const CompositePlan& plan, const Rows& rows, Program& program, bool is_f64) {
+    (void)is_f64;
     const bool norm = plan.combine_op == SM_NDIMAGE_COMBINE_SQRT_SUM_SQ;
     if (plan.shape.ndim != 2 || plan.chains.size() != 2) return false;
     if (!norm && plan.combine_op != SM_NDIMAGE_COMBINE_SUM) return false;
-    if (is_f64 && norm) return false;
+    // SM_FIR_FORM_NORM (gaussian_gradient_magnitude) is implemented in Engine A only for float32 outputs.
+    if (norm && plan.out_dtype != SM_FLOAT32) return false;
     if (plan.chains[0].size() != 2 || plan.chains[1].size() != 2) return false;
     const Pass& d0 = plan.chains[0][0];
     const Pass& g1 = plan.chains[0][1];
@@ -1175,9 +1177,10 @@ BufferPtr run_strict_impl(sm_context* context, const array::Shape& shape, const 
         }
     }
     if (max_taps < 5) return BufferPtr{};
+    if (is_f64 && program.stages.size() <= 2 && total_ops < 40) return BufferPtr{};
     uint64_t total_work = 0;
     if (sm_checked_mul(elements, total_ops, &total_work) != SM_OK) total_work = UINT64_MAX;
-    if (total_work < (is_f64 ? (uint64_t{200} << 20) : (uint64_t{80} << 20))) return BufferPtr{};
+    if (total_work < (is_f64 ? (uint64_t{650} << 20) : (uint64_t{80} << 20))) return BufferPtr{};
 
     const uint64_t in_es = array::dtype_size(input.dtype);
     const uint64_t out_es = array::dtype_size(out_dtype);

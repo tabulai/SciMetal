@@ -356,115 +356,7 @@ void kernel_2rows(const std::vector<Run<T>>& runs, const T* const* rows, int64_t
     }
 }
 template<class T>
-using Kernel2 = bool (*)(const std::vector<Run<T>>&, const T* const*, int64_t, int64_t, void*, void*) noexcept;
-
-// Wrap void kernel_2rows into bool-returning Kernel2 (always finite for non-grouped).
-template<class T, class Sink, int Fixed>
-bool kernel_2rows_wrap(const std::vector<Run<T>>& runs, const T* const* rows, int64_t column, int64_t count,
-                       void* target0, void* target1) noexcept {
-    kernel_2rows<T, Sink, Fixed>(runs, rows, column, count, target0, target1);
-    return true;
-}
-
-// 2-row vertically fused grouped-4 FIR micro-step (exact SciPy signal.convolve2d / correlate2d order!).
-// Evaluates 8 vectors x 2 rows = 16 accumulators with shared L1 loads (zero register spills!).
-template<class T, int Dir, bool Dual, int Vecs>
-SM_INLINE void fir_run_2rows(const T* x, const T* w0, typename Simd<T>::V* s0,
-                             const T* w1, typename Simd<T>::V* s1, uint32_t width) noexcept {
-    using S = Simd<T>;
-    using V = typename S::V;
-    uint32_t left = width;
-    for (; left >= 4; left -= 4, x += 4 * Dir, w0 += 4, w1 += 4) {
-        const V wa0 = S::load(w0);
-        const V wa2 = S::N == 2 ? S::load(w0 + 2) : wa0;
-        const V wb0 = Dual ? S::load(w1) : wa0;
-        const V wb2 = Dual ? (S::N == 2 ? S::load(w1 + 2) : wb0) : wa2;
-        for (int i = 0; i < Vecs; ++i) {
-            const T* p = x + i * S::N;
-            const V v1 = S::load(p + Dir);
-            V g0 = S::template mul<1>(v1, wa0);
-            V g1 = Dual ? S::template mul<1>(v1, wb0) : g0;
-            const V v0 = S::load(p);
-            g0 = S::template fma<0>(g0, v0, wa0);
-            if constexpr (Dual) g1 = S::template fma<0>(g1, v0, wb0);
-            const V v2 = S::load(p + 2 * Dir);
-            g0 = S::template fma<2 % S::N>(g0, v2, wa2);
-            if constexpr (Dual) g1 = S::template fma<2 % S::N>(g1, v2, wb2);
-            const V v3 = S::load(p + 3 * Dir);
-            g0 = S::template fma<3 % S::N>(g0, v3, wa2);
-            if constexpr (Dual) g1 = S::template fma<3 % S::N>(g1, v3, wb2);
-            s0[i] = S::add(s0[i], g0);
-            if constexpr (Dual) s1[i] = S::add(s1[i], g1);
-        }
-    }
-    if (left > 0) {
-        const V wa0 = S::load(w0);
-        const V wa2 = (S::N == 2 && left > 2) ? S::load(w0 + 2) : wa0;
-        const V wb0 = Dual ? S::load(w1) : wa0;
-        const V wb2 = Dual ? ((S::N == 2 && left > 2) ? S::load(w1 + 2) : wb0) : wa2;
-        for (int i = 0; i < Vecs; ++i) {
-            const T* p = x + i * S::N;
-            const V v0 = S::load(p);
-            s0[i] = S::template fma<0>(s0[i], v0, wa0);
-            if constexpr (Dual) s1[i] = S::template fma<0>(s1[i], v0, wb0);
-            if (left > 1) {
-                const V v1 = S::load(p + Dir);
-                s0[i] = S::template fma<1>(s0[i], v1, wa0);
-                if constexpr (Dual) s1[i] = S::template fma<1>(s1[i], v1, wb0);
-            }
-            if (left > 2) {
-                const V v2 = S::load(p + 2 * Dir);
-                s0[i] = S::template fma<2 % S::N>(s0[i], v2, wa2);
-                if constexpr (Dual) s1[i] = S::template fma<2 % S::N>(s1[i], v2, wb2);
-            }
-        }
-    }
-}
-
-template<class T, class Sink, int Dir>
-bool kernel_fir_2rows(const std::vector<Run<T>>& runs, const T* const* rows, int64_t column, int64_t count,
-                      void* target0, void* target1) noexcept {
-    using S = Simd<T>;
-    using V = typename S::V;
-    constexpr int64_t four = 4 * S::N;
-    constexpr int64_t eight = 8 * S::N;
-    auto* out0 = static_cast<typename Sink::Type*>(target0);
-    auto* out1 = static_cast<typename Sink::Type*>(target1);
-    const size_t H = runs.size();
-    const uint32_t rw = runs[0].count;
-    V invalid = S::zero();
-    for (; count >= eight; count -= eight, column += eight, out0 += eight, out1 += eight) {
-        V s0[8], s1[8];
-        for (int i = 0; i < 8; ++i) s0[i] = s1[i] = S::zero();
-        fir_run_2rows<T, Dir, false, 8>(rows[0] + column, runs[0].weights, s0, nullptr, nullptr, rw);
-        for (size_t r = 1; r < H; ++r)
-            fir_run_2rows<T, Dir, true, 8>(rows[r] + column, runs[r].weights, s0, runs[r - 1].weights, s1, rw);
-        fir_run_2rows<T, Dir, false, 8>(rows[H] + column, runs[H - 1].weights, s1, nullptr, nullptr, rw);
-        Sink::put(out0, s0[0], s0[1], s0[2], s0[3]);
-        Sink::put(out0 + four, s0[4], s0[5], s0[6], s0[7]);
-        Sink::put(out1, s1[0], s1[1], s1[2], s1[3]);
-        Sink::put(out1 + four, s1[4], s1[5], s1[6], s1[7]);
-        for (int i = 0; i < 8; ++i) {
-            invalid = S::template fma<0>(invalid, s0[i], S::zero());
-            invalid = S::template fma<0>(invalid, s1[i], S::zero());
-        }
-    }
-    if (count >= four) {
-        V s0[4], s1[4];
-        for (int i = 0; i < 4; ++i) s0[i] = s1[i] = S::zero();
-        fir_run_2rows<T, Dir, false, 4>(rows[0] + column, runs[0].weights, s0, nullptr, nullptr, rw);
-        for (size_t r = 1; r < H; ++r)
-            fir_run_2rows<T, Dir, true, 4>(rows[r] + column, runs[r].weights, s0, runs[r - 1].weights, s1, rw);
-        fir_run_2rows<T, Dir, false, 4>(rows[H] + column, runs[H - 1].weights, s1, nullptr, nullptr, rw);
-        Sink::put(out0, s0[0], s0[1], s0[2], s0[3]);
-        Sink::put(out1, s1[0], s1[1], s1[2], s1[3]);
-        for (int i = 0; i < 4; ++i) {
-            invalid = S::template fma<0>(invalid, s0[i], S::zero());
-            invalid = S::template fma<0>(invalid, s1[i], S::zero());
-        }
-    }
-    return !S::any_nan(invalid);
-}
+using Kernel2 = void (*)(const std::vector<Run<T>>&, const T* const*, int64_t, int64_t, void*, void*) noexcept;
 
 // ---- the work -------------------------------------------------------------------
 // Rows of taps with the same offsets along all axes but the last two read
@@ -497,7 +389,6 @@ struct Stage {
     Kernel2<T> plain2 = nullptr; // 2-row vertically fused kernels (when consecutive 2-D stencil)
     Kernel2<T> into2 = nullptr;
     bool two_rows = false;
-    bool two_rows_rev = false; // true for grouped Dir == -1 (convolve2d)
     RowOps in, out;
     bool grouped = false;
     const uint8_t* source = nullptr;
@@ -679,32 +570,23 @@ private:
             for (; y + 1 < y1; y += 2, out += 2 * out_row_bytes) {
                 fill(0, y + g_high);
                 fill(0, y + g_high + 1);
-                if (st_.two_rows_rev) {
-                    for (size_t r = 0; r <= H; ++r)
-                        starts_[r] = table_[entry(0, y + 1 + g_high - static_cast<int64_t>(r))] + col_off;
-                } else {
-                    for (size_t r = 0; r <= H; ++r)
-                        starts_[r] = table_[entry(0, y + g_low + static_cast<int64_t>(r))] + col_off;
-                }
+                for (size_t r = 0; r <= H; ++r)
+                    starts_[r] = table_[entry(0, y + g_low + static_cast<int64_t>(r))] + col_off;
                 uint8_t* out1 = out + out_row_bytes;
-                uint8_t* dst_a = st_.two_rows_rev ? out1 : out;
-                uint8_t* dst_b = st_.two_rows_rev ? out : out1;
-                bool finite = true;
                 if (st_.into2) {
                     const int64_t whole = whole_units<T>(count);
-                    if (whole) finite = st_.into2(st_.runs, starts_, tile.begin, whole, dst_a, dst_b);
+                    if (whole) st_.into2(st_.runs, starts_, tile.begin, whole, out, out1);
                     if (whole < count) {
-                        finite &= st_.plain2(st_.runs, starts_, tile.begin + whole, unit<T>, values_, values_ + val_stride);
-                        store_from(values_, dst_a + static_cast<size_t>(whole) * st_.out.size, count - whole);
-                        store_from(values_ + val_stride, dst_b + static_cast<size_t>(whole) * st_.out.size, count - whole);
+                        st_.plain2(st_.runs, starts_, tile.begin + whole, unit<T>, values_, values_ + val_stride);
+                        store_from(values_, out + static_cast<size_t>(whole) * st_.out.size, count - whole);
+                        store_from(values_ + val_stride, out1 + static_cast<size_t>(whole) * st_.out.size, count - whole);
                     }
                 } else {
                     const int64_t padded = whole_units<T>(count + unit<T> - 1);
-                    finite = st_.plain2(st_.runs, starts_, tile.begin, padded, values_, values_ + val_stride);
-                    store_from(values_, dst_a, count);
-                    store_from(values_ + val_stride, dst_b, count);
+                    st_.plain2(st_.runs, starts_, tile.begin, padded, values_, values_ + val_stride);
+                    store_from(values_, out, count);
+                    store_from(values_ + val_stride, out1, count);
                 }
-                if (!finite) throw Error(SM_ENOTSUP, "strict FIR delegates nonfinite results to SciPy");
             }
         }
         for (; y < y1; ++y, out += out_row_bytes) {
@@ -760,25 +642,18 @@ void set_kernels(Stage<T>& st, uint32_t out_dtype, bool stream) {
                 st.into = stream ? &kernel<T, cpu::FloatsStreamed, Grouped, Dir, KFixed>
                                  : &kernel<T, cpu::Floats, Grouped, Dir, KFixed>;
         if constexpr (!Grouped && Dir == 1) {
-            st.plain2 = &kernel_2rows_wrap<T, cpu::Doubles, Fixed>;
+            st.plain2 = &kernel_2rows<T, cpu::Doubles, Fixed>;
             if (out_dtype == SM_FLOAT64)
-                st.into2 = stream ? &kernel_2rows_wrap<T, cpu::DoublesStreamed, Fixed> : st.plain2;
+                st.into2 = stream ? &kernel_2rows<T, cpu::DoublesStreamed, Fixed> : st.plain2;
             else if (out_dtype == SM_FLOAT32)
-                st.into2 = stream ? &kernel_2rows_wrap<T, cpu::FloatsStreamed, Fixed> : &kernel_2rows_wrap<T, cpu::Floats, Fixed>;
-        } else if constexpr (Grouped) {
-            st.plain2 = &kernel_fir_2rows<T, cpu::Doubles, Dir>;
-            if (out_dtype == SM_FLOAT64)
-                st.into2 = stream ? &kernel_fir_2rows<T, cpu::DoublesStreamed, Dir> : st.plain2;
+                st.into2 = stream ? &kernel_2rows<T, cpu::FloatsStreamed, Fixed> : &kernel_2rows<T, cpu::Floats, Fixed>;
         }
     } else {
         st.plain = &kernel<T, FloatRow, Grouped, Dir, KFixed>;
         st.into = stream ? &kernel<T, FloatRowStreamed, Grouped, Dir, KFixed> : st.plain;
         if constexpr (!Grouped && Dir == 1) {
-            st.plain2 = &kernel_2rows_wrap<T, FloatRow, Fixed>;
-            st.into2 = stream ? &kernel_2rows_wrap<T, FloatRowStreamed, Fixed> : st.plain2;
-        } else if constexpr (Grouped) {
-            st.plain2 = &kernel_fir_2rows<T, FloatRow, Dir>;
-            st.into2 = stream ? &kernel_fir_2rows<T, FloatRowStreamed, Dir> : st.plain2;
+            st.plain2 = &kernel_2rows<T, FloatRow, Fixed>;
+            st.into2 = stream ? &kernel_2rows<T, FloatRowStreamed, Fixed> : st.plain2;
         }
     }
 }
@@ -817,25 +692,22 @@ bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* o
     for (int32_t d = static_cast<int32_t>(ndim) - 2; d >= 0; --d)
         st.stride[d] = st.stride[d + 1] * static_cast<int64_t>(spec.in_shape.dims[d + 1]);
     const bool can_two_rows =
-        st.plain2 && st.groups.size() == 1 && st.lines == 1 &&
+        st.plain2 && !st.grouped && st.groups.size() == 1 && st.lines == 1 &&
         st.runs.size() >= 2 && static_cast<int64_t>(st.runs.size()) == st.groups[0].span() &&
         st.rows >= 2;
     if (can_two_rows) {
-        bool ok_fwd = true, ok_rev = st.grouped;
+        bool ok = true;
         const int64_t col0 = st.runs[0].column;
-        const int64_t low0 = st.groups[0].low, high0 = st.groups[0].high;
+        const int64_t low0 = st.groups[0].low;
         const uint32_t cnt0 = st.runs[0].count;
         for (size_t r = 0; r < st.runs.size(); ++r) {
             if (st.runs[r].row != r || st.runs[r].column != col0 || st.runs[r].count != cnt0 ||
-                st.tap_rows[r].group != 0) {
-                ok_fwd = ok_rev = false;
+                st.tap_rows[r].group != 0 || st.tap_rows[r].row != low0 + static_cast<int64_t>(r)) {
+                ok = false;
                 break;
             }
-            if (st.tap_rows[r].row != low0 + static_cast<int64_t>(r)) ok_fwd = false;
-            if (st.tap_rows[r].row != high0 - static_cast<int64_t>(r)) ok_rev = false;
         }
-        st.two_rows = ok_fwd || ok_rev;
-        st.two_rows_rev = !ok_fwd && ok_rev;
+        st.two_rows = ok;
     }
     const size_t extra_slot = st.two_rows ? 1 : 0;
     for (Group& group : st.groups) {
