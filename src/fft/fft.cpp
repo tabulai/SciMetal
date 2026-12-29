@@ -693,8 +693,15 @@ stream::Exact older_passes(const Call& call, const Limits& limits) {
     return result;
 }
 
-// Null for what only the older engine does.
+// For one complex64 row at these lengths, direct publication by the staged
+// kernels beats streaming on the M1 Ultra. Larger rows benefit from streaming.
+bool prefer_staged(const Call& call) {
+    return call.in_shape.ndim == 1 && call.transform == Transform::c2c && call.in_dtype == SM_COMPLEX64 &&
+           call.have == call.n && (call.n == (1u << 17) || call.n == (1u << 18));
+}
+
 std::shared_ptr<const stream::Program> streamed_program(const Call& call, const Limits& limits, bool strict) {
+    if (prefer_staged(call)) return nullptr;
     return stream::program(streamed_request(call, strict), limits, nullptr, [&] { return older_passes(call, limits); });
 }
 
@@ -1050,7 +1057,7 @@ sm_status sm_fft_plan(sm_context* context, uint32_t dtype, uint32_t ndim, const 
             const bool strict = route_options->precision == SM_PRECISION_STRICT;
             if (prepare || strict) {
                 if (const auto program = fft::streamed_program(call, limits, strict)) streamed = fft::stream::plan_of(*program);
-            } else {
+            } else if (!fft::prefer_staged(call)) {
                 streamed = fft::stream::build(fft::streamed_request(call), limits);
             }
             if (streamed) {

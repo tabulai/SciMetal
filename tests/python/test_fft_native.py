@@ -123,7 +123,7 @@ def test_every_plan_class_matches_scipy(gpu, n, dtype):
     check("fft", r)       # a real input to the complex transform
 
 
-@pytest.mark.parametrize("log2n", [20, 21, 22, 23, 24])
+@pytest.mark.parametrize("log2n", range(17, 25))
 def test_long_powers_of_two(gpu, log2n):
     # MLX 0.31.1's own GPU FFT raises at 2^21 and 2^22 and is wrong at 2^23 and 2^24.
     n = 1 << log2n

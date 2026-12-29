@@ -194,6 +194,10 @@ def _shape_and_axes(x, s, axes):
     def integers(values, what):
         if isinstance(values, (int, np.integer)):
             values = (values,)
+        elif type(values) not in (tuple, list, range, np.ndarray):
+            # The original arguments go to SciPy if a plan is declined.
+            # Never consume an iterator while inspecting a possible plan.
+            raise Declined(f"SciPy handles this {what} iterable")
         try:
             return [operator.index(value) for value in values]
         except TypeError:
@@ -257,7 +261,7 @@ def _delegating_to_scipy():
         _delegating.reset(token)
 
 
-def threaded(reference, kind, x, arguments, why, workers, plan):
+def threaded(reference, kind, x, arguments, why, workers, plan, *, is_nd):
     """How to run a declined call on SciPy's threads, as (description, function), or None to leave it as the caller made it.
 
     SciPy's threads split the transforms of a batch between them, and work
@@ -284,7 +288,18 @@ def threaded(reference, kind, x, arguments, why, workers, plan):
         return None
     if _config.get_precision() == "strict":
         try:
-            lengths, axes = _shape_and_axes(x, s, axes)
+            if is_nd:
+                lengths, axes = _shape_and_axes(x, s, axes)
+                if not axes:
+                    return None
+            else:
+                # A pass-by-pass call bypasses SciPy's public validation.
+                # Only N-D transforms accept sequences or a length of -1.
+                axis = _index(axes, "axis")
+                if not -x.ndim <= axis < x.ndim:
+                    return None
+                axes = [axis % x.ndim]
+                lengths = [_length(s) if s is not None else x.shape[axis]]
             inverse = kind in (INVERSE, C2R)
             code = {None: 2 * inverse, "backward": 2 * inverse, "ortho": 1, "forward": 2 * (not inverse)}[norm]
         except (Declined, TypeError, ValueError, IndexError, KeyError):
@@ -337,8 +352,7 @@ def _one_dimensional(name, kind):
         try:
             return _transform_1d(function, kind, x, n, axis, norm, overwrite_x, workers, plan)
         except Declined as why:
-            # SciPy rejects axis=None here, which the threads would take for all axes.
-            how = None if axis is None else threaded(reference, kind, x, (n, axis, norm, overwrite_x), why, workers, plan)
+            how = threaded(reference, kind, x, (n, axis, norm, overwrite_x), why, workers, plan, is_nd=False)
             if how is not None:
                 raise NotAccelerated(f"{why}; {how[0]}", run=how[1]) from None
             raise NotAccelerated(str(why), context=_delegating_to_scipy) from None
@@ -362,7 +376,7 @@ def _n_dimensional(name, kind, default_axes):
         try:
             return _transform_nd(function, kind, x, s, axes, norm, overwrite_x, workers, plan)
         except Declined as why:
-            how = threaded(reference, kind, x, (s, axes, norm, overwrite_x), why, workers, plan)
+            how = threaded(reference, kind, x, (s, axes, norm, overwrite_x), why, workers, plan, is_nd=True)
             if how is not None:
                 raise NotAccelerated(f"{why}; {how[0]}", run=how[1]) from None
             raise NotAccelerated(str(why), context=_delegating_to_scipy) from None

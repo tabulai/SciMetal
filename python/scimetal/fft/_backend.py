@@ -55,7 +55,8 @@ class _Backend:
             tally[1] += 1
             bound.apply_defaults()
             x, *arguments, workers, plan = bound.arguments.values()  # n|s, axis|axes, norm and overwrite_x between them
-            how = _basic.threaded(route.reference, route.kind, x, arguments, why, workers, plan)
+            how = _basic.threaded(route.reference, route.kind, x, arguments, why, workers, plan,
+                                  is_nd="s" in bound.arguments)
             record(Route(qualified, "scipy", "as given", _config.get_precision(),
                          str(why) if how is None else f"{why}; {how[0]}"))
             return NotImplemented if how is None else how[1]()

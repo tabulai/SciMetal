@@ -184,4 +184,6 @@ def _pass(run, source, target, axis, limit):
 def _scale(values, factor):
     if factor is not None:
         values = values.view(np.float64)
-        np.multiply(values, factor, out=values)
+        # SciPy normalizes inside its FFT kernel, outside NumPy's errstate.
+        with np.errstate(all="ignore"):
+            np.multiply(values, factor, out=values)
