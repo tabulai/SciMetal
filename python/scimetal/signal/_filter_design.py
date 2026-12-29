@@ -5,12 +5,16 @@ import functools
 import math
 
 import numpy as np
+from scipy.linalg import lapack as _scipy_lapack, lstsq as _scipy_lstsq
 from scipy.signal import freqz, freqz_sos as _scipy_freqz_sos, savgol_coeffs, savgol_filter as _scipy_savgol
 
 from .. import _config, _native
 from .._dispatch import NotAccelerated, accelerated
 from ..ndimage import _filters as _nd
+from ..ndimage import _native_ndimage as _nn
 from . import _native_signal
+
+_SAVGOL_MODES = {"nearest": _nn.NEAREST, "wrap": _nn.WRAP, "mirror": _nn.MIRROR, "constant": _nn.CONSTANT}
 
 
 def _ordinary_real(value):
@@ -57,6 +61,109 @@ def _savgol_edge_weights(window_length, polyorder, deriv, delta, dtype):
                            axis=0, mode="interp")
     half = window_length // 2
     return fitted[:half].copy(), fitted[-half:].copy()
+
+
+@functools.lru_cache(maxsize=64, typed=True)
+def _savgol_strict_edge_plan(window_length, polyorder, deriv, delta, dtype_char):
+    """Cached scaled Vandermonde basis matching SciPy's _fit_edge / _pu.polyfit bit-for-bit."""
+    if window_length > _MAX_EDGE_WINDOW:
+        return None
+    dtype = np.dtype(dtype_char)
+    order = polyorder + 1
+    x = np.arange(0, window_length, dtype=dtype)
+    powers = np.flip(np.arange(order, dtype=dtype))
+    with np.errstate(all="ignore"):
+        lhs = x[:, None] ** powers[None, :]
+        scale = np.sqrt(np.sum(lhs * lhs, axis=0))
+        if not (np.isfinite(scale).all() and np.all(scale > 0)):
+            return None
+        lhs /= scale
+        if not np.isfinite(lhs).all():
+            return None
+    rcond = window_length * np.finfo(dtype).eps
+    # Check conditioning once: rank-deficient bases emit RankWarning via SciPy.
+    _, _, rank, _ = _scipy_lstsq(lhs, np.zeros((window_length, 1), dtype=dtype), cond=rcond, check_finite=False)
+    if rank != order:
+        return None
+    half = window_length // 2
+    il = np.arange(0, half, dtype=dtype)[:, None]
+    ir = np.arange(window_length - half, window_length, dtype=dtype)[:, None]
+    scale_row = scale.copy()
+    deriv_scales = None
+    if deriv > 0:
+        cur = order
+        factors = []
+        for _ in range(deriv):
+            factors.append(np.arange(cur - 1, 0, -1, dtype=dtype)[:, None])
+            cur -= 1
+        deriv_scales = tuple(factors)
+    inv_delta = delta ** deriv
+    lhs_f = np.asfortranarray(lhs)
+    lhs_f.setflags(write=False)
+    scale_row.setflags(write=False)
+    il.setflags(write=False)
+    ir.setflags(write=False)
+    gelsd = _scipy_lapack.sgelsd if dtype_char == "f" else _scipy_lapack.dgelsd
+    gelsd_lwork = _scipy_lapack.sgelsd_lwork if dtype_char == "f" else _scipy_lapack.dgelsd_lwork
+    return lhs_f, scale_row, rcond, il, ir, deriv_scales, inv_delta, gelsd, gelsd_lwork
+
+
+@functools.lru_cache(maxsize=128)
+def _gelsd_work(dtype_char, m, n, nrhs):
+    lwork_fn = _scipy_lapack.sgelsd_lwork if dtype_char == "f" else _scipy_lapack.dgelsd_lwork
+    lwork, iwork, info = lwork_fn(m, n, nrhs)
+    if info != 0:
+        return None
+    return max(1, int(lwork)), max(1, int(iwork))
+
+
+def _fit_savgol_edges_strict(x, out, axis, window_length, polyorder, deriv, delta):
+    """Reproduce SciPy's _fit_edges_polyfit bit-for-bit using cached direct LAPACK gelsd."""
+    plan = _savgol_strict_edge_plan(window_length, polyorder, deriv, delta, x.dtype.char)
+    if plan is None:
+        return False
+    lhs_f, scale, rcond, il, ir, deriv_scales, inv_delta, gelsd, _ = plan
+    half = window_length // 2
+    sel = [slice(None)] * x.ndim
+    sel[axis] = slice(None, window_length)
+    left_in = x[tuple(sel)]
+    sel[axis] = slice(-window_length, None)
+    right_in = x[tuple(sel)]
+    if not (np.isfinite(left_in).all() and np.isfinite(right_in).all()):
+        return False
+    swapped = axis != 0
+    left_mat = (np.swapaxes(left_in, axis, 0) if swapped else left_in).reshape(window_length, -1)
+    right_mat = (np.swapaxes(right_in, axis, 0) if swapped else right_in).reshape(window_length, -1)
+    order = polyorder + 1
+    nrhs = left_mat.shape[1]
+    work = _gelsd_work(x.dtype.char, window_length, order, nrhs)
+    if work is None:
+        return False
+    lwork, iwork = work
+    out_shp = list(out.shape)
+    if swapped:
+        out_shp[0], out_shp[axis] = out_shp[axis], out_shp[0]
+    out_shp[0] = half
+    for mat, coords, edge in ((left_mat, il, slice(None, half)), (right_mat, ir, slice(-half, None))):
+        b = np.array(mat, order="F", copy=True)
+        sol, _, rank, info = gelsd(lhs_f, b, lwork, iwork, cond=rcond, overwrite_a=False, overwrite_b=True)
+        if info != 0 or rank != order:
+            return False
+        coeffs = (sol[:order].T / scale).T
+        if deriv_scales is not None:
+            for f in deriv_scales:
+                coeffs = coeffs[:-1] * f
+        vals = np.zeros((half, nrhs), dtype=coeffs.dtype)
+        for j in range(coeffs.shape[0]):
+            vals = vals * coords + coeffs[j]
+        if deriv > 0:
+            vals = vals / inv_delta
+        vals = vals.reshape(out_shp)
+        if swapped:
+            vals = np.swapaxes(vals, 0, axis)
+        sel[axis] = edge
+        out[tuple(sel)] = vals
+    return True
 
 
 def _fit_savgol_edges(x, out, axis, edges):
@@ -107,33 +214,35 @@ def savgol_filter(x, window_length, polyorder, deriv=0, delta=1.0, axis=-1,
         mode, cval = "constant", 0.0
     interpolation = interpolation and half > 0
     # Strict results take the ends from SciPy's own fit, whose rounding no matrix repeats.
+    strict = _config.get_precision() == "strict"
     edges = (_savgol_edge_weights(window_length, polyorder, deriv, delta, x.dtype.char)
-             if interpolation and _config.get_precision() != "strict" else None)
-    fir = _nd._correlate_pass(x.ndim, weights, axis, mode, cval, -1 if window_length % 2 == 0 else 0)
+             if interpolation and not strict else None)
     out = None
     if _config.get_device() != "gpu" and math.prod(x.shape[axis + 1:]) == 1:
         try:
-            out = _native_signal.savgol_filter(x, axis, weights, edges, fir[2], fir[6])
+            out = _native_signal.savgol_filter(x, axis, weights, edges, _SAVGOL_MODES[mode], float(cval))
             interpolation = interpolation and edges is None
         except NotAccelerated:
             pass
     if out is None:
+        fir = _nd._correlate_pass(x.ndim, weights, axis, mode, cval, -1 if window_length % 2 == 0 else 0)
         x = _nd._input(x)
         out = _nd._run("signal.savgol_filter", x, [fir], None)
         interpolation = interpolation and not (edges is not None and _fit_savgol_edges(x, out, axis, edges))
     if interpolation:
-        # Joining the two windows preserves both polynomial fits (and their
-        # warnings) using the public SciPy API without filtering the full trace.
-        selection = [slice(None)] * x.ndim
-        selection[axis] = slice(None, window_length)
-        left = x[tuple(selection)]
-        selection[axis] = slice(-window_length, None)
-        ends = np.concatenate((left, x[tuple(selection)]), axis=axis)
-        fitted = _scipy_savgol(ends, window_length, polyorder, deriv=deriv,
-                               delta=delta, axis=axis, mode="interp")
-        for edge in (slice(None, half), slice(-half, None)):
-            selection[axis] = edge
-            out[tuple(selection)] = fitted[tuple(selection)]
+        if not (strict and _fit_savgol_edges_strict(x, out, axis, window_length, polyorder, deriv, delta)):
+            # Joining the two windows preserves both polynomial fits (and their
+            # warnings) using the public SciPy API without filtering the full trace.
+            selection = [slice(None)] * x.ndim
+            selection[axis] = slice(None, window_length)
+            left = x[tuple(selection)]
+            selection[axis] = slice(-window_length, None)
+            ends = np.concatenate((left, x[tuple(selection)]), axis=axis)
+            fitted = _scipy_savgol(ends, window_length, polyorder, deriv=deriv,
+                                   delta=delta, axis=axis, mode="interp")
+            for edge in (slice(None, half), slice(-half, None)):
+                selection[axis] = edge
+                out[tuple(selection)] = fitted[tuple(selection)]
     return out
 
 
@@ -144,13 +253,19 @@ _DELAY = np.array([0, 1], dtype=np.float32)
 _UNIT_DENOMINATOR = np.array([1, 0, 0], dtype=np.float32)
 
 _DEFAULT_ERRSTATE = {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
+_UINT32_MAX = (1 << 32) - 1
+_F32_DTYPE = np.dtype(np.float32)
+_F64_DTYPE = np.dtype(np.float64)
 
 
 def _native_sweep(sos, worN, whole, fs, execution=None):
     """The response by the native sweep, which builds SciPy's frequency grid itself."""
     if type(worN) is np.ndarray:
-        with np.errstate(over="ignore"):    # an infinite frequency makes the sweep decline
-            values = np.ascontiguousarray(worN, dtype=sos.dtype)
+        if worN.dtype == sos.dtype and worN.flags.c_contiguous:
+            values = worN
+        else:
+            with np.errstate(over="ignore"):    # an infinite frequency makes the sweep decline
+                values = np.ascontiguousarray(worN, dtype=sos.dtype)
         return _native_signal.sos_sweep(sos, values.size, values, 0.0, fs, execution=execution)
     step = (2 * math.pi if whole else math.pi) / int(worN)
     return _native_signal.sos_sweep(sos, int(worN), None, step, fs, execution=execution)
@@ -184,26 +299,32 @@ def _sweep_reproduces_scipy(dtype: str) -> bool:
 
 @accelerated("signal.freqz_sos")
 def freqz_sos(sos, worN=512, whole=False, fs=2*np.pi):
-    if (type(sos) is not np.ndarray or sos.dtype not in (np.float32, np.float64) or sos.ndim != 2 or
+    if (type(sos) is not np.ndarray or (sos.dtype != _F32_DTYPE and sos.dtype != _F64_DTYPE) or sos.ndim != 2 or
             sos.shape[1] != 6 or not 1 <= sos.shape[0] <= 128):
         raise NotAccelerated("the native response accepts 1–128 real float32 or float64 biquads")
     if type(whole) not in (bool, np.bool_) or not _ordinary_real(fs):
         raise NotAccelerated("unsupported frequency grid options")
-    if worN is None:
-        worN = 512
-    elif type(worN) in (list, tuple):
-        try:
-            worN = np.asarray(worN, dtype=sos.dtype)
-        except (TypeError, ValueError, OverflowError):
-            raise NotAccelerated("SciPy converts or refuses this frequency grid") from None
-    if isinstance(worN, (int, np.integer)) and not isinstance(worN, (bool, np.bool_)):
-        frequencies = int(worN)
-    elif (type(worN) is np.ndarray and worN.ndim == 1 and
-          (worN.dtype in (np.float32, np.float64) or worN.dtype.kind in "iu")):
+    tw = type(worN)
+    if tw is np.ndarray:
+        if worN.ndim != 1 or not (worN.dtype == _F32_DTYPE or worN.dtype == _F64_DTYPE or worN.dtype.kind in "iu"):
+            raise NotAccelerated("the native response requires an integer or one-dimensional real frequency grid")
         frequencies = worN.size
     else:
-        raise NotAccelerated("the native response requires an integer or one-dimensional real frequency grid")
-    if not 0 < frequencies <= np.iinfo(np.uint32).max:
+        if worN is None:
+            worN = 512
+        elif tw in (list, tuple):
+            try:
+                worN = np.asarray(worN, dtype=sos.dtype)
+            except (TypeError, ValueError, OverflowError):
+                raise NotAccelerated("SciPy converts or refuses this frequency grid") from None
+        if isinstance(worN, (int, np.integer)) and not isinstance(worN, (bool, np.bool_)):
+            frequencies = int(worN)
+        elif (type(worN) is np.ndarray and worN.ndim == 1 and
+              (worN.dtype in (_F32_DTYPE, _F64_DTYPE) or worN.dtype.kind in "iu")):
+            frequencies = worN.size
+        else:
+            raise NotAccelerated("the native response requires an integer or one-dimensional real frequency grid")
+    if not 0 < frequencies <= _UINT32_MAX:
         raise NotAccelerated("empty or oversized frequency grid")
     if fs <= 0 or np.geterr() != _DEFAULT_ERRSTATE:
         raise NotAccelerated("exceptional frequency scale or floating-point settings use SciPy")

@@ -32,6 +32,14 @@ sm_status sm_special_map_ternary(sm_context* context, const sm_array* a, const s
                                  const sm_array* c, sm_special_ternary function,
                                  sm_array_result* out, sm_route_info* info);
 
+/* Bit-exact Voigt profile matching SciPy's scalar `function` (same bytes as
+ * sm_special_map_ternary), using verified double-precision line interpolation
+ * for float32 lines and calling `function` directly whenever rounding to
+ * float32 is within the error bound or for float64 / general broadcasts. */
+sm_status sm_special_voigt_exact(sm_context* context, const sm_array* x, const sm_array* sigma,
+                                 const sm_array* gamma, sm_special_ternary function,
+                                 sm_array_result* out, sm_route_info* info);
+
 #ifdef __cplusplus
 }
 #endif

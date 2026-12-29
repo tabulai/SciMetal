@@ -48,9 +48,16 @@ void map(const std::array<const sm_array*, 3>& inputs, const Shapes& shapes, con
                     for (uint32_t d = inner; d-- > 0; row /= output.dims[d]) offset += row % output.dims[d] * stride[arg][d];
                     from[arg] = data[arg] + offset;
                 }
-                for (uint64_t i = 0; i < run; ++i)
-                    out[at + i] = static_cast<T>(kernel(from[0][i * along[0]], from[1][i * along[1]],
-                                                        from[2][i * along[2]], 0));
+                if (along[0] == 1 && along[1] == 0 && along[2] == 0) {
+                    const double b = from[1][0], c = from[2][0];
+                    const T* const a = from[0];
+                    for (uint64_t i = 0; i < run; ++i)
+                        out[at + i] = static_cast<T>(kernel(a[i], b, c, 0));
+                } else {
+                    for (uint64_t i = 0; i < run; ++i)
+                        out[at + i] = static_cast<T>(kernel(from[0][i * along[0]], from[1][i * along[1]],
+                                                            from[2][i * along[2]], 0));
+                }
                 at += run;
             }
         }

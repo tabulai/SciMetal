@@ -26,9 +26,14 @@ inline float2 weideman(float x, float y) {
     constexpr float L = 4.119534287814235f;
     float2 inverse = float2(L+y,x) / ((L+y)*(L+y) + x*x);
     float2 zeta = mul(float2(L-y,x), inverse);
-    float2 polynomial = 0;
-    for (uint j = 0; j < 24; ++j)
-        polynomial = mul(polynomial, zeta) + float2(coefficients[j],0);
+    float2 zeta2 = mul(zeta, zeta);
+    float2 even_p = float2(coefficients[0], 0);
+    float2 odd_p = float2(coefficients[1], 0);
+    for (uint j = 2; j < 24; j += 2) {
+        even_p = mul(even_p, zeta2) + float2(coefficients[j], 0);
+        odd_p = mul(odd_p, zeta2) + float2(coefficients[j + 1], 0);
+    }
+    float2 polynomial = mul(even_p, zeta) + odd_p;
     return mul(mul(2*polynomial,inverse) + float2(inv_sqrt_pi,0),inverse);
 }
 
