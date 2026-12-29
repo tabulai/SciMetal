@@ -18,9 +18,9 @@
 namespace sm::detail::array {
 namespace {
 uint64_t scalars_per_element(uint32_t dtype) { return is_complex(dtype) ? 2 : 1; }
-// Byte-based parallel grain: with warm P-core LanePool (~1-2 us dispatch),
-// spreading >= 64 KiB/lane across all 16 P-cores saturates unified memory bandwidth.
-constexpr uint64_t min_bytes_per_lane = uint64_t{64} << 10;
+// Byte-based parallel grain: keep < 128 KiB on 1 P-core (< 3.5 us, avoiding
+// thread-wakeup latency on tiny arrays) while >= 2 MiB saturates all 16 P-cores.
+constexpr uint64_t min_bytes_per_lane = uint64_t{128} << 10;
 // Output byte threshold above which non-temporal streaming stores (stnp) avoid
 // Read-For-Ownership traffic and keep CPU L2 clean for downstream GPU reads.
 constexpr uint64_t stream_store_threshold = uint64_t{512} << 10;
@@ -44,24 +44,73 @@ constexpr double float32_overflow_threshold = 0x1.ffffffp127;
 constexpr int64_t float32_exact_int_limit = int64_t{1} << 24;
 constexpr uint64_t float32_exact_uint_limit = uint64_t{1} << 24;
 
+#if defined(__ARM_NEON)
+inline void stnp_u8(void* p, uint8x16_t a, uint8x16_t b) noexcept {
+    __asm__("stnp %q1, %q2, [%0]" : : "r"(p), "w"(a), "w"(b) : "memory");
+}
+inline void stnp_f32(void* p, float32x4_t a, float32x4_t b) noexcept {
+    __asm__("stnp %q1, %q2, [%0]" : : "r"(p), "w"(a), "w"(b) : "memory");
+}
+inline void stnp_f64(void* p, float64x2_t a, float64x2_t b) noexcept {
+    __asm__("stnp %q1, %q2, [%0]" : : "r"(p), "w"(a), "w"(b) : "memory");
+}
+inline void ldnp_u8(const void* p, uint8x16_t& a, uint8x16_t& b) noexcept {
+    __asm__("ldnp %q0, %q1, [%2]" : "=w"(a), "=w"(b) : "r"(p), "m"(*static_cast<const uint8_t(*)[32]>(p)));
+}
+inline void ldnp_f32(const void* p, float32x4_t& a, float32x4_t& b) noexcept {
+    __asm__("ldnp %q0, %q1, [%2]" : "=w"(a), "=w"(b) : "r"(p), "m"(*static_cast<const uint8_t(*)[32]>(p)));
+}
+inline void ldnp_f64(const void* p, float64x2_t& a, float64x2_t& b) noexcept {
+    __asm__("ldnp %q0, %q1, [%2]" : "=w"(a), "=w"(b) : "r"(p), "m"(*static_cast<const uint8_t(*)[32]>(p)));
+}
+inline void store_f32x4_pair(float* out, float32x4_t a, float32x4_t b, bool stream_out) noexcept {
+    if (stream_out) {
+        stnp_f32(out, a, b);
+    } else {
+        vst1q_f32(out, a);
+        vst1q_f32(out + 4, b);
+    }
+}
+inline void store_f64x2_pair(double* out, float64x2_t a, float64x2_t b, bool stream_out) noexcept {
+    if (stream_out) {
+        stnp_f64(out, a, b);
+    } else {
+        vst1q_f64(out, a);
+        vst1q_f64(out + 2, b);
+    }
+}
+#endif
+
 template<class T>
 void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint64_t count,
-                         ConvertReport* report, LaneStats& stats) {
+                         ConvertReport* report, LaneStats& stats, bool stream_out = false) {
     uint64_t i = 0;
 #if defined(__ARM_NEON)
     if constexpr (std::is_same_v<T, uint8_t>) {
-        uint8x16_t vmax = vdupq_n_u8(0);
+        uint32_t max_u = 0u;
+        if (stream_out) {
+            const uintptr_t mis = reinterpret_cast<uintptr_t>(out) & 31u;
+            if (mis && (mis % 4u) == 0 && count >= 16) {
+                const uint64_t head = (32u - mis) / 4u;
+                for (; i < head; ++i) {
+                    const uint8_t x = in[i];
+                    out[i] = static_cast<float>(x);
+                    if (report && x > max_u) max_u = x;
+                }
+            }
+        }
+        uint8x16_t vmax = vdupq_n_u8(static_cast<uint8_t>(max_u));
         for (; i + 16 <= count; i += 16) {
             const uint8x16_t v = vld1q_u8(in + i);
             if (report) vmax = vmaxq_u8(vmax, v);
             const uint16x8_t lo16 = vmovl_u8(vget_low_u8(v));
             const uint16x8_t hi16 = vmovl_u8(vget_high_u8(v));
-            vst1q_f32(out + i, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))));
-            vst1q_f32(out + i + 4, vcvtq_f32_u32(vmovl_high_u16(lo16)));
-            vst1q_f32(out + i + 8, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))));
-            vst1q_f32(out + i + 12, vcvtq_f32_u32(vmovl_high_u16(hi16)));
+            store_f32x4_pair(out + i, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))),
+                             vcvtq_f32_u32(vmovl_high_u16(lo16)), stream_out);
+            store_f32x4_pair(out + i + 8, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))),
+                             vcvtq_f32_u32(vmovl_high_u16(hi16)), stream_out);
         }
-        uint32_t max_u = report ? static_cast<uint32_t>(vmaxvq_u8(vmax)) : 0u;
+        if (report) max_u = std::max(max_u, static_cast<uint32_t>(vmaxvq_u8(vmax)));
         for (; i < count; ++i) {
             const uint8_t x = in[i];
             out[i] = static_cast<float>(x);
@@ -70,18 +119,34 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
         if (report) stats.max_finite = stats.max_magnitude = static_cast<double>(max_u);
         return;
     } else if constexpr (std::is_same_v<T, int8_t>) {
+        uint32_t max_u = 0u;
+        if (stream_out) {
+            const uintptr_t mis = reinterpret_cast<uintptr_t>(out) & 31u;
+            if (mis && (mis % 4u) == 0 && count >= 16) {
+                const uint64_t head = (32u - mis) / 4u;
+                for (; i < head; ++i) {
+                    const int8_t x = in[i];
+                    out[i] = static_cast<float>(x);
+                    if (report) {
+                        const uint32_t mag = x < 0 ? (0u - static_cast<uint32_t>(static_cast<int32_t>(x)))
+                                                   : static_cast<uint32_t>(static_cast<int32_t>(x));
+                        if (mag > max_u) max_u = mag;
+                    }
+                }
+            }
+        }
         uint8x16_t vmax = vdupq_n_u8(0);
         for (; i + 16 <= count; i += 16) {
             const int8x16_t v = vld1q_s8(in + i);
             if (report) vmax = vmaxq_u8(vmax, vreinterpretq_u8_s8(vabsq_s8(v)));
             const int16x8_t lo16 = vmovl_s8(vget_low_s8(v));
             const int16x8_t hi16 = vmovl_s8(vget_high_s8(v));
-            vst1q_f32(out + i, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))));
-            vst1q_f32(out + i + 4, vcvtq_f32_s32(vmovl_high_s16(lo16)));
-            vst1q_f32(out + i + 8, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))));
-            vst1q_f32(out + i + 12, vcvtq_f32_s32(vmovl_high_s16(hi16)));
+            store_f32x4_pair(out + i, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))),
+                             vcvtq_f32_s32(vmovl_high_s16(lo16)), stream_out);
+            store_f32x4_pair(out + i + 8, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))),
+                             vcvtq_f32_s32(vmovl_high_s16(hi16)), stream_out);
         }
-        uint32_t max_u = report ? static_cast<uint32_t>(vmaxvq_u8(vmax)) : 0u;
+        if (report) max_u = std::max(max_u, static_cast<uint32_t>(vmaxvq_u8(vmax)));
         for (; i < count; ++i) {
             const int8_t x = in[i];
             out[i] = static_cast<float>(x);
@@ -94,14 +159,26 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
         if (report) stats.max_finite = stats.max_magnitude = static_cast<double>(max_u);
         return;
     } else if constexpr (std::is_same_v<T, uint16_t>) {
+        uint32_t max_u = 0u;
+        if (stream_out) {
+            const uintptr_t mis = reinterpret_cast<uintptr_t>(out) & 31u;
+            if (mis && (mis % 4u) == 0 && count >= 16) {
+                const uint64_t head = (32u - mis) / 4u;
+                for (; i < head; ++i) {
+                    const uint16_t x = in[i];
+                    out[i] = static_cast<float>(x);
+                    if (report && x > max_u) max_u = x;
+                }
+            }
+        }
         uint16x8_t vmax = vdupq_n_u16(0);
         for (; i + 8 <= count; i += 8) {
             const uint16x8_t v = vld1q_u16(in + i);
             if (report) vmax = vmaxq_u16(vmax, v);
-            vst1q_f32(out + i, vcvtq_f32_u32(vmovl_u16(vget_low_u16(v))));
-            vst1q_f32(out + i + 4, vcvtq_f32_u32(vmovl_high_u16(v)));
+            store_f32x4_pair(out + i, vcvtq_f32_u32(vmovl_u16(vget_low_u16(v))),
+                             vcvtq_f32_u32(vmovl_high_u16(v)), stream_out);
         }
-        uint32_t max_u = report ? static_cast<uint32_t>(vmaxvq_u16(vmax)) : 0u;
+        if (report) max_u = std::max(max_u, static_cast<uint32_t>(vmaxvq_u16(vmax)));
         for (; i < count; ++i) {
             const uint16_t x = in[i];
             out[i] = static_cast<float>(x);
@@ -110,14 +187,30 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
         if (report) stats.max_finite = stats.max_magnitude = static_cast<double>(max_u);
         return;
     } else if constexpr (std::is_same_v<T, int16_t>) {
+        uint32_t max_u = 0u;
+        if (stream_out) {
+            const uintptr_t mis = reinterpret_cast<uintptr_t>(out) & 31u;
+            if (mis && (mis % 4u) == 0 && count >= 16) {
+                const uint64_t head = (32u - mis) / 4u;
+                for (; i < head; ++i) {
+                    const int16_t x = in[i];
+                    out[i] = static_cast<float>(x);
+                    if (report) {
+                        const uint32_t mag = x < 0 ? (0u - static_cast<uint32_t>(static_cast<int32_t>(x)))
+                                                   : static_cast<uint32_t>(static_cast<int32_t>(x));
+                        if (mag > max_u) max_u = mag;
+                    }
+                }
+            }
+        }
         uint16x8_t vmax = vdupq_n_u16(0);
         for (; i + 8 <= count; i += 8) {
             const int16x8_t v = vld1q_s16(in + i);
             if (report) vmax = vmaxq_u16(vmax, vreinterpretq_u16_s16(vabsq_s16(v)));
-            vst1q_f32(out + i, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v))));
-            vst1q_f32(out + i + 4, vcvtq_f32_s32(vmovl_high_s16(v)));
+            store_f32x4_pair(out + i, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v))),
+                             vcvtq_f32_s32(vmovl_high_s16(v)), stream_out);
         }
-        uint32_t max_u = report ? static_cast<uint32_t>(vmaxvq_u16(vmax)) : 0u;
+        if (report) max_u = std::max(max_u, static_cast<uint32_t>(vmaxvq_u16(vmax)));
         for (; i < count; ++i) {
             const int16_t x = in[i];
             out[i] = static_cast<float>(x);
@@ -130,18 +223,32 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
         if (report) stats.max_finite = stats.max_magnitude = static_cast<double>(max_u);
         return;
     } else if constexpr (std::is_same_v<T, int32_t>) {
+        uint32_t max_u = 0u;
+        if (stream_out) {
+            const uintptr_t mis = reinterpret_cast<uintptr_t>(out) & 31u;
+            if (mis && (mis % 4u) == 0 && count >= 16) {
+                const uint64_t head = (32u - mis) / 4u;
+                for (; i < head; ++i) {
+                    const int32_t x = in[i];
+                    out[i] = static_cast<float>(x);
+                    if (report) {
+                        const uint32_t mag = x < 0 ? (0u - static_cast<uint32_t>(x)) : static_cast<uint32_t>(x);
+                        if (mag > max_u) max_u = mag;
+                    }
+                }
+            }
+        }
         uint32x4_t vmax0 = vdupq_n_u32(0), vmax1 = vmax0;
         for (; i + 8 <= count; i += 8) {
             const int32x4_t v0 = vld1q_s32(in + i);
             const int32x4_t v1 = vld1q_s32(in + i + 4);
-            vst1q_f32(out + i, vcvtq_f32_s32(v0));
-            vst1q_f32(out + i + 4, vcvtq_f32_s32(v1));
+            store_f32x4_pair(out + i, vcvtq_f32_s32(v0), vcvtq_f32_s32(v1), stream_out);
             if (report) {
                 vmax0 = vmaxq_u32(vmax0, vreinterpretq_u32_s32(vabsq_s32(v0)));
                 vmax1 = vmaxq_u32(vmax1, vreinterpretq_u32_s32(vabsq_s32(v1)));
             }
         }
-        uint32_t max_u = report ? vmaxvq_u32(vmaxq_u32(vmax0, vmax1)) : 0u;
+        if (report) max_u = std::max(max_u, vmaxvq_u32(vmaxq_u32(vmax0, vmax1)));
         for (; i < count; ++i) {
             const int32_t x = in[i];
             out[i] = static_cast<float>(x);
@@ -156,18 +263,29 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
         }
         return;
     } else if constexpr (std::is_same_v<T, uint32_t>) {
+        uint32_t max_u = 0u;
+        if (stream_out) {
+            const uintptr_t mis = reinterpret_cast<uintptr_t>(out) & 31u;
+            if (mis && (mis % 4u) == 0 && count >= 16) {
+                const uint64_t head = (32u - mis) / 4u;
+                for (; i < head; ++i) {
+                    const uint32_t x = in[i];
+                    out[i] = static_cast<float>(x);
+                    if (report && x > max_u) max_u = x;
+                }
+            }
+        }
         uint32x4_t vmax0 = vdupq_n_u32(0), vmax1 = vmax0;
         for (; i + 8 <= count; i += 8) {
             const uint32x4_t v0 = vld1q_u32(in + i);
             const uint32x4_t v1 = vld1q_u32(in + i + 4);
-            vst1q_f32(out + i, vcvtq_f32_u32(v0));
-            vst1q_f32(out + i + 4, vcvtq_f32_u32(v1));
+            store_f32x4_pair(out + i, vcvtq_f32_u32(v0), vcvtq_f32_u32(v1), stream_out);
             if (report) {
                 vmax0 = vmaxq_u32(vmax0, v0);
                 vmax1 = vmaxq_u32(vmax1, v1);
             }
         }
-        uint32_t max_u = report ? vmaxvq_u32(vmaxq_u32(vmax0, vmax1)) : 0u;
+        if (report) max_u = std::max(max_u, vmaxvq_u32(vmaxq_u32(vmax0, vmax1)));
         for (; i < count; ++i) {
             const uint32_t x = in[i];
             out[i] = static_cast<float>(x);
@@ -179,6 +297,8 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
         }
         return;
     }
+#else
+    (void)stream_out;
 #endif
     if (!report) {
         for (; i < count; ++i) out[i] = static_cast<float>(in[i]);
@@ -236,25 +356,6 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
 }
 
 #if defined(__ARM_NEON)
-inline void stnp_u8(void* p, uint8x16_t a, uint8x16_t b) noexcept {
-    __asm__("stnp %q1, %q2, [%0]" : : "r"(p), "w"(a), "w"(b) : "memory");
-}
-inline void stnp_f32(void* p, float32x4_t a, float32x4_t b) noexcept {
-    __asm__("stnp %q1, %q2, [%0]" : : "r"(p), "w"(a), "w"(b) : "memory");
-}
-inline void stnp_f64(void* p, float64x2_t a, float64x2_t b) noexcept {
-    __asm__("stnp %q1, %q2, [%0]" : : "r"(p), "w"(a), "w"(b) : "memory");
-}
-inline void ldnp_u8(const void* p, uint8x16_t& a, uint8x16_t& b) noexcept {
-    __asm__("ldnp %q0, %q1, [%2]" : "=w"(a), "=w"(b) : "r"(p), "m"(*static_cast<const uint8_t(*)[32]>(p)));
-}
-inline void ldnp_f32(const void* p, float32x4_t& a, float32x4_t& b) noexcept {
-    __asm__("ldnp %q0, %q1, [%2]" : "=w"(a), "=w"(b) : "r"(p), "m"(*static_cast<const uint8_t(*)[32]>(p)));
-}
-inline void ldnp_f64(const void* p, float64x2_t& a, float64x2_t& b) noexcept {
-    __asm__("ldnp %q0, %q1, [%2]" : "=w"(a), "=w"(b) : "r"(p), "m"(*static_cast<const uint8_t(*)[32]>(p)));
-}
-
 // Streaming 128-byte cache-line copy using stnp (and ldnp for huge inputs)
 // so writing into Metal shared buffers avoids RFO and skips dirtying CPU L2.
 inline void stream_copy_bytes(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, uint64_t bytes,
@@ -543,27 +644,41 @@ bool narrow_integers(const Wide* __restrict__ in, Narrow* __restrict__ out, uint
 }
 
 void convert_int_or_bool_to_float32_slice(const void* src, uint32_t src_dtype, float* __restrict__ out,
-                                          uint64_t begin, uint64_t count, ConvertReport* report, LaneStats& st) {
+                                          uint64_t begin, uint64_t count, ConvertReport* report, LaneStats& st,
+                                          bool stream_out = false) {
     switch (src_dtype) {
     case SM_BOOL: {
         const uint8_t* __restrict__ in = static_cast<const uint8_t*>(src) + begin;
         uint64_t i = 0;
         uint8_t any = 0;
 #if defined(__ARM_NEON)
+        if (stream_out) {
+            const uintptr_t mis = reinterpret_cast<uintptr_t>(out) & 31u;
+            if (mis && (mis % 4u) == 0 && count >= 16) {
+                const uint64_t head = (32u - mis) / 4u;
+                for (; i < head; ++i) {
+                    const uint8_t v = in[i] ? uint8_t{1} : uint8_t{0};
+                    any |= v;
+                    out[i] = static_cast<float>(v);
+                }
+            }
+        }
         const uint8x16_t ones = vdupq_n_u8(1);
-        uint8x16_t vany = vdupq_n_u8(0);
+        uint8x16_t vany = vdupq_n_u8(any);
         for (; i + 16 <= count; i += 16) {
             const uint8x16_t raw = vld1q_u8(in + i);
             const uint8x16_t b = vandq_u8(vtstq_u8(raw, raw), ones);
             vany = vorrq_u8(vany, b);
             const uint16x8_t lo16 = vmovl_u8(vget_low_u8(b));
             const uint16x8_t hi16 = vmovl_u8(vget_high_u8(b));
-            vst1q_f32(out + i, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))));
-            vst1q_f32(out + i + 4, vcvtq_f32_u32(vmovl_high_u16(lo16)));
-            vst1q_f32(out + i + 8, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))));
-            vst1q_f32(out + i + 12, vcvtq_f32_u32(vmovl_high_u16(hi16)));
+            store_f32x4_pair(out + i, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))),
+                             vcvtq_f32_u32(vmovl_high_u16(lo16)), stream_out);
+            store_f32x4_pair(out + i + 8, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))),
+                             vcvtq_f32_u32(vmovl_high_u16(hi16)), stream_out);
         }
-        any = vmaxvq_u8(vany);
+        any |= vmaxvq_u8(vany);
+#else
+        (void)stream_out;
 #endif
         for (; i < count; ++i) {
             const uint8_t v = in[i] ? uint8_t{1} : uint8_t{0};
@@ -574,14 +689,14 @@ void convert_int_or_bool_to_float32_slice(const void* src, uint32_t src_dtype, f
         st.max_magnitude = st.max_finite;
         break;
     }
-    case SM_INT8: int_to_float32_lane(static_cast<const int8_t*>(src) + begin, out, count, report, st); break;
-    case SM_INT16: int_to_float32_lane(static_cast<const int16_t*>(src) + begin, out, count, report, st); break;
-    case SM_INT32: int_to_float32_lane(static_cast<const int32_t*>(src) + begin, out, count, report, st); break;
-    case SM_INT64: int_to_float32_lane(static_cast<const int64_t*>(src) + begin, out, count, report, st); break;
-    case SM_UINT8: int_to_float32_lane(static_cast<const uint8_t*>(src) + begin, out, count, report, st); break;
-    case SM_UINT16: int_to_float32_lane(static_cast<const uint16_t*>(src) + begin, out, count, report, st); break;
-    case SM_UINT32: int_to_float32_lane(static_cast<const uint32_t*>(src) + begin, out, count, report, st); break;
-    case SM_UINT64: int_to_float32_lane(static_cast<const uint64_t*>(src) + begin, out, count, report, st); break;
+    case SM_INT8: int_to_float32_lane(static_cast<const int8_t*>(src) + begin, out, count, report, st, stream_out); break;
+    case SM_INT16: int_to_float32_lane(static_cast<const int16_t*>(src) + begin, out, count, report, st, stream_out); break;
+    case SM_INT32: int_to_float32_lane(static_cast<const int32_t*>(src) + begin, out, count, report, st, stream_out); break;
+    case SM_INT64: int_to_float32_lane(static_cast<const int64_t*>(src) + begin, out, count, report, st, stream_out); break;
+    case SM_UINT8: int_to_float32_lane(static_cast<const uint8_t*>(src) + begin, out, count, report, st, stream_out); break;
+    case SM_UINT16: int_to_float32_lane(static_cast<const uint16_t*>(src) + begin, out, count, report, st, stream_out); break;
+    case SM_UINT32: int_to_float32_lane(static_cast<const uint32_t*>(src) + begin, out, count, report, st, stream_out); break;
+    case SM_UINT64: int_to_float32_lane(static_cast<const uint64_t*>(src) + begin, out, count, report, st, stream_out); break;
     default: break;
     }
 }
@@ -589,9 +704,11 @@ void convert_int_or_bool_to_float32_slice(const void* src, uint32_t src_dtype, f
 void convert_int_or_bool_to_float32(const void* src, uint32_t src_dtype, float* dst, uint64_t elements,
                                     ConvertReport* report) {
     LaneStats lane_stats[parallel::max_lanes] = {};
+    const bool stream_out = elements * sizeof(float) >= stream_store_threshold;
     const uint64_t grain = grain_for(std::max<uint64_t>(dtype_size(src_dtype), sizeof(float)));
     parallel::parallel_for(elements, grain, [&](unsigned lane, uint64_t begin, uint64_t end) {
-        convert_int_or_bool_to_float32_slice(src, src_dtype, dst + begin, begin, end - begin, report, lane_stats[lane]);
+        convert_int_or_bool_to_float32_slice(src, src_dtype, dst + begin, begin, end - begin, report, lane_stats[lane],
+                                             stream_out);
     });
     if (report) {
         for (unsigned lane = 0; lane < parallel::max_lanes; ++lane) {
@@ -603,26 +720,82 @@ void convert_int_or_bool_to_float32(const void* src, uint32_t src_dtype, float* 
     }
 }
 
-void int_or_bool_to_float64_slice(const void* src, uint32_t src_dtype, double* dst, uint64_t begin, uint64_t count) {
+void int_or_bool_to_float64_slice(const void* src, uint32_t src_dtype, double* dst, uint64_t begin, uint64_t count,
+                                  bool stream_out = false) {
+#if !defined(__ARM_NEON)
+    (void)stream_out;
+#endif
     switch (src_dtype) {
     case SM_BOOL: {
         const uint8_t* in = static_cast<const uint8_t*>(src) + begin;
-        for (uint64_t i = 0; i < count; ++i) dst[i] = in[i] ? 1.0 : 0.0;
+        uint64_t i = 0;
+#if defined(__ARM_NEON)
+        const uint8x16_t ones = vdupq_n_u8(1);
+        for (; i + 16 <= count; i += 16) {
+            const uint8x16_t raw = vld1q_u8(in + i);
+            const uint8x16_t b = vandq_u8(vtstq_u8(raw, raw), ones);
+            const uint16x8_t lo16 = vmovl_u8(vget_low_u8(b));
+            const uint16x8_t hi16 = vmovl_u8(vget_high_u8(b));
+            const float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16)));
+            const float32x4_t f1 = vcvtq_f32_u32(vmovl_high_u16(lo16));
+            const float32x4_t f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16)));
+            const float32x4_t f3 = vcvtq_f32_u32(vmovl_high_u16(hi16));
+            store_f64x2_pair(dst + i, vcvt_f64_f32(vget_low_f32(f0)), vcvt_high_f64_f32(f0), stream_out);
+            store_f64x2_pair(dst + i + 4, vcvt_f64_f32(vget_low_f32(f1)), vcvt_high_f64_f32(f1), stream_out);
+            store_f64x2_pair(dst + i + 8, vcvt_f64_f32(vget_low_f32(f2)), vcvt_high_f64_f32(f2), stream_out);
+            store_f64x2_pair(dst + i + 12, vcvt_f64_f32(vget_low_f32(f3)), vcvt_high_f64_f32(f3), stream_out);
+        }
+#endif
+        for (; i < count; ++i) dst[i] = in[i] ? 1.0 : 0.0;
         break;
     }
     case SM_INT8: {
         const int8_t* in = static_cast<const int8_t*>(src) + begin;
-        for (uint64_t i = 0; i < count; ++i) dst[i] = static_cast<double>(in[i]);
+        uint64_t i = 0;
+#if defined(__ARM_NEON)
+        for (; i + 16 <= count; i += 16) {
+            const int8x16_t v = vld1q_s8(in + i);
+            const int16x8_t lo16 = vmovl_s8(vget_low_s8(v));
+            const int16x8_t hi16 = vmovl_s8(vget_high_s8(v));
+            const float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+            const float32x4_t f1 = vcvtq_f32_s32(vmovl_high_s16(lo16));
+            const float32x4_t f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+            const float32x4_t f3 = vcvtq_f32_s32(vmovl_high_s16(hi16));
+            store_f64x2_pair(dst + i, vcvt_f64_f32(vget_low_f32(f0)), vcvt_high_f64_f32(f0), stream_out);
+            store_f64x2_pair(dst + i + 4, vcvt_f64_f32(vget_low_f32(f1)), vcvt_high_f64_f32(f1), stream_out);
+            store_f64x2_pair(dst + i + 8, vcvt_f64_f32(vget_low_f32(f2)), vcvt_high_f64_f32(f2), stream_out);
+            store_f64x2_pair(dst + i + 12, vcvt_f64_f32(vget_low_f32(f3)), vcvt_high_f64_f32(f3), stream_out);
+        }
+#endif
+        for (; i < count; ++i) dst[i] = static_cast<double>(in[i]);
         break;
     }
     case SM_INT16: {
         const int16_t* in = static_cast<const int16_t*>(src) + begin;
-        for (uint64_t i = 0; i < count; ++i) dst[i] = static_cast<double>(in[i]);
+        uint64_t i = 0;
+#if defined(__ARM_NEON)
+        for (; i + 8 <= count; i += 8) {
+            const int16x8_t v = vld1q_s16(in + i);
+            const float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(v)));
+            const float32x4_t f1 = vcvtq_f32_s32(vmovl_high_s16(v));
+            store_f64x2_pair(dst + i, vcvt_f64_f32(vget_low_f32(f0)), vcvt_high_f64_f32(f0), stream_out);
+            store_f64x2_pair(dst + i + 4, vcvt_f64_f32(vget_low_f32(f1)), vcvt_high_f64_f32(f1), stream_out);
+        }
+#endif
+        for (; i < count; ++i) dst[i] = static_cast<double>(in[i]);
         break;
     }
     case SM_INT32: {
         const int32_t* in = static_cast<const int32_t*>(src) + begin;
-        for (uint64_t i = 0; i < count; ++i) dst[i] = static_cast<double>(in[i]);
+        uint64_t i = 0;
+#if defined(__ARM_NEON)
+        for (; i + 4 <= count; i += 4) {
+            const int32x4_t v = vld1q_s32(in + i);
+            store_f64x2_pair(dst + i, vcvtq_f64_s64(vmovl_s32(vget_low_s32(v))),
+                             vcvtq_f64_s64(vmovl_high_s32(v)), stream_out);
+        }
+#endif
+        for (; i < count; ++i) dst[i] = static_cast<double>(in[i]);
         break;
     }
     case SM_INT64: {
@@ -632,17 +805,51 @@ void int_or_bool_to_float64_slice(const void* src, uint32_t src_dtype, double* d
     }
     case SM_UINT8: {
         const uint8_t* in = static_cast<const uint8_t*>(src) + begin;
-        for (uint64_t i = 0; i < count; ++i) dst[i] = static_cast<double>(in[i]);
+        uint64_t i = 0;
+#if defined(__ARM_NEON)
+        for (; i + 16 <= count; i += 16) {
+            const uint8x16_t v = vld1q_u8(in + i);
+            const uint16x8_t lo16 = vmovl_u8(vget_low_u8(v));
+            const uint16x8_t hi16 = vmovl_u8(vget_high_u8(v));
+            const float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16)));
+            const float32x4_t f1 = vcvtq_f32_u32(vmovl_high_u16(lo16));
+            const float32x4_t f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16)));
+            const float32x4_t f3 = vcvtq_f32_u32(vmovl_high_u16(hi16));
+            store_f64x2_pair(dst + i, vcvt_f64_f32(vget_low_f32(f0)), vcvt_high_f64_f32(f0), stream_out);
+            store_f64x2_pair(dst + i + 4, vcvt_f64_f32(vget_low_f32(f1)), vcvt_high_f64_f32(f1), stream_out);
+            store_f64x2_pair(dst + i + 8, vcvt_f64_f32(vget_low_f32(f2)), vcvt_high_f64_f32(f2), stream_out);
+            store_f64x2_pair(dst + i + 12, vcvt_f64_f32(vget_low_f32(f3)), vcvt_high_f64_f32(f3), stream_out);
+        }
+#endif
+        for (; i < count; ++i) dst[i] = static_cast<double>(in[i]);
         break;
     }
     case SM_UINT16: {
         const uint16_t* in = static_cast<const uint16_t*>(src) + begin;
-        for (uint64_t i = 0; i < count; ++i) dst[i] = static_cast<double>(in[i]);
+        uint64_t i = 0;
+#if defined(__ARM_NEON)
+        for (; i + 8 <= count; i += 8) {
+            const uint16x8_t v = vld1q_u16(in + i);
+            const float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(v)));
+            const float32x4_t f1 = vcvtq_f32_u32(vmovl_high_u16(v));
+            store_f64x2_pair(dst + i, vcvt_f64_f32(vget_low_f32(f0)), vcvt_high_f64_f32(f0), stream_out);
+            store_f64x2_pair(dst + i + 4, vcvt_f64_f32(vget_low_f32(f1)), vcvt_high_f64_f32(f1), stream_out);
+        }
+#endif
+        for (; i < count; ++i) dst[i] = static_cast<double>(in[i]);
         break;
     }
     case SM_UINT32: {
         const uint32_t* in = static_cast<const uint32_t*>(src) + begin;
-        for (uint64_t i = 0; i < count; ++i) dst[i] = static_cast<double>(in[i]);
+        uint64_t i = 0;
+#if defined(__ARM_NEON)
+        for (; i + 4 <= count; i += 4) {
+            const uint32x4_t v = vld1q_u32(in + i);
+            store_f64x2_pair(dst + i, vcvtq_f64_u64(vmovl_u32(vget_low_u32(v))),
+                             vcvtq_f64_u64(vmovl_high_u32(v)), stream_out);
+        }
+#endif
+        for (; i < count; ++i) dst[i] = static_cast<double>(in[i]);
         break;
     }
     case SM_UINT64: {
@@ -941,7 +1148,7 @@ void convert_slice_single(const void* src, uint32_t src_dtype, void* dst, uint32
     }
     if (is_int_or_bool(src_dtype) && dst_dtype == SM_FLOAT32) {
         LaneStats st{};
-        convert_int_or_bool_to_float32_slice(src, src_dtype, static_cast<float*>(dst), 0, count, report, st);
+        convert_int_or_bool_to_float32_slice(src, src_dtype, static_cast<float*>(dst), 0, count, report, st, stream_out);
         if (report) {
             report->max_finite = st.max_finite;
             report->max_magnitude = st.max_magnitude;
@@ -1147,7 +1354,8 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
     const uint64_t grain = grain_for(max_width);
     if (is_int_or_bool(src_dtype) && dst_dtype == SM_FLOAT64) {
         parallel::parallel_for(elements, grain, [&](unsigned, uint64_t begin, uint64_t end) {
-            int_or_bool_to_float64_slice(src, src_dtype, static_cast<double*>(dst) + begin, begin, end - begin);
+            int_or_bool_to_float64_slice(src, src_dtype, static_cast<double*>(dst) + begin, begin, end - begin,
+                                         stream_out);
         });
         return;
     }
@@ -1465,6 +1673,7 @@ void sm_warm_up(void) {
 #endif
 }
 void sm_warm_up_finish(void) {
+    sm::detail::parallel::stop_cpu_lingering();
 #if defined(SM_ENABLE_METAL)
     sm::detail::gpu::warm_up_finish();
 #endif

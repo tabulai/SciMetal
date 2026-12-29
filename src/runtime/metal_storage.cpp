@@ -137,7 +137,7 @@ void prepare_cached_metal(RawAllocation& raw) {
         throw Error(SM_ESTATE, "cache checkout requires exclusive owned Metal storage");
     if (cached_at != 0) {
         const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (now >= cached_at && now - cached_at < 50'000'000ULL) return;
+        if (now >= cached_at && now - cached_at < 2'000'000'000ULL) return;
     }
     static const long queried_page = sysconf(_SC_PAGESIZE);
     if (queried_page < 64 || (queried_page & (queried_page - 1))) return;
