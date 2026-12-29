@@ -7,7 +7,7 @@ import contextvars
 
 import numpy as np
 
-from . import _native
+from . import _config, _native
 
 __all__ = ["asarray", "batch_map"]
 
@@ -34,7 +34,10 @@ def batch_map(function, items, workers: int = 4):
     ``2 * workers`` results wait to be taken. The precision and device in
     force here apply to every call.
     """
-    return _batch(function, items, workers, contextvars.copy_context())
+    # copy_context alone captures overrides but leaves the process defaults
+    # live. Pin both effective values before returning the lazy iterator.
+    with _config.precision(_config.get_precision()), _config.device(_config.get_device()):
+        return _batch(function, items, workers, contextvars.copy_context())
 
 
 def _batch(function, items, workers, context):

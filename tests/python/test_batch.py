@@ -38,6 +38,25 @@ def test_batch_map_keeps_order_policy_and_errors(workers):
         list(scimetal.batch_map(lambda x: ndimage.gaussian_filter(x, 2, mode="bogus"), images, workers))
 
 
+def test_batch_map_freezes_defaults_at_creation(monkeypatch):
+    from scimetal import _config
+
+    monkeypatch.setattr(_config, "_default_precision", "strict")
+    monkeypatch.setattr(_config, "_default_device", "cpu")
+
+    def policy(_):
+        return scimetal.get_precision(), scimetal.get_device()
+
+    batch = scimetal.batch_map(policy, range(6), workers=1)
+    scimetal.set_precision("fast")
+    scimetal.set_device("auto")
+    assert next(batch) == ("strict", "cpu")
+    scimetal.set_precision("refined")
+    scimetal.set_device("gpu")
+    assert list(batch) == [("strict", "cpu")] * 5
+    assert policy(None) == ("refined", "gpu")
+
+
 def test_batch_map_stops_when_the_caller_does():
     seen = []
     for _ in scimetal.batch_map(seen.append, range(1000), workers=2):
