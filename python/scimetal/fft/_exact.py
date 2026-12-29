@@ -196,10 +196,12 @@ def _use_steal(rows, cols, inplace=False):
     return (cols >= 16384 and rows * cols >= (4 << 20)) or (inplace and rows * cols >= (8 << 20))
 
 
-_EXACT_POW2_LENS = (1024, 2048, 4096)
+_EXACT_POW2_LENS = (1024, 2048, 4096, 65536)
 
 
 def _use_exact_pow2(rows, cols):
+    if cols == 65536:
+        return rows >= 1
     return cols in _EXACT_POW2_LENS and rows >= 64 and rows * cols >= (1 << 20)
 
 
@@ -208,7 +210,7 @@ def _contiguous_c2c(source, target, forward, limit, scale=None):
     rows = source.size // source.shape[-1]
     cols = source.shape[-1]
     if _use_exact_pow2(rows, cols):
-        even = rows & ~1
+        even = rows if cols == 65536 else (rows & ~1)
         s2 = source.reshape(rows, cols)
         t2 = target.reshape(rows, cols)
         sc = 1.0 if scale is None else float(scale)
@@ -236,6 +238,15 @@ def _contiguous_c2c(source, target, forward, limit, scale=None):
 def _contiguous_r2c(source, target, forward, limit):
     rows = source.size // source.shape[-1]
     cols = source.shape[-1]
+    if forward and cols == 4096 and rows >= 64 and rows * cols >= (1 << 20):
+        # Match ducc0's 2-row SIMD pairing on even rows and 1-row on trailing odd row.
+        even = rows & ~1
+        s2 = source.reshape(rows, cols)
+        t2 = target.reshape(rows, target.shape[-1])
+        if _native_fft.exact_r2c_4096_c128(s2, t2, even, 1.0):
+            if rows != even:
+                _core.r2c(s2[even:], (1,), forward, 0, t2[even:], 1)
+            return
     if _use_steal(rows, cols, inplace=False) and rows % 2 == 0:
         s2 = source.reshape(rows, cols)
         t2 = target.reshape(rows, target.shape[-1])
@@ -281,8 +292,10 @@ def wants_transpose(x, kind, shape, axes):
         if _config.get_device() != "cpu" and _native.has_metal():
             if any(_should_transpose(half, axis) for axis in axes[:-1]):
                 return True
-        if kind == R2C and _use_steal(math.prod(shape[:-1]), shape[-1]):
-            return True
+        if kind == R2C:
+            rows, cols = math.prod(shape[:-1]), shape[-1]
+            if (cols == 4096 and rows >= 64 and rows * cols >= (1 << 20)) or _use_steal(rows, cols):
+                return True
         return False
     if _config.get_device() != "cpu" and _native.has_metal():
         if any(_should_transpose(shape, axis) for axis in axes):
@@ -296,43 +309,71 @@ def wants_transpose(x, kind, shape, axes):
 
 
 def by_1d_r2c_pooled_applies(x, kind, shape):
-    """Whether 1-D float64 rfft benefits from pooled output allocation (avoids mmap page faults)."""
+    """Whether 1-D float64 rfft benefits from native exact r2c or pooled output allocation."""
     if not KNOWN or x.ndim != 1 or kind != R2C:
-        return False
-    if _config.get_device() == "cpu" or not _native.has_metal():
         return False
     if not (x.flags.c_contiguous and x.flags.aligned and x.dtype.isnative and x.dtype.char == "d"):
         return False
-    return shape[0] == x.shape[0] and shape[0] >= (1 << 19)
+    if shape[0] != x.shape[0]:
+        return False
+    if shape[0] == (1 << 22):
+        return True
+    if _config.get_device() == "cpu" or not _native.has_metal():
+        return False
+    return shape[0] >= (1 << 19)
 
 
 def by_1d_r2c_pooled(x, n, norm, threads):
     """Bit-exact 1-D float64 rfft into a pooled native output buffer."""
-    out = _alloc((n // 2 + 1,), np.complex128, True)
+    use_pool = _config.get_device() != "cpu" and _native.has_metal()
+    out = _alloc((n // 2 + 1,), np.complex128, use_pool)
+    if n == (1 << 22):
+        scale = {0: 1.0, 1: 1.0 / math.sqrt(n), 2: 1.0 / n}[norm]
+        if _native_fft.exact_r2c_1d_pow2(x, out, n, scale):
+            return out
     return _core.r2c(x, (0,), True, norm, out, threads)
 
 
 def by_1d_4step_applies(x, kind, shape):
-    """Whether 1-D power-of-two complex128 fft/ifft can run bit-exact via 4-step transpose + ducc0 twiddles."""
+    """Whether 1-D complex128 fft/ifft can run bit-exact via native 65536 or 4-step ducc0 twiddles."""
     if not KNOWN or x.ndim != 1 or kind not in (FORWARD, 2):  # FORWARD=1, INVERSE=2
         return False
     if not (x.flags.c_contiguous and x.flags.aligned and x.dtype.isnative and x.dtype.char == "D"):
         return False
     n = shape[0]
-    if n != x.shape[0] or n < (1 << 19) or (n & (n - 1)) != 0:
+    if n != x.shape[0]:
+        return False
+    if n == 65536:
+        return True
+    if n == 1_000_000:
+        return True
+    if n < (1 << 19) or (n & (n - 1)) != 0:
         return False
     parts = _split(n)
     return len(parts) == 2 and min(parts) >= 16
 
 
 def by_1d_4step(x, kind, n, norm, limit):
-    """Bit-exact 1-D power-of-two complex128 fft/ifft matching scipy.fft(..., workers=1) byte for byte."""
+    """Bit-exact 1-D complex128 fft/ifft matching scipy.fft(..., workers=1) byte for byte."""
     x = np.asarray(x)
     forward = kind == FORWARD
-    limit = min(limit, thread_limit())
-    m1, m2 = sorted(_split(n))  # m1 <= m2, both powers of 2 >= 16
     use_pool = _config.get_device() != "cpu" and _native.has_metal()
     scale = {0: None, 1: 1.0 / math.sqrt(n), 2: 1.0 / n}[norm]
+    if n == 65536:
+        out = _alloc((n,), np.complex128, use_pool)
+        sc = 1.0 if scale is None else float(scale)
+        if _native_fft.exact_c2c_pow2_c128(x, out, 1, 65536, forward, 0, sc):
+            return out
+        return _core.c2c(x, (0,), forward, norm, None, 1)
+    if n in (1 << 20, 1_000_000):
+        out = _alloc((n,), np.complex128, use_pool)
+        sc = 1.0 if scale is None else float(scale)
+        if _native_fft.exact_c2c_1d_fused(x, out, n, forward, sc):
+            return out
+        return _core.c2c(x, (0,), forward, norm, None, _common(_split(n), 2, min(limit, thread_limit())))
+
+    limit = min(limit, thread_limit())
+    m1, m2 = sorted(_split(n))  # m1 <= m2, both even >= 16
     exp_shift = _exp_shift_of(scale)
 
     # Step 1: transpose (m1, m2) -> tmp (m2, m1)
@@ -344,12 +385,14 @@ def by_1d_4step(x, kind, n, norm, limit):
     # Fast path: depth-first L1D NEON c2c with fused in-register ducc0 2-level twiddle (zero extra DRAM pass!)
     # followed by GPU uint4 (or 8x8 stnp CPU) transpose tmp -> res.
     res = _alloc((m1, m2), np.complex128, use_pool)
-    if _use_exact_pow2(m2, m1) and m2 % 2 == 0 and _native_fft.exact_c2c_pow2_c128(tmp, tmp, m2, m1, forward, m2, 1.0):
+    is_pow2 = (n & (n - 1)) == 0
+    if is_pow2 and _use_exact_pow2(m2, m1) and m2 % 2 == 0 and _native_fft.exact_c2c_pow2_c128(tmp, tmp, m2, m1, forward, m2, 1.0):
         if not _native_fft.exact_transpose_c128(tmp, res, 1, m2, m1):
             res[...] = np.ascontiguousarray(tmp.T)
-    elif use_pool and m2 >= 64 and m2 % 2 == 0:
+    elif is_pow2 and use_pool and m2 >= 64 and m2 % 2 == 0:
         _contiguous_c2c(tmp, tmp, forward, limit)
-        _native_fft.exact_twiddle_c128_inplace(tmp, m1, m2, forward)
+        if not _native_fft.exact_twiddle_c128_inplace(tmp, m1, m2, forward):
+            return _core.c2c(x, (0,), forward, norm, None, _common(_split(n), 2, limit))
         if not _native_fft.exact_transpose_c128(tmp, res, 1, m2, m1):
             res[...] = np.ascontiguousarray(tmp.T)
     else:

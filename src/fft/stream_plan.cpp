@@ -32,8 +32,8 @@ constexpr double wide_pass_ns = 0.037;   // ... double2
 constexpr double dispatch_ns = 8e3;      // per dispatch: barrier, start-up and the last threadgroups
 constexpr double exact_dispatch_ns = 18e3; // ... of an exact plan's long passes
 constexpr double exact_band_ns = 45e3;     // per band of an exact plan
-constexpr double load_ns = 0.056;        // per point (8 bytes) the CPU copies
-constexpr double wide_load_ns = 0.096;   // ... narrows
+constexpr double load_ns = 0.032;        // per point (8 bytes) the CPU copies
+constexpr double wide_load_ns = 0.072;   // ... narrows
 constexpr double load_fixed_ns = 30e3;
 
 // Pages that streams `stride` bytes apart have in each set.
@@ -581,27 +581,36 @@ private:
                                       : points_ <= (1u << 23) ? 4 : 5;
             const size_t size_class = size <= 16 ? 0 : size <= 32 ? 1 : size <= 64 ? 2 : size <= 128 ? 3 : 4;
             const uint64_t first = digits_[first_row_digit_].extent; // runs of the result
-            const double runs = length_class == 0 ? 1.0
+            const bool huge_batch = length_class == 0 && rows_ * row_work_ >= (uint64_t{32} << 20);
+            const double runs = huge_batch ? (first < 64 ? 1.35 : 1.0)
+                              : length_class == 0 ? 1.0
                               : first < 64 ? 1.7 : first > 128 && length_class > 3 ? 1.5 : first > 64 ? 1.15 : 1.0;
-            return transposing[length_class][size_class] * runs;
+            // On huge batched outputs (>= 256 MiB, e.g. 1024x65536), a 256-stream
+            // transposing final write blows the GPU TLB and DRAM banks; 3-pass SLC-ring
+            // splits ending in 8/16-stream zero-TG passes run 15-20% faster.
+            const double huge_256 = (huge_batch && size > 128) ? 2.6 : 1.0;
+            return transposing[length_class][size_class] * runs * huge_256;
         }
         const double lines = std::max(run(in, in_bytes), out == 1 ? 1.0 : run(out, out_bytes));
         // Unpadded mega-stride result writes contend on GPU TLB/DRAM banks;
-        // c2c 32-pt passes run via zero-TG coalesced sm_fft_simd32, while r2c odd-row
-        // strides still favor <= 16-stream zero-TG final digits.
-        const uint32_t tlb_limit = (request_.transform == Transform::c2c) ? 64u : 32u;
+        // 32-pt passes run via zero-TG coalesced sm_fft_simd32 across all transforms.
         const double result_tlb =
-            (step.to == Slot::result && out * out_bytes >= (uint64_t{2} << 20) && size >= tlb_limit) ? 1.55 : 1.0;
+            (step.to == Slot::result && out * out_bytes >= (uint64_t{2} << 20) && size >= 64u) ? 1.55 : 1.0;
         // Zero-TG simd_shuffle_xor passes (sm_fft_simd32 / sm_fft_simd64) avoid all
         // threadgroup memory and barriers on large-stride stages (stride >= 512 points).
         const double simd_bonus = (in >= 512 && out > 1 && (size == 32 || size == 64)) ? 0.88 : 1.0;
-        if (size <= calm_streams) return lines * result_tlb * simd_bonus * (!direct_first && step.from == step.to ? 1.0 : 1.1);
+        // Large strided double2 result writes contend on GPU TLB/DRAM banks compared to
+        // contiguous axis-1 final passes (e.g. 4096^2 c128). Only applies to >= 2^23 points.
+        const double wide_strided_out =
+            (step.to == Slot::result && request_.wide && out > 1 && rows_ * row_work_ >= (uint64_t{1} << 23)) ? 1.85 : 1.0;
+        if (size <= calm_streams) return lines * result_tlb * simd_bonus * wide_strided_out * (!direct_first && step.from == step.to ? 1.0 : 1.1);
         Crowd crowd{};
         add_streams(crowd, in * in_bytes, size);
         if (direct_first || step.from != step.to || in != out) add_streams(crowd, out * out_bytes, size);
-        // 256-point passes across large strides span 128-256 distinct pages even when padded.
-        const double wide_span = (size > 128 && in * in_bytes >= 4096) ? 1.15 : 1.0;
-        return lines * result_tlb * simd_bonus * wide_span * std::max(1.05, crowd_factor(crowd));
+        // 256-point strided passes (16x16) suffer heavy register pressure and low occupancy
+        // (<= 8 columns/TG) compared to 64/128-point passes.
+        const double wide_span = (size > 128) ? 1.32 : 1.0;
+        return lines * result_tlb * simd_bonus * wide_strided_out * wide_span * std::max(1.05, crowd_factor(crowd));
     }
     // The same for exact passes, which come in powers of two only. They differ
     // most in what they do to cache lines (16 points) and to the pages.
@@ -625,8 +634,9 @@ private:
             return transposing[length_class][size_class(size)] * runs[length_class][first <= 16 ? 0 : first <= 64 ? 1 : 2] *
                    (!real_ ? 1.0 : size <= 8 ? 0.95 : 0.7);
         }
-        static constexpr double strided[7] = {0.75, 0.8, 0.95, 0.95, 1.05, 1.25, 2.5};
+        static constexpr double strided[7] = {0.75, 0.8, 0.95, 0.95, 1.05, 1.25, 1.45};
         double factor = strided[size_class(size)];
+        if (size == 64 && in >= 512 && out > 1) factor *= 0.82; // coalesced 8x8 exact pass (32 cols/TG)
         const uint32_t columns = columns_for(step);
         if (real_ && row_work_ + 1 == spectrum_row_) factor *= columns >= 128 ? 1.25 : columns >= 32 ? 1.3 : 2.0; // rows of n / 2 + 1 points begin anywhere in a line
         else if (columns < 16 && in == 16) factor *= 1.5;
@@ -640,7 +650,9 @@ private:
                 sum += n * (n <= 4 ? 1.0 : n <= 8 ? 1.2 : n <= 16 ? 1.5 : n <= 32 ? 2.1 : n <= 64 ? 2.8 : n <= 128 ? 4.0 : 5.0);
                 pages += n;
             }
-            factor *= sum / pages * (pages <= 128 ? 1.0 : pages <= 256 ? 1.4 : 2.0);
+            double crowd_mult = sum / pages * (pages <= 128 ? 1.0 : pages <= 256 ? 1.4 : 2.0);
+            if (size == 64 && in >= 512 && out > 1) crowd_mult = std::min(crowd_mult, 1.35); // coalesced 8x8 exact pass
+            factor *= crowd_mult;
         }
         if (step.to == Slot::result && rows_ * row_work_ > (1u << 23)) factor *= 1.35;
         return factor;
@@ -680,13 +692,17 @@ private:
             const uint64_t total_staged_bytes = rows_ * row_work_ * 8;
             if (total_staged_bytes > (uint64_t{64} << 20)) {
                 const uint64_t band_bytes = total_staged_bytes / bands;
-                slc_scale = band_bytes <= (uint64_t{16} << 20) ? 0.65
+                slc_scale = band_bytes <= (uint64_t{16} << 20) ? 0.58
                           : band_bytes <= (uint64_t{32} << 20) ? 0.72 : 1.0;
             }
         }
-        const double band_work = exact_ ? 1.1 * hidden * slc_scale / bands + dispatch_ns * hidden_steps + exact_band_ns
-                                        : hidden * slc_scale / bands + dispatch_ns * (hidden_steps + 1);
-        return std::max(load + band_work, load / bands + bands * band_work) + exposed + start * exposed_steps;
+        const double ring_band_ns = slc_scale < 1.0 ? 5e3 : exact_band_ns;
+        const double nonring_band_ns = slc_scale < 1.0 ? 0.0 : 25e3;
+        const double band_work = exact_ ? 1.1 * hidden * slc_scale / bands + dispatch_ns * hidden_steps + ring_band_ns
+                                        : hidden * slc_scale / bands + dispatch_ns * (hidden_steps + 1) + nonring_band_ns;
+        const double contention =
+            (!exact_ && slc_scale == 1.0) ? ((!request_.wide || hidden_steps <= 1) ? 0.80 : 0.18) * std::min(load, hidden) : 0.0;
+        return std::max(load + band_work, load / bands + bands * band_work) + contention + exposed + start * exposed_steps;
     }
 
     void choose() {

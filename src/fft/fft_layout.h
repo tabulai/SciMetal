@@ -26,6 +26,7 @@ using namespace metal;
 #define sm_fft_simd64 sm_fft_shared_simd64
 #define sm_fft_split sm_fft_shared_split
 #define sm_fft_exact sm_fft_shared_exact
+#define sm_fft_exact_0 sm_fft_shared_exact_0
 #else
 #define SM_FFT_DEVICE device
 #define SM_FFT_NAME(name) "sm_fft_" name

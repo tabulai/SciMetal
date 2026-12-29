@@ -209,7 +209,15 @@ gpu::Specialization specialization(const Pass& pass) {
 enum class KernelVariant : uint8_t { standard, direct_0, simd32, simd64 };
 
 KernelVariant choose_variant(const Pass& pass) {
-    if (pass.exact || pass.split) return KernelVariant::standard;
+    if (pass.split) return KernelVariant::standard;
+    if (pass.exact) {
+        const uint32_t q2 = SM_FFT_GROUP_POINTS(pass.radix[1]);
+        const uint32_t q3 = SM_FFT_GROUP_POINTS(pass.radix[2]);
+        const uint32_t q4 = SM_FFT_GROUP_POINTS(pass.radix[3]);
+        if (pass.out_kind == SM_FFT_OUT_SPECTRUM_PAIR) return KernelVariant::standard;
+        if (q2 == 1u && q3 == 1u && q4 == 1u) return KernelVariant::direct_0;
+        return KernelVariant::standard;
+    }
     if (pass.radix[1] == 1 && pass.radix[2] == 1 && pass.radix[3] == 1 && !(pass.flags & SM_FFT_PASS_HALF)) {
         return KernelVariant::direct_0;
     }
@@ -244,7 +252,8 @@ Pipeline resolve(Pass pass) {
         if (pass.split) {
             kernel += "split";
         } else if (pass.exact) {
-            kernel += "exact_" + std::to_string(pass.elements);
+            if (variant == KernelVariant::direct_0) kernel += "exact_0";
+            else kernel += "exact_" + std::to_string(pass.elements);
         } else if (variant == KernelVariant::direct_0) {
             kernel += "pass_0";
         } else if (variant == KernelVariant::simd32) {
@@ -329,8 +338,11 @@ std::shared_ptr<const Program> make_program(const Request& request, const Limits
     for (size_t i = 0; i < jobs.size(); ++i) {
         const Pass& pass = *jobs[i].first;
         const KernelVariant v = choose_variant(pass);
-        const char* tag = pass.split ? "s " : pass.exact ? "e " : v == KernelVariant::direct_0 ? "0 " :
-                          v == KernelVariant::simd32 ? "32 " : v == KernelVariant::simd64 ? "64 " : " ";
+        const char* tag = pass.split ? "s "
+                        : pass.exact ? (v == KernelVariant::direct_0 ? "e0 " : "e ")
+                        : v == KernelVariant::direct_0 ? "0 "
+                        : v == KernelVariant::simd32 ? "32 "
+                        : v == KernelVariant::simd64 ? "64 " : " ";
         std::string key = std::to_string(pass.elements) + tag + specialization(pass).key;
         const auto found = std::find(keys.begin(), keys.end(), key);
         owner[i] = static_cast<size_t>(found - keys.begin());
@@ -545,7 +557,22 @@ private:
         } else {
             const float* in = static_cast<const float*>(source_.data) + from;
             if (scalars_ == 2) {
-                std::memcpy(out, in, present * sizeof(float));
+                if (present >= 2048u && (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
+                    uint64_t i = 0;
+                    for (; i + 16 <= present; i += 16) {
+                        const float32x4_t v0 = vld1q_f32(in + i + 0);
+                        const float32x4_t v1 = vld1q_f32(in + i + 4);
+                        const float32x4_t v2 = vld1q_f32(in + i + 8);
+                        const float32x4_t v3 = vld1q_f32(in + i + 12);
+                        __builtin_nontemporal_store(v0, reinterpret_cast<float32x4_t*>(out + i + 0));
+                        __builtin_nontemporal_store(v1, reinterpret_cast<float32x4_t*>(out + i + 4));
+                        __builtin_nontemporal_store(v2, reinterpret_cast<float32x4_t*>(out + i + 8));
+                        __builtin_nontemporal_store(v3, reinterpret_cast<float32x4_t*>(out + i + 12));
+                    }
+                    if (i < present) std::memcpy(out + i, in + i, (present - i) * sizeof(float));
+                } else {
+                    std::memcpy(out, in, present * sizeof(float));
+                }
             } else {
                 const float32x4_t zero = vdupq_n_f32(0.0f);
                 uint64_t i = 0;

@@ -79,6 +79,16 @@ def library() -> ctypes.CDLL:
                     lib.sm_fft_exact_c2c_pow2_c128.argtypes = [
                         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64,
                         ctypes.c_int32, ctypes.c_uint64, ctypes.c_double]
+                if hasattr(lib, "sm_fft_exact_c2c_1d_fused"):
+                    lib.sm_fft_exact_c2c_1d_fused.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_uint64, ctypes.c_int32, ctypes.c_double]
+                if hasattr(lib, "sm_fft_exact_r2c_4096_c128"):
+                    lib.sm_fft_exact_r2c_4096_c128.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_double]
+                if hasattr(lib, "sm_fft_exact_r2c_1d_pow2"):
+                    lib.sm_fft_exact_r2c_1d_pow2.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_double]
                 if hasattr(lib, "sm_fft_exact_scale_f64"):
                     lib.sm_fft_exact_scale_f64.argtypes = [
                         ctypes.c_void_p, ctypes.c_uint64, ctypes.c_double]
@@ -227,6 +237,45 @@ def exact_c2c_pow2_c128(src: np.ndarray, dst: np.ndarray, rows: int, n: int, for
         status = lib.sm_fft_exact_c2c_pow2_c128(
             src_ptr, dst_ptr, rows, n, 1 if forward else 0, int(twiddle_m2), float(scale))
         return status == _native.SM_OK
+    except Exception:
+        return False
+
+
+def exact_c2c_1d_fused(src: np.ndarray, dst: np.ndarray, n: int, forward: bool, scale: float = 1.0) -> bool:
+    """Bit-exact fused 2-pass 1-D complex128 FFT (n in {2^20, 10^6}, zero separate transposes)."""
+    try:
+        lib = library()
+        if not hasattr(lib, "sm_fft_exact_c2c_1d_fused"):
+            return False
+        src_ptr = src.__array_interface__["data"][0]
+        dst_ptr = dst.__array_interface__["data"][0]
+        return lib.sm_fft_exact_c2c_1d_fused(_native.context(), src_ptr, dst_ptr, n, 1 if forward else 0, float(scale)) == _native.SM_OK
+    except Exception:
+        return False
+
+
+def exact_r2c_4096_c128(src: np.ndarray, dst: np.ndarray, rows: int, scale: float = 1.0) -> bool:
+    """Bit-exact 2-row NEON radf4 float64 r2c along rows of length 4096."""
+    try:
+        lib = library()
+        if not hasattr(lib, "sm_fft_exact_r2c_4096_c128"):
+            return False
+        src_ptr = src.__array_interface__["data"][0]
+        dst_ptr = dst.__array_interface__["data"][0]
+        return lib.sm_fft_exact_r2c_4096_c128(src_ptr, dst_ptr, rows, float(scale)) == _native.SM_OK
+    except Exception:
+        return False
+
+
+def exact_r2c_1d_pow2(src: np.ndarray, dst: np.ndarray, n: int, scale: float = 1.0) -> bool:
+    """Bit-exact multi-core 1-D float64 r2c for verified power-of-two lengths (2^22)."""
+    try:
+        lib = library()
+        if not hasattr(lib, "sm_fft_exact_r2c_1d_pow2"):
+            return False
+        src_ptr = src.__array_interface__["data"][0]
+        dst_ptr = dst.__array_interface__["data"][0]
+        return lib.sm_fft_exact_r2c_1d_pow2(_native.context(), src_ptr, dst_ptr, n, float(scale)) == _native.SM_OK
     except Exception:
         return False
 
