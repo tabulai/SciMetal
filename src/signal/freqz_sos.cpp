@@ -85,6 +85,8 @@ sm_status sm_signal_freqz_sos(sm_context* context, const sm_array* sos, const sm
         operation.complete();
         array::publish(out, std::move(response), SM_COMPLEX64, points);
         array::report(info, SM_EXECUTION_GPU, SM_COMPLEX64);
+#else
+        (void)sections;
 #endif
     });
 }

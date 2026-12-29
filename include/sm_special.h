@@ -25,6 +25,9 @@ sm_status sm_special_voigt_profile(sm_context* context, const sm_array* x,
  * exports them; the last parameter is always 0. */
 typedef double (*sm_special_ternary)(double a, double b, double c, int reserved);
 
+/* A scalar function of one double argument (e.g. cython_special erfcx). */
+typedef double (*sm_special_unary)(double a, int reserved);
+
 /* The function at every element of the broadcast of three C-contiguous arrays
  * of one dtype, float32 or float64, rounded to that dtype. It is called from
  * several threads at once and must neither throw nor touch shared state. */
@@ -39,6 +42,14 @@ sm_status sm_special_map_ternary(sm_context* context, const sm_array* a, const s
 sm_status sm_special_voigt_exact(sm_context* context, const sm_array* x, const sm_array* sigma,
                                  const sm_array* gamma, sm_special_ternary function,
                                  sm_array_result* out, sm_route_info* info);
+
+/* Bit-exact float64 Voigt profile matching SciPy's Faddeeva::w algorithm in
+ * NEON float64x2_t for lines of fixed (sigma, gamma), using `erfcx_fn` once
+ * per line and delegating boundary/exceptional elements to `function`. */
+sm_status sm_special_voigt_exact_f64(sm_context* context, const sm_array* x, const sm_array* sigma,
+                                     const sm_array* gamma, sm_special_ternary function,
+                                     sm_special_unary erfcx_fn, sm_array_result* out,
+                                     sm_route_info* info);
 
 #ifdef __cplusplus
 }

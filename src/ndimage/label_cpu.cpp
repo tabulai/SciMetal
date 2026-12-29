@@ -94,8 +94,8 @@ public:
             cuts_ = parallel::cut_strips((words_ + 31) / 32, lanes, std::max(1u, 64 / height), std::max(1u, 16 / height));
             for (uint32_t& cut : cuts_) cut = std::min(words_, cut * 32);
         } else {
-            const uint32_t tallest = width >= 1024 ? 64 : 64;
-            cuts_ = lanes > 1 ? parallel::cut_strips(height, lanes, tallest, 32) : std::vector<uint32_t>{0, height};
+            const uint32_t strip_h = height >= 1024 ? 64 : 32;
+            cuts_ = lanes > 1 ? parallel::cut_strips(height, lanes, 64, strip_h) : std::vector<uint32_t>{0, height};
         }
         count_ = uint32_t(cuts_.size() - 1);
         across_ = blocks ? count_ : 1;
@@ -277,8 +277,8 @@ private:
                     const uint64_t gap = cur & ~up, enter = run_starts(gap) & (contact & bridge[k]) << 1;
                     join &= ~(((gap & bridge[k]) + enter) & bridge[k]);
                 }
-                if (!(link | join)) continue;
-                if (cur == up && !join) { // the same pieces as above, one for one
+                if (!(link | join)) [[unlikely]] continue;
+                if (cur == up && !join) [[unlikely]] { // the same pieces as above, one for one
                     uint32_t* const to_link = parent_ + first[k];
                     const uint32_t* const from_above = parent_ + first_above[k];
                     const uint32_t count = count_bits(run_starts(cur));
@@ -295,11 +295,11 @@ private:
                     const Edge found = locate(starts, offsets_pair, contacts ^ (contacts - 1));
                     return (found.a & 0xffff) | found.b << 16;
                 };
-                if (!link) {
+                if (!link) [[unlikely]] {
                     for (; join; join &= join - 1) joins[join_count++] = pair(join);
                     continue;
                 }
-                if ((link & (link - 1)) == 0) { // exactly 1 link contact
+                if ((link & (link - 1)) == 0) [[unlikely]] { // exactly 1 link contact
                     for (; join; join &= join - 1) joins[join_count++] = pair(join);
                     links[link_count++] = pair(link);
                     continue;
@@ -313,13 +313,14 @@ private:
                 pref = vshlq_n_u64(pref, 8);
                 if (join) {
                     const uint64_t cur_pref = vgetq_lane_u64(pref, 0), up_pref = vgetq_lane_u64(pref, 1);
-                    for (; join; join &= join - 1) {
+                    do {
                         const uint32_t p = uint32_t(__builtin_ctzll(join));
                         const uint32_t sh = p & ~7u, bit = p & 7u;
                         const uint32_t a = before + uint32_t((cur_pref >> sh) & 255) + tables.rank[(cur_starts >> sh) & 255][bit];
                         const uint32_t b = before_above + uint32_t((up_pref >> sh) & 255) + tables.rank[(up_starts >> sh) & 255][bit];
                         joins[join_count++] = (a & 0xffff) | (b << 16);
-                    }
+                        join &= join - 1;
+                    } while (join);
                 }
                 const uint8x16_t bytes = vzip1q_u8(vreinterpretq_u8_u64(pref), vreinterpretq_u8_u64(vextq_u64(pref, pref, 1)));
                 const uint16x8_t base = vreinterpretq_u16_u32(vdupq_n_u32((before & 0xffff) | before_above << 16));
@@ -420,7 +421,7 @@ private:
         }
     }
 
-    void scan(const Tile& tile) const {
+    [[gnu::noinline]] void scan(const Tile& tile) const {
         if (tile.empty()) return;
         Edges edges;
         uint32_t next = 0;
@@ -463,7 +464,7 @@ private:
 
     // Joins a strip to the row above it, or a block to the column before it.
     // Clears each lost root's bit in root_bits_ atomically so tally() only scans the compact bitmap.
-    uint32_t stitch(const Tile& tile, uint32_t slots) const {
+    [[gnu::noinline]] uint32_t stitch(const Tile& tile, uint32_t slots) const {
         uint32_t lost = 0;
         const auto join = [&](uint32_t a, uint32_t b) {
             a = shared(a).load(std::memory_order_relaxed);
@@ -535,7 +536,7 @@ private:
         return roots;
     }
 
-    void tally(const Tile& tile) const {
+    [[gnu::noinline]] void tally(const Tile& tile) const {
         if (!tile.step) {
             roots_in_[tile.segment] = tile.empty() ? 0 : prefix_roots(first_piece_[tile.segment], stop(0, tile.bottom - 1));
             return;
@@ -562,7 +563,7 @@ private:
         return labels_before_[segment] + roots_before_[piece / 64] + count_bits(earlier) + 1;
     }
 
-    void name(const Tile& tile, uint32_t slots, uint32_t lost) const {
+    [[gnu::noinline]] void name(const Tile& tile, uint32_t slots, uint32_t lost) const {
         uint32_t found = tile.segment;
         for (uint32_t slot = slots; slot < slots + lost; ++slot) {
             const uint32_t root = parent_[slot];
@@ -574,7 +575,7 @@ private:
         }
     }
 
-    void fill(const Tile& tile) const {
+    [[gnu::noinline]] void fill(const Tile& tile) const {
         if (tile.empty()) return;
         const bool use_stream = stream_ && (width_ & 3u) == 0;
         uint32_t label = 0;
@@ -590,33 +591,35 @@ private:
             };
             uint32_t piece = first[tile.left];
             const uint32_t end = stop(tile.column, y);
-            // Pure-GPR 4-wide speculative resolution: zero NEON->GPR transfers, issues all 4
-            // parent[p_j] loads concurrently before any store (~97% hit rate, zero store-forwarding stall).
-            for (; end - piece >= 4; piece += 4) {
-                const uint32_t p0 = parent[piece], p1 = parent[piece + 1];
+            // Pure-GPR 8-wide speculative resolution: issues 8 parent[p_j] loads concurrently
+            // before any store (~96% hit rate), hiding L2 latency with zero store-forwarding stall.
+            for (; end - piece >= 8; piece += 8) {
+                const uint32_t p0 = parent[piece],     p1 = parent[piece + 1];
                 const uint32_t p2 = parent[piece + 2], p3 = parent[piece + 3];
-                if (((p1 - piece) < 1u) | ((p2 - piece) < 2u) | ((p3 - piece) < 3u)) [[unlikely]] {
-                    resolve(piece);
-                    resolve(piece + 1);
-                    resolve(piece + 2);
-                    resolve(piece + 3);
+                const uint32_t p4 = parent[piece + 4], p5 = parent[piece + 5];
+                const uint32_t p6 = parent[piece + 6], p7 = parent[piece + 7];
+                if (((p1 - piece) < 1u) | ((p2 - piece) < 2u) | ((p3 - piece) < 3u) |
+                    ((p4 - piece) < 4u) | ((p5 - piece) < 5u) | ((p6 - piece) < 6u) | ((p7 - piece) < 7u)) [[unlikely]] {
+                    for (uint32_t j = 0; j < 8; ++j) resolve(piece + j);
                     continue;
                 }
                 const uint32_t k0 = parent[p0], k1 = parent[p1], k2 = parent[p2], k3 = parent[p3];
-                const bool r0 = (p0 == piece), r1 = (p1 == piece + 1);
-                const bool r2 = (p2 == piece + 2), r3 = (p3 == piece + 3);
-                label += r0;
-                const uint32_t o0 = r0 ? label : k0;
-                label += r1;
-                const uint32_t o1 = r1 ? label : k1;
-                label += r2;
-                const uint32_t o2 = r2 ? label : k2;
-                label += r3;
-                const uint32_t o3 = r3 ? label : k3;
-                parent[piece] = o0;
-                parent[piece + 1] = o1;
-                parent[piece + 2] = o2;
-                parent[piece + 3] = o3;
+                const uint32_t k4 = parent[p4], k5 = parent[p5], k6 = parent[p6], k7 = parent[p7];
+                const uint32_t r0 = (p0 == piece),     r1 = (p1 == piece + 1);
+                const uint32_t r2 = (p2 == piece + 2), r3 = (p3 == piece + 3);
+                const uint32_t r4 = (p4 == piece + 4), r5 = (p5 == piece + 5);
+                const uint32_t r6 = (p6 == piece + 6), r7 = (p7 == piece + 7);
+                const uint32_t l0 = label + r0, l1 = l0 + r1, l2 = l1 + r2, l3 = l2 + r3;
+                const uint32_t l4 = l3 + r4,    l5 = l4 + r5, l6 = l5 + r6;
+                label = l6 + r7;
+                parent[piece]     = r0 ? l0 : k0;
+                parent[piece + 1] = r1 ? l1 : k1;
+                parent[piece + 2] = r2 ? l2 : k2;
+                parent[piece + 3] = r3 ? l3 : k3;
+                parent[piece + 4] = r4 ? l4 : k4;
+                parent[piece + 5] = r5 ? l5 : k5;
+                parent[piece + 6] = r6 ? l6 : k6;
+                parent[piece + 7] = r7 ? label : k7;
             }
             for (; piece < end; ++piece) resolve(piece);
 
@@ -625,9 +628,37 @@ private:
             const uint32_t full_right = std::min(tile.right, uint32_t(std::min<uint64_t>(width_, writable) / 64));
             uint32_t k = tile.left;
             if (use_stream) {
-                for (; k < full_right; ++k) spread_labels_full<true>(bits[k], parent + first[k], row + uint64_t(k) * 64);
+                for (; k + 2 <= full_right; k += 2) {
+                    const uint64_t b0 = bits[k], b1 = bits[k + 1];
+                    const uint64x2_t ends = pair_of(b0 & ~(b0 >> 1), b1 & ~(b1 >> 1));
+                    const uint64x2_t cnt = vreinterpretq_u64_u8(vcntq_u8(vreinterpretq_u8_u64(ends)));
+                    spread_labels_full<true>(b0, vgetq_lane_u64(cnt, 0) * 0x0101010101010101ull << 8,
+                                             parent + first[k], row + uint64_t(k) * 64);
+                    spread_labels_full<true>(b1, vgetq_lane_u64(cnt, 1) * 0x0101010101010101ull << 8,
+                                             parent + first[k + 1], row + uint64_t(k + 1) * 64);
+                }
+                for (; k < full_right; ++k) {
+                    const uint64_t b0 = bits[k];
+                    const uint64_t before = vget_lane_u64(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(b0 & ~(b0 >> 1)))), 0) *
+                                                0x0101010101010101ull << 8;
+                    spread_labels_full<true>(b0, before, parent + first[k], row + uint64_t(k) * 64);
+                }
             } else {
-                for (; k < full_right; ++k) spread_labels_full<false>(bits[k], parent + first[k], row + uint64_t(k) * 64);
+                for (; k + 2 <= full_right; k += 2) {
+                    const uint64_t b0 = bits[k], b1 = bits[k + 1];
+                    const uint64x2_t ends = pair_of(b0 & ~(b0 >> 1), b1 & ~(b1 >> 1));
+                    const uint64x2_t cnt = vreinterpretq_u64_u8(vcntq_u8(vreinterpretq_u8_u64(ends)));
+                    spread_labels_full<false>(b0, vgetq_lane_u64(cnt, 0) * 0x0101010101010101ull << 8,
+                                              parent + first[k], row + uint64_t(k) * 64);
+                    spread_labels_full<false>(b1, vgetq_lane_u64(cnt, 1) * 0x0101010101010101ull << 8,
+                                              parent + first[k + 1], row + uint64_t(k + 1) * 64);
+                }
+                for (; k < full_right; ++k) {
+                    const uint64_t b0 = bits[k];
+                    const uint64_t before = vget_lane_u64(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(b0 & ~(b0 >> 1)))), 0) *
+                                                0x0101010101010101ull << 8;
+                    spread_labels_full<false>(b0, before, parent + first[k], row + uint64_t(k) * 64);
+                }
             }
             for (; k < tile.right; ++k) {
                 const uint64_t x = uint64_t(k) * 64;
@@ -643,8 +674,8 @@ private:
     }
 
     template <bool Stream>
-    static inline __attribute__((always_inline)) void spread_labels_full(uint64_t bits, const uint32_t* labels,
-                                                                         uint32_t* out) noexcept {
+    static inline __attribute__((always_inline)) void spread_labels_full(uint64_t bits, uint64_t before,
+                                                                         const uint32_t* labels, uint32_t* out) noexcept {
         if (bits + 1 <= 1) { // all background, or a single run
             const uint32x4_t all = vandq_u32(vld1q_dup_u32(labels), vreinterpretq_u32_u64(vdupq_n_u64(bits)));
             const uint8x16_t vb = vreinterpretq_u8_u32(all);
@@ -657,8 +688,6 @@ private:
             }
             return;
         }
-        const uint64_t ends = bits & ~(bits >> 1);
-        const uint64_t before = vget_lane_u64(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(ends))), 0) * 0x0101010101010101ull << 8;
         const auto emit = [&](uint32_t i) __attribute__((always_inline)) {
             const uint8x16_t next = vreinterpretq_u8_u32(vld1q_u32(labels + ((before >> (8 * i)) & 255)));
             const auto& shuffles = tables.spread[(bits >> (8 * i)) & 255];

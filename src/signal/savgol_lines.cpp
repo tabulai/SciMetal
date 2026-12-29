@@ -147,6 +147,76 @@ SM_INLINE Vec step_d(Vec sum, Vec value, Vec weights) noexcept {
     return Fused ? fma<Lane>(sum, value, weights) : add(sum, mul<Lane>(value, weights));
 }
 
+// 4 consecutive symmetric taps (k, k+1, k+2, k+3) in exact SciPy order:
+// reuses even/odd a and b loads across taps with zero mov/vext instructions (36 vs 64 loads).
+template <Symmetry S, bool Fused>
+SM_INLINE void four_consec_16(const double* a, const double* b, const double* w, Vec (&s)[8]) noexcept {
+    const Vec w01 = load(w), w23 = load(w + 2);
+    Vec ae0 = load(a), ao0 = load(a + 1);
+    Vec be_prev = load(b - 2), bo_prev = load(b - 3);
+    SM_UNROLL for (size_t i = 0; i < 8; ++i) {
+        const Vec be0 = load(b + 2 * i), bo0 = load(b - 1 + 2 * i);
+        const Vec ae1 = load(a + 2 * i + 2), ao1 = load(a + 2 * i + 3);
+        Vec v = s[i];
+        v = step_d<Fused, 0>(v, pair_d<S>(ae0, be0), w01);
+        v = step_d<Fused, 1>(v, pair_d<S>(ao0, bo0), w01);
+        v = step_d<Fused, 0>(v, pair_d<S>(ae1, be_prev), w23);
+        v = step_d<Fused, 1>(v, pair_d<S>(ao1, bo_prev), w23);
+        s[i] = v;
+        ae0 = ae1;
+        ao0 = ao1;
+        be_prev = be0;
+        bo_prev = bo0;
+    }
+}
+
+// 4 stride-2 symmetric taps (k, k+2, k+4, k+6) for bounded_sums: 22 vs 64 loads, zero spills/movs.
+template <Symmetry S>
+SM_INLINE void four_stride2_16(const double* a, const double* b, Vec w01, Vec w23, Vec (&s)[8]) noexcept {
+    Vec a0 = load(a), a1 = load(a + 2), a2 = load(a + 4);
+    Vec b3 = load(b - 6), b2 = load(b - 4), b1 = load(b - 2);
+    SM_UNROLL for (size_t i = 0; i < 8; ++i) {
+        const Vec a3 = load(a + 2 * i + 6), b0 = load(b + 2 * i);
+        Vec v = s[i];
+        v = fma<0>(v, pair_d<S>(a0, b0), w01);
+        v = fma<1>(v, pair_d<S>(a1, b1), w01);
+        v = fma<0>(v, pair_d<S>(a2, b2), w23);
+        v = fma<1>(v, pair_d<S>(a3, b3), w23);
+        s[i] = v;
+        a0 = a1; a1 = a2; a2 = a3;
+        b3 = b2; b2 = b1; b1 = b0;
+    }
+}
+
+template <Symmetry S>
+SM_INLINE void three_stride2_16(const double* a, const double* b, Vec w01, Vec w2, Vec (&s)[8]) noexcept {
+    Vec a0 = load(a), a1 = load(a + 2);
+    Vec b2 = load(b - 4), b1 = load(b - 2);
+    SM_UNROLL for (size_t i = 0; i < 8; ++i) {
+        const Vec a2 = load(a + 2 * i + 4), b0 = load(b + 2 * i);
+        Vec v = s[i];
+        v = fma<0>(v, pair_d<S>(a0, b0), w01);
+        v = fma<1>(v, pair_d<S>(a1, b1), w01);
+        v = fma<0>(v, pair_d<S>(a2, b2), w2);
+        s[i] = v;
+        a0 = a1; a1 = a2;
+        b2 = b1; b1 = b0;
+    }
+}
+
+template <Symmetry S>
+SM_INLINE void two_stride2_16(const double* a, const double* b, Vec w01, Vec (&s)[8]) noexcept {
+    Vec a0 = load(a), b1 = load(b - 2);
+    SM_UNROLL for (size_t i = 0; i < 8; ++i) {
+        const Vec a1 = load(a + 2 * i + 2), b0 = load(b + 2 * i);
+        Vec v = s[i];
+        v = fma<0>(v, pair_d<S>(a0, b0), w01);
+        v = fma<1>(v, pair_d<S>(a1, b1), w01);
+        s[i] = v;
+        a0 = a1; b1 = b0;
+    }
+}
+
 // 8-accumulator exact step across 2 consecutive symmetric taps k and k+1:
 // Keeps all 8 independent accumulators sum[0..7] in flight to completely hide the
 // 6-cycle unfused fmul+fadd latency while sharing loads across all 16 outputs.
@@ -201,7 +271,8 @@ SM_INLINE void exact_sums(const double* x, const double* w, size_t taps, Vec (&s
         SM_UNROLL for (size_t i = 0; i < 8; ++i) sum[i] = mul(load(x + half + 2 * i), whalf);
         const double *a = x, *b = x + 2 * half;
         size_t k = 0;
-        for (; k < unfused; k += 2, a += 2, b -= 2) two_distances_16<S, false>(a, b, w + k, sum);
+        for (; k < unfused; k += 4, a += 4, b -= 4) four_consec_16<S, false>(a, b, w + k, sum);
+        for (; k + 4 <= half; k += 4, a += 4, b -= 4) four_consec_16<S, true>(a, b, w + k, sum);
         for (; k + 2 <= half; k += 2, a += 2, b -= 2) two_distances_16<S, true>(a, b, w + k, sum);
         for (; k < half; ++k, ++a, --b) {
             const Vec wk = splat(w + k);
@@ -210,19 +281,31 @@ SM_INLINE void exact_sums(const double* x, const double* w, size_t taps, Vec (&s
     }
 }
 
-// Bounded double-precision FMA kernel for float32 outputs: 8 independent accumulators
-// sum[0..7] with 100% fused FMA on every tap (11 live NEON regs -> ZERO spills, ZERO FMA stalls!).
+// Bounded double-precision FMA kernel for float32 outputs: stride-2 register sharing
+// cuts L1 loads 3x with zero spills while Higham's slack_factor covers any summation order.
 template <Symmetry S>
 SM_INLINE void bounded_sums(const double* x, const double* w, size_t taps, Vec below, Vec (&sum)[8]) noexcept {
     const size_t half = taps / 2;
     const Vec whalf = splat(w + half);
     SM_UNROLL for (size_t i = 0; i < 8; ++i) sum[i] = fma<0>(below, load(x + half + 2 * i), whalf);
-    const double *a = x, *b = x + 2 * half;
-    size_t k = 0;
-    for (; k + 2 <= half; k += 2, a += 2, b -= 2) two_distances_16<S, true>(a, b, w + k, sum);
-    for (; k < half; ++k, ++a, --b) {
-        const Vec wk = splat(w + k);
-        SM_UNROLL for (size_t i = 0; i < 8; ++i) sum[i] = fma<0>(sum[i], pair_d<S>(load(a + 2 * i), load(b + 2 * i)), wk);
+    for (size_t m = 0; m < 2 && m < half; ++m) {
+        size_t k = m;
+        for (; k + 6 < half; k += 8) {
+            const Vec w01 = {w[k], w[k + 2]}, w23 = {w[k + 4], w[k + 6]};
+            four_stride2_16<S>(x + k, x + 2 * half - k, w01, w23, sum);
+        }
+        if (k + 4 < half) {
+            const Vec w01 = {w[k], w[k + 2]}, w2 = {w[k + 4], 0.0};
+            three_stride2_16<S>(x + k, x + 2 * half - k, w01, w2, sum);
+        } else if (k + 2 < half) {
+            const Vec w01 = {w[k], w[k + 2]};
+            two_stride2_16<S>(x + k, x + 2 * half - k, w01, sum);
+        } else if (k < half) {
+            const Vec wk = splat(w + k);
+            const double *a = x + k, *b = x + 2 * half - k;
+            SM_UNROLL for (size_t i = 0; i < 8; ++i)
+                sum[i] = fma<0>(sum[i], pair_d<S>(load(a + 2 * i), load(b + 2 * i)), wk);
+        }
     }
 }
 
@@ -234,7 +317,7 @@ template <Symmetry S, bool Stream>
 }
 
 template <Symmetry S, bool Stream, class T>
-void exact_run(const double* x, const double* w, size_t taps, T* out, size_t n, double slack) noexcept { // n >= exact_block
+[[gnu::noinline]] void exact_run(const double* x, const double* w, size_t taps, T* out, size_t n, double slack) noexcept { // n >= exact_block
     constexpr bool can_bound = std::is_same_v<T, float> && S != Symmetry::none;
     if constexpr (can_bound) {
         if (slack > 0.0) {
@@ -340,14 +423,19 @@ struct Exact {
         constexpr size_t strip = 2048;
         const size_t win = filter.window;
         const size_t need = std::min(n, strip + 8) + win - 1;
-        if (buf.size() < need) buf.resize(need);
+        alignas(64) double stack_buf[strip + 8 + 128];
+        double* dst_buf = stack_buf;
+        if (need > sizeof(stack_buf) / sizeof(double)) {
+            if (buf.size() < need) buf.resize(need);
+            dst_buf = buf.data();
+        }
         const size_t mis = (reinterpret_cast<uintptr_t>(out) / sizeof(float)) & 7u;
         const size_t first_bump = mis ? (8 - mis) : 0;
         for (size_t off = 0; off < n;) {
             size_t chunk = std::min(off == 0 ? strip + first_bump : strip, n - off);
             if (n - off - chunk > 0 && n - off - chunk < exact_block) chunk = n - off - exact_block;
-            const float peak = to_double_with_peak(x + off, buf.data(), chunk + win - 1);
-            dispatch(buf.data(), out + off, chunk, slack_for(static_cast<double>(peak)));
+            const float peak = to_double_with_peak(x + off, dst_buf, chunk + win - 1);
+            dispatch(dst_buf, out + off, chunk, slack_for(static_cast<double>(peak)));
             off += chunk;
         }
     }

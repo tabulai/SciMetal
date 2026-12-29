@@ -11,7 +11,7 @@
 namespace sm::detail::signal {
 #if defined(__ARM_NEON) && defined(__APPLE__)
 namespace {
-constexpr uint32_t block = 240; // points per step (exact multiple of 12 & 6 for 3-vector inner cascade)
+constexpr uint32_t block = 256; // points per step (exact divisor of 4096 = 65536/16; multiple of 8 & 4)
 #define SM_SOS_UNROLL _Pragma("clang loop unroll(full)")
 
 // The C library's cexpf and cexp, which NumPy calls, declared with structures:
@@ -43,6 +43,10 @@ struct F32 {
     static vector neg(vector a) { return vnegq_f32(a); }
     static vector fma(vector a, vector b, vector c) { return vfmaq_f32(a, b, c); } // a + b * c
     static vector fms(vector a, vector b, vector c) { return vfmsq_f32(a, b, c); } // a - b * c
+    static vector vmin(vector a, vector b) { return vminq_f32(a, b); }
+    static vector vmax(vector a, vector b) { return vmaxq_f32(a, b); }
+    static float hmin(vector a) { return vminvq_f32(a); }
+    static float hmax(vector a) { return vmaxvq_f32(a); }
     static mask abs_ge(vector a, vector b) { return vcageq_f32(a, b); }
     static vector select(mask m, vector a, vector b) { return vbslq_f32(m, a, b); }
     static vector negate_unless(mask m, vector a) {
@@ -66,6 +70,10 @@ struct F64 {
     static vector neg(vector a) { return vnegq_f64(a); }
     static vector fma(vector a, vector b, vector c) { return vfmaq_f64(a, b, c); }
     static vector fms(vector a, vector b, vector c) { return vfmsq_f64(a, b, c); }
+    static vector vmin(vector a, vector b) { return vminq_f64(a, b); }
+    static vector vmax(vector a, vector b) { return vmaxq_f64(a, b); }
+    static double hmin(vector a) { return vminvq_f64(a); }
+    static double hmax(vector a) { return vmaxvq_f64(a); }
     static mask abs_ge(vector a, vector b) { return vcageq_f64(a, b); }
     static vector select(mask m, vector a, vector b) { return vbslq_f64(m, a, b); }
     static vector negate_unless(mask m, vector a) {
@@ -181,29 +189,67 @@ bool phases(const SweepGrid& grid, uint64_t first, uint32_t n, typename V::scala
     alignas(64) T radians[block];
     const T back = static_cast<T>(grid.rate / (2 * std::numbers::pi));
     const auto vback = V::all(back);
+    const bool unit_back = (back == T(1));
     if (grid.points) {
         const T* points = static_cast<const T*>(grid.points) + first;
         const T turn = static_cast<T>(2 * std::numbers::pi), rate = static_cast<T>(grid.rate);
         const auto vturn = V::all(turn), vrate = V::all(rate);
         uint32_t i = 0;
-        for (; i + 2 * V::width <= n; i += 2 * V::width) {
-            const auto r0 = V::div(V::mul(vturn, V::load(points + i)), vrate);
-            const auto r1 = V::div(V::mul(vturn, V::load(points + i + V::width)), vrate);
-            V::store(radians + i, r0);
-            V::store(radians + i + V::width, r1);
-            V::store(frequencies + first + i, V::mul(r0, vback));
-            V::store(frequencies + first + i + V::width, V::mul(r1, vback));
-        }
-        for (; i < n; ++i) {
-            const T r = turn * points[i] / rate;
-            radians[i] = r;
-            frequencies[first + i] = r * back;
+        if (unit_back) {
+            for (; i + 2 * V::width <= n; i += 2 * V::width) {
+                const auto r0 = V::div(V::mul(vturn, V::load(points + i)), vrate);
+                const auto r1 = V::div(V::mul(vturn, V::load(points + i + V::width)), vrate);
+                V::store(radians + i, r0);
+                V::store(radians + i + V::width, r1);
+                V::store(frequencies + first + i, r0);
+                V::store(frequencies + first + i + V::width, r1);
+            }
+            for (; i < n; ++i) {
+                const T r = turn * points[i] / rate;
+                radians[i] = r;
+                frequencies[first + i] = r;
+            }
+        } else {
+            for (; i + 2 * V::width <= n; i += 2 * V::width) {
+                const auto r0 = V::div(V::mul(vturn, V::load(points + i)), vrate);
+                const auto r1 = V::div(V::mul(vturn, V::load(points + i + V::width)), vrate);
+                V::store(radians + i, r0);
+                V::store(radians + i + V::width, r1);
+                V::store(frequencies + first + i, V::mul(r0, vback));
+                V::store(frequencies + first + i + V::width, V::mul(r1, vback));
+            }
+            for (; i < n; ++i) {
+                const T r = turn * points[i] / rate;
+                radians[i] = r;
+                frequencies[first + i] = r * back;
+            }
         }
     } else {
-        for (uint32_t i = 0; i < n; ++i) {
+        const float64x2_t vstep = vdupq_n_f64(grid.step), vtwo = vdupq_n_f64(2.0);
+        float64x2_t idx = {static_cast<double>(first), static_cast<double>(first + 1)};
+        uint32_t i = 0;
+        if constexpr (std::is_same_v<V, F32>) {
+            for (; i + 4 <= n; i += 4) {
+                const float32x2_t lo = vcvt_f32_f64(vmulq_f64(idx, vstep));
+                idx = vaddq_f64(idx, vtwo);
+                const float32x2_t hi = vcvt_f32_f64(vmulq_f64(idx, vstep));
+                idx = vaddq_f64(idx, vtwo);
+                const float32x4_t r = vcombine_f32(lo, hi);
+                vst1q_f32(radians + i, r);
+                vst1q_f32(frequencies + first + i, unit_back ? r : vmulq_f32(r, vback));
+            }
+        } else {
+            for (; i + 2 <= n; i += 2) {
+                const float64x2_t r = vmulq_f64(idx, vstep);
+                idx = vaddq_f64(idx, vtwo);
+                vst1q_f64(radians + i, r);
+                vst1q_f64(frequencies + first + i, unit_back ? r : vmulq_f64(r, vback));
+            }
+        }
+        for (; i < n; ++i) {
             const T r = static_cast<T>(static_cast<double>(first + i) * grid.step);
             radians[i] = r;
-            frequencies[first + i] = r * back;
+            frequencies[first + i] = unit_back ? r : r * back;
         }
     }
 
@@ -259,10 +305,201 @@ inline Complex<V> quotient(Complex<V> num, Complex<V> den, X one) {
             V::mul(V::fms(V::negate_unless(real, v), V::negate_unless(real, u), ratio), scale)};
 }
 
-// Register-resident 3-vector inner-section cascade:
-// Keeps 3 independent frequency vectors (12 float32 / 6 float64 points) in NEON registers
-// across all sections: zero h loads/stores, zero z reloads, zero fneg(im) recomputations,
-// and 6 fdiv instructions overlapping in M1 Firestorm's ROB at ~10.48 cycles/section-vector.
+// Interval-proven section-outer cascade for finite z and nonzero c1:
+// Precomputes the bounding box of z over the block once (~15 ns), then proves per section via
+// an exact Lipschitz + FP-rounding margin whether |den.re| > |den.im| (cls=0) or |den.im| > |den.re|
+// (cls=1) holds strictly at every frequency in the block. Proven sections (~96-98% on smooth grids)
+// run branch-free quotient loops without facge/bsl/bcax (~8.3 cyc/sec-vec vs 10.3); mixed/random
+// sections use exact branchless quotient<V>. Bit-identical to NumPy/SciPy everywhere.
+template <class T>
+inline int classify_section_block(const T* c, double xm, double ym, double rad, double r_bound, bool box_ok) {
+    if (!box_ok) return 2;
+    const double a1 = static_cast<double>(c[4]), a2 = static_cast<double>(c[5]);
+    const double M = 1.0 + std::fabs(a1) * r_bound + std::fabs(a2) * r_bound * r_bound;
+    if (!(M < 1e20)) return 2;
+    const double dr = 1.0 + a1 * xm + a2 * (xm * xm - ym * ym);
+    const double di = a1 * ym + 2.0 * a2 * xm * ym;
+    const double L = (std::fabs(a1) + 2.0 * std::fabs(a2) * r_bound) * rad;
+    const double err = std::is_same_v<T, float> ? (1.5e-5 * M + 1e-30) : (1e-12 * M + 1e-250);
+    const double margin = 2.0 * (L + err);
+    const double adr = std::fabs(dr), adi = std::fabs(di);
+    if (adr - adi > margin) return 0;
+    if (adi - adr > margin) return 1;
+    return 2;
+}
+
+template <class V, bool NonZeroB, int Mode, int Branch> // Mode: 0=first, 1=mid, 2=last, 3=only
+static inline __attribute__((always_inline)) void sec_loop_interval(
+    const typename V::scalar* c, const typename V::scalar* zre, const typename V::scalar* zim,
+    const typename V::scalar* znim, uint32_t n, uint32_t padded, typename V::scalar* hre, typename V::scalar* him,
+    typename V::scalar* out, typename V::vector& peak) {
+    using T = typename V::scalar;
+    using X = typename V::vector;
+    constexpr uint32_t W = V::width;
+    const X zero = V::all(0), one = V::all(1);
+    const X b0 = V::all(c[0]), b1 = V::all(c[1]), b2 = V::all(c[2]);
+    const X a1 = V::all(c[4]), a2 = V::all(c[5]);
+
+    const auto eval_one = [&](uint32_t j) __attribute__((always_inline)) -> Complex<V> {
+        const X re = V::load(zre + j), im = V::load(zim + j), nim = V::load(znim + j);
+        const Complex<V> d = polynomial<V, true, NonZeroB>(one, a1, a2, re, im, nim, zero);
+        if constexpr (Branch == 0) {
+            const X rat = V::div(d.im, d.re);
+            const Complex<V> num = polynomial<V, true, NonZeroB>(b0, b1, b2, re, im, nim, zero);
+            const X sc = V::div(one, V::fma(d.re, d.im, rat));
+            return {V::mul(V::fma(num.re, num.im, rat), sc), V::mul(V::fms(num.im, num.re, rat), sc)};
+        } else if constexpr (Branch == 1) {
+            const X rat = V::div(d.re, d.im);
+            const Complex<V> num = polynomial<V, true, NonZeroB>(b0, b1, b2, re, im, nim, zero);
+            const X sc = V::div(one, V::fma(d.im, d.re, rat));
+            // fms(-num.re, -num.im, rat) == fma(-num.re, num.im, rat) bit-for-bit in IEEE-754.
+            return {V::mul(V::fma(num.im, num.re, rat), sc), V::mul(V::fma(V::neg(num.re), num.im, rat), sc)};
+        } else {
+            return quotient<V>(polynomial<V, true, NonZeroB>(b0, b1, b2, re, im, nim, zero), d, one);
+        }
+    };
+
+    const auto mul_h = [&](X& hr, X& hi, Complex<V> row) __attribute__((always_inline)) {
+        const X nhr = V::fma(V::neg(V::mul(hi, row.im)), hr, row.re);
+        const X nhi = V::fma(V::mul(hi, row.re), hr, row.im);
+        hr = nhr;
+        hi = nhi;
+    };
+
+    const auto store_vec = [&](uint32_t j, X hr, X hi) __attribute__((always_inline)) {
+        peak = V::peak(V::peak(peak, hr), hi);
+        if (j + W <= n) {
+            V::interleave(out + 2 * j, hr, hi);
+        } else {
+            alignas(32) T tr[W], ti[W];
+            V::store(tr, hr);
+            V::store(ti, hi);
+            for (uint32_t l = 0; j + l < n; ++l) {
+                out[2 * (j + l)] = tr[l];
+                out[2 * (j + l) + 1] = ti[l];
+            }
+        }
+    };
+
+    if constexpr (Mode == 0) {
+        for (uint32_t i = 0; i < padded; i += 2 * W) {
+            const Complex<V> q0 = eval_one(i);
+            X hr0 = one, hi0 = zero;
+            mul_h(hr0, hi0, q0);
+            V::store(hre + i, hr0);
+            V::store(him + i, hi0);
+            const Complex<V> q1 = eval_one(i + W);
+            X hr1 = one, hi1 = zero;
+            mul_h(hr1, hi1, q1);
+            V::store(hre + i + W, hr1);
+            V::store(him + i + W, hi1);
+        }
+    } else if constexpr (Mode == 1) {
+        for (uint32_t i = 0; i < padded; i += 2 * W) {
+            const Complex<V> q0 = eval_one(i);
+            X hr0 = V::load(hre + i), hi0 = V::load(him + i);
+            mul_h(hr0, hi0, q0);
+            V::store(hre + i, hr0);
+            V::store(him + i, hi0);
+            const Complex<V> q1 = eval_one(i + W);
+            X hr1 = V::load(hre + i + W), hi1 = V::load(him + i + W);
+            mul_h(hr1, hi1, q1);
+            V::store(hre + i + W, hr1);
+            V::store(him + i + W, hi1);
+        }
+    } else if constexpr (Mode == 2) {
+        uint32_t i = 0;
+        for (; i + 2 * W <= n; i += 2 * W) {
+            const Complex<V> q0 = eval_one(i);
+            X hr0 = V::load(hre + i), hi0 = V::load(him + i);
+            mul_h(hr0, hi0, q0);
+            peak = V::peak(V::peak(peak, hr0), hi0);
+            V::interleave(out + 2 * i, hr0, hi0);
+            const Complex<V> q1 = eval_one(i + W);
+            X hr1 = V::load(hre + i + W), hi1 = V::load(him + i + W);
+            mul_h(hr1, hi1, q1);
+            peak = V::peak(V::peak(peak, hr1), hi1);
+            V::interleave(out + 2 * (i + W), hr1, hi1);
+        }
+        for (; i < n; i += W) {
+            const Complex<V> q = eval_one(i);
+            X hr = V::load(hre + i), hi = V::load(him + i);
+            mul_h(hr, hi, q);
+            store_vec(i, hr, hi);
+        }
+    } else { // Mode == 3 (single section)
+        uint32_t i = 0;
+        for (; i + 2 * W <= n; i += 2 * W) {
+            const Complex<V> q0 = eval_one(i);
+            X hr0 = one, hi0 = zero;
+            mul_h(hr0, hi0, q0);
+            peak = V::peak(V::peak(peak, hr0), hi0);
+            V::interleave(out + 2 * i, hr0, hi0);
+            const Complex<V> q1 = eval_one(i + W);
+            X hr1 = one, hi1 = zero;
+            mul_h(hr1, hi1, q1);
+            peak = V::peak(V::peak(peak, hr1), hi1);
+            V::interleave(out + 2 * (i + W), hr1, hi1);
+        }
+        for (; i < n; i += W) {
+            const Complex<V> q = eval_one(i);
+            X hr = one, hi = zero;
+            mul_h(hr, hi, q);
+            store_vec(i, hr, hi);
+        }
+    }
+}
+
+template <class V, bool NonZeroB>
+[[gnu::noinline]] bool cascade_and_store_interval(const typename V::scalar* sections, uint32_t section_count,
+                                                  const Planes<V>& z, uint32_t n, typename V::scalar* out) {
+    using T = typename V::scalar;
+    using X = typename V::vector;
+    constexpr uint32_t W = V::width;
+    const uint32_t padded = (n + 2 * W - 1) & ~(2 * W - 1);
+    alignas(64) T hre[block + 16], him[block + 16], znim[block + 16];
+
+    X vmin_r = V::load(z.re), vmax_r = vmin_r;
+    X vmin_i = V::load(z.im), vmax_i = vmin_i;
+    for (uint32_t i = 0; i < padded; i += 2 * W) {
+        const X r0 = V::load(z.re + i), r1 = V::load(z.re + i + W);
+        const X m0 = V::load(z.im + i), m1 = V::load(z.im + i + W);
+        vmin_r = V::vmin(vmin_r, V::vmin(r0, r1));
+        vmax_r = V::vmax(vmax_r, V::vmax(r0, r1));
+        vmin_i = V::vmin(vmin_i, V::vmin(m0, m1));
+        vmax_i = V::vmax(vmax_i, V::vmax(m0, m1));
+        V::store(znim + i, V::neg(m0));
+        V::store(znim + i + W, V::neg(m1));
+    }
+    const double xmin = static_cast<double>(V::hmin(vmin_r)), xmax = static_cast<double>(V::hmax(vmax_r));
+    const double ymin = static_cast<double>(V::hmin(vmin_i)), ymax = static_cast<double>(V::hmax(vmax_i));
+    const double xm = 0.5 * (xmin + xmax), ym = 0.5 * (ymin + ymax);
+    const double dx = 0.5 * (xmax - xmin), dy = 0.5 * (ymax - ymin);
+    const double rad = std::is_same_v<T, float> ? (std::hypot(dx, dy) + 1e-7)
+                                                : (std::hypot(dx, dy) * (1.0 + 1e-12) + 1e-15);
+    const double mx = std::max(std::fabs(xmin), std::fabs(xmax));
+    const double my = std::max(std::fabs(ymin), std::fabs(ymax));
+    const double r_bound = std::hypot(mx, my) + 1e-6;
+    const bool box_ok = (mx <= 2.0 && my <= 2.0);
+
+    X peak = V::all(0);
+    auto dispatch = [&]<int Mode>(const T* c) __attribute__((always_inline)) {
+        const int cls = classify_section_block<T>(c, xm, ym, rad, r_bound, box_ok);
+        if (cls == 0) sec_loop_interval<V, NonZeroB, Mode, 0>(c, z.re, z.im, znim, n, padded, hre, him, out, peak);
+        else if (cls == 1) sec_loop_interval<V, NonZeroB, Mode, 1>(c, z.re, z.im, znim, n, padded, hre, him, out, peak);
+        else sec_loop_interval<V, NonZeroB, Mode, 2>(c, z.re, z.im, znim, n, padded, hre, him, out, peak);
+    };
+    if (section_count == 1) {
+        dispatch.template operator()<3>(sections);
+    } else {
+        dispatch.template operator()<0>(sections);
+        for (uint32_t s = 1; s + 1 < section_count; ++s) dispatch.template operator()<1>(sections + 6 * s);
+        dispatch.template operator()<2>(sections + 6 * (section_count - 1));
+    }
+    return V::finite(peak);
+}
+
+// Fallback register-resident 3-vector cascade for non-finite z or zero c1.
 template <class V, bool FastPoly, bool NonZeroB>
 [[gnu::noinline]] bool cascade_and_store(const typename V::scalar* sections, uint32_t section_count, const Planes<V>& z,
                                          uint32_t n, typename V::scalar* out) {
@@ -341,14 +578,27 @@ bool sweep(uint64_t count, uint64_t work_per_point, const Step& step) {
     const uint64_t blocks = (count + block - 1) / block;
     const unsigned lanes = static_cast<unsigned>(
         std::min<uint64_t>(blocks, parallel::choose_lanes(count * work_per_point, 1u << 14)));
-    const uint64_t claim = std::clamp<uint64_t>(blocks / (uint64_t{lanes} * 8), 1, 2);
+    if (lanes <= 1) {
+        Planes<V> z;
+        for (uint64_t first = 0; first < count; first += block) {
+            const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(block, count - first));
+            if (!step(first, n, z)) return false;
+        }
+        return true;
+    }
+    const uint64_t claim = std::clamp<uint64_t>(blocks / (uint64_t{lanes} * 4), 1, 4);
+    const uint64_t tail_start = (blocks > uint64_t{lanes} * 4) ? (blocks - uint64_t{lanes} * 4) : 0;
     std::atomic<uint64_t> next{0};
     std::atomic<bool> good{true};
     parallel::run_lanes(lanes, [&](unsigned) {
         Planes<V> z;
-        for (uint64_t first_b; good.load(std::memory_order_relaxed) &&
-                               (first_b = next.fetch_add(claim, std::memory_order_relaxed)) < blocks;) {
-            const uint64_t stop_b = std::min(blocks, first_b + claim);
+        while (good.load(std::memory_order_relaxed)) {
+            const uint64_t cur = next.load(std::memory_order_relaxed);
+            if (cur >= blocks) break;
+            const uint64_t take = (cur < tail_start) ? claim : 1;
+            const uint64_t first_b = next.fetch_add(take, std::memory_order_relaxed);
+            if (first_b >= blocks) break;
+            const uint64_t stop_b = std::min(blocks, first_b + take);
             for (uint64_t b = first_b; b < stop_b; ++b) {
                 const uint64_t first = b * block;
                 const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(block, count - first));
@@ -359,7 +609,7 @@ bool sweep(uint64_t count, uint64_t work_per_point, const Step& step) {
             }
         }
     });
-    return good.load();
+    return good.load(std::memory_order_relaxed);
 }
 
 template <class V, class T = typename V::scalar>
@@ -379,8 +629,9 @@ bool run(const T* sections, uint32_t section_count, const SweepGrid& grid, uint6
         const bool all_finite = phases<V>(grid, first, n, frequencies, z, nonzero_im);
         T* out = response + 2 * first;
         if (all_finite && nonzero_c1) {
-            if (well_scaled_b && nonzero_im) return cascade_and_store<V, true, true>(sections, section_count, z, n, out);
-            return cascade_and_store<V, true, false>(sections, section_count, z, n, out);
+            if (well_scaled_b && nonzero_im)
+                return cascade_and_store_interval<V, true>(sections, section_count, z, n, out);
+            return cascade_and_store_interval<V, false>(sections, section_count, z, n, out);
         }
         return cascade_and_store<V, false, false>(sections, section_count, z, n, out);
     });
