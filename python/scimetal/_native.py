@@ -279,7 +279,20 @@ def as_native(array: np.ndarray) -> tuple[Array, np.ndarray]:
     data = held.__array_interface__["data"][0]
     if _adopt.ENABLED and held is array and held.nbytes >= _adopt.MIN_BYTES:
         _adopt.note(held, data)
-    descriptor = Array(_ARRAY_SIZE, SM_ARRAY_ABI_VERSION, data, code, ndim, shape)
+    descriptor = Array.from_buffer_copy(_EMPTY_ARRAY)
+    descriptor.data = data
+    descriptor.dtype = code
+    descriptor.ndim = ndim
+    sh = descriptor.shape
+    if ndim == 1:
+        sh[0] = shape[0]
+    elif ndim == 2:
+        sh[0], sh[1] = shape[0], shape[1]
+    elif ndim == 3:
+        sh[0], sh[1], sh[2] = shape[0], shape[1], shape[2]
+    else:
+        for i, dim in enumerate(shape):
+            sh[i] = dim
     return descriptor, held
 
 
@@ -303,6 +316,9 @@ class _OwnedBuffer:
             self._release(handle)
 
 
+_to_numpy_tls = threading.local()
+
+
 def to_numpy(result: ArrayResult) -> np.ndarray:
     """A NumPy array viewing a native result without copying it."""
     release = _sm_buffer_release
@@ -324,8 +340,14 @@ def to_numpy(result: ArrayResult) -> np.ndarray:
             shape = (sh[0], sh[1], sh[2])
         else:
             shape = tuple(sh[:ndim])
-        pointer, size = ctypes.c_void_p(), ctypes.c_uint64()
-        status = buffer_data(handle, ctypes.byref(pointer), ctypes.byref(size))
+        scratch = getattr(_to_numpy_tls, "out", None)
+        if scratch is None:
+            p = ctypes.c_void_p()
+            s = ctypes.c_uint64()
+            scratch = (p, s, ctypes.byref(p), ctypes.byref(s))
+            _to_numpy_tls.out = scratch
+        pointer, size, pointer_ref, size_ref = scratch
+        status = buffer_data(handle, pointer_ref, size_ref)
         if status != SM_OK:
             check(status)
         if size.value == 0:
@@ -342,7 +364,9 @@ def to_numpy(result: ArrayResult) -> np.ndarray:
 
 
 _route_options: dict[tuple[str, str], bytes] = {}
+_route_cache: dict[tuple[str, int, int, str], tuple[Route, str]] = {}
 _ARRAY_SIZE = ctypes.sizeof(Array)
+_EMPTY_ARRAY = bytes(Array(_ARRAY_SIZE, SM_ARRAY_ABI_VERSION))
 _INFO_SIZE = ctypes.sizeof(RouteInfo)
 _EMPTY_ROUTE_INFO = bytes(RouteInfo(_INFO_SIZE, SM_ARRAY_ABI_VERSION))
 _DTYPE_NAMES = {code: dtype.name for code, dtype in _NUMPY_DTYPES.items()}
@@ -364,6 +388,20 @@ def new_route_info() -> RouteInfo:
 
 
 def record_route(function: str, info: RouteInfo, reason: str = "", input_dtype=None) -> None:
+    if not info.reason and not reason:
+        policy = _config.get_precision()
+        key = (function, info.engine, info.compute_dtype, policy)
+        cached = _route_cache.get(key)
+        if cached is None:
+            compute_dtype = _DTYPE_NAMES[info.compute_dtype]
+            route = object.__new__(Route)
+            route.__dict__.update(function=function, engine=_ENGINES.get(info.engine, "?"),
+                                  compute_dtype=compute_dtype, policy=policy, reason="")
+            cached = _route_cache[key] = (route, compute_dtype)
+        record(cached[0])
+        if input_dtype is not None:
+            warn_precision_once(input_dtype, cached[1])
+        return
     c_reason = info.reason.decode("utf-8", errors="replace") if info.reason else ""
     final_reason = c_reason or reason
     compute_dtype = _DTYPE_NAMES[info.compute_dtype]
@@ -371,7 +409,8 @@ def record_route(function: str, info: RouteInfo, reason: str = "", input_dtype=N
     route.__dict__.update(function=function, engine=_ENGINES.get(info.engine, "?"), compute_dtype=compute_dtype,
                           policy=_config.get_precision(), reason=final_reason)
     record(route)
-    warn_precision_once(input_dtype, compute_dtype)
+    if input_dtype is not None:
+        warn_precision_once(input_dtype, compute_dtype)
 
 
 def astype(array: np.ndarray, dtype) -> np.ndarray:

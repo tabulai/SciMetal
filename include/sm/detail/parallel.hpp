@@ -44,6 +44,29 @@ inline unsigned hardware_lanes() noexcept {
     return cached;
 }
 
+// All physical cores (performance + efficiency), for long dynamically work-stolen
+// CPU regions (>= ~2 ms) where efficiency cores add throughput without stragglers.
+inline unsigned all_hardware_lanes() noexcept {
+    static const unsigned cached = []() noexcept {
+        unsigned hw = 0;
+#ifdef __APPLE__
+        int physical = 0;
+        size_t size = sizeof(physical);
+        if (sysctlbyname("hw.physicalcpu", &physical, &size, nullptr, 0) == 0 && physical > 0)
+            hw = static_cast<unsigned>(physical);
+#endif
+        if (!hw) hw = std::thread::hardware_concurrency();
+        return std::clamp<unsigned>(std::max(hw, hardware_lanes()), 1u, max_lanes);
+    }();
+    return cached;
+}
+
+inline void stop_cpu_lingering() noexcept {
+#ifdef __APPLE__
+    LanePool::stop_lingering();
+#endif
+}
+
 inline unsigned choose_lanes(uint64_t items, uint64_t min_items_per_lane = 16384) noexcept {
     if (items == 0 || min_items_per_lane == 0 || items <= min_items_per_lane) return 1u;
     const uint64_t needed = (items + min_items_per_lane - 1) / min_items_per_lane;
@@ -112,6 +135,45 @@ inline void run_lanes(unsigned lanes, F&& fn) {
     using Step = decltype(safe_step);
     const LanePool::Step step = [](void* ctx, size_t i) noexcept { (*static_cast<Step*>(ctx))(static_cast<unsigned>(i)); };
     if (!LanePool::run(lanes, hardware_lanes() - 1, &safe_step, step))
+        dispatch_apply_f(lanes, static_cast<dispatch_queue_t>(nullptr), &safe_step, step);
+#else
+    std::array<std::jthread, max_lanes - 1> threads;
+    for (unsigned i = 1; i < lanes; ++i) threads[i - 1] = std::jthread([&safe_step, i]() noexcept { safe_step(i); });
+    safe_step(0u);
+    for (unsigned i = 1; i < lanes; ++i) {
+        if (threads[i - 1].joinable()) threads[i - 1].join();
+    }
+#endif
+    unexpected.rethrow();
+}
+
+// Like run_lanes(), but uses all physical cores (P + E on Apple Silicon) when
+// lanes > hardware_lanes(). Intended for long work-stealing loops (>= ~2 ms).
+template<class F>
+inline void run_all_cores(unsigned lanes, F&& fn) {
+    if (lanes <= hardware_lanes()) {
+        run_lanes(lanes, std::forward<F>(fn));
+        return;
+    }
+    lanes = std::min(lanes, max_lanes);
+    EarliestError unexpected;
+    auto safe_step = [&](unsigned lane) noexcept {
+        try {
+            fn(lane);
+        } catch (const Error& err) {
+            unexpected.record(lane, err.status, err.what());
+        } catch (const std::bad_alloc&) {
+            unexpected.record(lane, SM_EOOM, "native allocation failed");
+        } catch (const std::exception& err) {
+            unexpected.record(lane, SM_EBACKEND, err.what());
+        } catch (...) {
+            unexpected.record(lane, SM_EBACKEND, "unknown native exception");
+        }
+    };
+#ifdef __APPLE__
+    using Step = decltype(safe_step);
+    const LanePool::Step step = [](void* ctx, size_t i) noexcept { (*static_cast<Step*>(ctx))(static_cast<unsigned>(i)); };
+    if (!LanePool::run_all(lanes, hardware_lanes() - 1, all_hardware_lanes() - 1, &safe_step, step))
         dispatch_apply_f(lanes, static_cast<dispatch_queue_t>(nullptr), &safe_step, step);
 #else
     std::array<std::jthread, max_lanes - 1> threads;
