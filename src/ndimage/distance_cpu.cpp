@@ -89,7 +89,7 @@ public:
         : mask_(mask), out_(out), height_(height), width_(width), blocks_((width + 63) / 64), wide_(blocks_ * 64),
           lanes_(lanes), stream_(uint64_t(height) * width * sizeof(double) >= stream_threshold_bytes),
           strips_(parallel::cut_strips(height, lanes, width >= 1024 ? 32 : 64, 16)),
-          count_(uint32_t(strips_.size() - 1)), done_(count_) {
+          count_(uint32_t(strips_.size() - 1)), done_(count_), kind_(count_) {
         for (uint32_t strip = 0; strip < count_; ++strip)
             tallest_ = std::max(tallest_, strips_[strip + 1] - strips_[strip]);
     }
@@ -113,11 +113,17 @@ public:
             team.wait(0, count_);
             team.work_and_wait(lane, 1, count_, [&](uint32_t strip) { find_zeros(strip); });
             team.work_and_wait(lane, 2, groups, [&](uint32_t group) {
-                if (link_strips(group * columns, std::min(wide_, (group + 1) * columns)))
+                if (link_strips_reg(group * columns, std::min(wide_, (group + 1) * columns)))
                     any_zero.store(true, std::memory_order_relaxed);
             });
+            const bool use_stream = stream_ && (reinterpret_cast<uintptr_t>(out_) & 15u) == 0 && (width_ & 1u) == 0;
             team.work(lane, 3, count_, [&](uint32_t strip) {
                 if (done_[strip]) return;
+                if (kind_[strip] == 2) {
+                    const uint32_t begin = strips_[strip], rows = strips_[strip + 1] - begin;
+                    write_strip_zeros(begin, rows, use_stream);
+                    return;
+                }
                 if (any_zero.load(std::memory_order_relaxed)) solve<true>(strip, work, hard);
                 else measure_from_corner(strip);
             });
@@ -270,103 +276,313 @@ private:
         return false;
     }
 
-    // For every column of a strip: its first row with a zero (or 255), and the row after the last one (or 0).
-    void find_zeros(uint32_t strip) const {
-        uint8_t* const first = first_zero_ + uint64_t(strip) * wide_;
-        uint8_t* const after = after_last_zero_ + uint64_t(strip) * wide_;
-        const uint32_t begin = strips_[strip], rows = strips_[strip + 1] - begin;
-        if (done_[strip] && strip_all_zero(begin, rows)) {
-            std::memset(first, 0, width_);
-            std::memset(after, uint8_t(rows), width_);
-            if (wide_ > width_) {
-                std::memset(first + width_, 255, wide_ - width_);
-                std::memset(after + width_, 0, wide_ - width_);
+    void write_strip_zeros(uint32_t begin, uint32_t rows, bool use_stream) const noexcept {
+        double* const base = out_ + uint64_t(begin) * width_;
+        const uint64_t total = uint64_t(rows) * width_;
+        if (use_stream) {
+            const float64x2_t z = vdupq_n_f64(0.0);
+            uint64_t i = 0;
+            for (; i + 8 <= total; i += 8) {
+                store_f64_pair<true>(base + i, z, z);
+                store_f64_pair<true>(base + i + 4, z, z);
             }
+            for (; i + 4 <= total; i += 4) store_f64_pair<true>(base + i, z, z);
+            for (; i < total; ++i) base[i] = 0.0;
+        } else {
+            std::memset(base, 0, total * sizeof(double));
+        }
+    }
+
+    // For every column of a strip: its first row with a zero (or 255), and the row after the last one (or 0).
+    // Classifies uniform strips (all-zero: kind_=2, all-foreground: kind_=3, identical mixed rows: kind_=1)
+    // via read-only 64-byte SIMD scans so find_zeros avoids writing first/after and link_strips_reg avoids
+    // dirty cross-core snoops completely.
+    void find_zeros(uint32_t strip) {
+        if (kind_[strip] == 2) return; // already proven all-zero in pass 0
+        const uint32_t begin = strips_[strip], rows = strips_[strip + 1] - begin;
+        if (!rows) {
+            kind_[strip] = 3; // empty strip: no zeros, rows=0 identity in link_strips_reg
             return;
         }
-        std::memset(first, 255, wide_);
-        std::memset(after, 0, wide_);
-        uint32_t seen = 0;
-        for (bool all = false; seen < rows && !all; ++seen) { // down, until all columns had one
-            const uint8x16_t row = vdupq_n_u8(uint8_t(seen)), next = vdupq_n_u8(uint8_t(seen + 1));
-            uint8x16_t most = vdupq_n_u8(0);
-            const uint8_t* const src = mask_ + uint64_t(begin + seen) * width_;
+        uint8_t* const first = first_zero_ + uint64_t(strip) * wide_;
+        uint8_t* const after = after_last_zero_ + uint64_t(strip) * wide_;
+        const uint8_t* const ref = mask_ + uint64_t(begin) * width_;
+        uint32_t same_rows = 1;
+        for (; same_rows < rows; ++same_rows) {
+            const uint8_t* const cur = mask_ + uint64_t(begin + same_rows) * width_;
             uint32_t x = 0;
-            for (; x + 16 <= width_; x += 16) {
-                const uint8x16_t pixels = vld1q_u8(src + x);
-                const uint8x16_t fg = vtstq_u8(pixels, pixels);
-                const uint8x16_t least = vminq_u8(vld1q_u8(first + x), vorrq_u8(row, fg));
-                vst1q_u8(first + x, least);
-                vst1q_u8(after + x, vbslq_u8(fg, vld1q_u8(after + x), next));
-                most = vmaxq_u8(most, least);
+            bool eq = true;
+            for (; x + 64 <= width_; x += 64) {
+                const uint8x16_t d0 = veorq_u8(vtstq_u8(vld1q_u8(ref + x), vld1q_u8(ref + x)),
+                                               vtstq_u8(vld1q_u8(cur + x), vld1q_u8(cur + x)));
+                const uint8x16_t d1 = veorq_u8(vtstq_u8(vld1q_u8(ref + x + 16), vld1q_u8(ref + x + 16)),
+                                               vtstq_u8(vld1q_u8(cur + x + 16), vld1q_u8(cur + x + 16)));
+                const uint8x16_t d2 = veorq_u8(vtstq_u8(vld1q_u8(ref + x + 32), vld1q_u8(ref + x + 32)),
+                                               vtstq_u8(vld1q_u8(cur + x + 32), vld1q_u8(cur + x + 32)));
+                const uint8x16_t d3 = veorq_u8(vtstq_u8(vld1q_u8(ref + x + 48), vld1q_u8(ref + x + 48)),
+                                               vtstq_u8(vld1q_u8(cur + x + 48), vld1q_u8(cur + x + 48)));
+                if (vmaxvq_u8(vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3)))) {
+                    eq = false;
+                    break;
+                }
             }
-            if (x < width_) {
-                uint8_t tail[16];
-                std::memset(tail, 1, sizeof tail);
-                std::memcpy(tail, src + x, width_ - x);
-                const uint8x16_t fg = vtstq_u8(vld1q_u8(tail), vld1q_u8(tail));
-                const uint8x16_t least = vminq_u8(vld1q_u8(first + x), vorrq_u8(row, fg));
-                vst1q_u8(first + x, least);
-                vst1q_u8(after + x, vbslq_u8(fg, vld1q_u8(after + x), next));
-                most = vmaxq_u8(most, least);
+            if (eq) {
+                for (; x < width_; ++x) {
+                    if ((ref[x] != 0) != (cur[x] != 0)) {
+                        eq = false;
+                        break;
+                    }
+                }
             }
-            all = vmaxvq_u8(most) != 255;
+            if (!eq) break;
+        }
+        const uint8x16_t vsame = vdupq_n_u8(uint8_t(same_rows)), none = vdupq_n_u8(255), zero_v = vdupq_n_u8(0);
+        uint8x16_t most0 = zero_v, least0 = none;
+        uint32_t x = 0;
+        for (; x + 16 <= width_; x += 16) {
+            const uint8x16_t fg = vtstq_u8(vld1q_u8(ref + x), vld1q_u8(ref + x));
+            most0 = vmaxq_u8(most0, fg);
+            least0 = vminq_u8(least0, fg);
+        }
+        for (; x < width_; ++x) {
+            if (ref[x]) most0 = none;
+            else least0 = zero_v;
+        }
+        const bool ref_all_zero = vmaxvq_u8(most0) == 0;
+        const bool ref_all_fg = vminvq_u8(least0) == 255;
+        if (same_rows == rows) {
+            if (ref_all_zero) {
+                kind_[strip] = 2;
+                return;
+            }
+            if (ref_all_fg) {
+                kind_[strip] = 3;
+                return;
+            }
+            kind_[strip] = 1;
+            return;
+        }
+        x = 0;
+        for (; x + 16 <= width_; x += 16) {
+            const uint8x16_t fg = vtstq_u8(vld1q_u8(ref + x), vld1q_u8(ref + x));
+            vst1q_u8(first + x, fg);
+            vst1q_u8(after + x, vbicq_u8(vsame, fg));
+        }
+        if (x < width_) {
+            uint8_t tail[16];
+            std::memset(tail, 1, sizeof tail);
+            std::memcpy(tail, ref + x, width_ - x);
+            const uint8x16_t fg = vtstq_u8(vld1q_u8(tail), vld1q_u8(tail));
+            vst1q_u8(first + x, fg);
+            vst1q_u8(after + x, vbicq_u8(vsame, fg));
+        }
+        for (x = (width_ + 15) & ~15u; x < wide_; x += 16) {
+            vst1q_u8(first + x, none);
+            vst1q_u8(after + x, zero_v);
+        }
+        uint32_t seen = same_rows;
+        if (!ref_all_zero) {
+            for (bool all = false; seen < rows && !all; ++seen) { // down, until all columns had one
+                const uint8x16_t row = vdupq_n_u8(uint8_t(seen)), next = vdupq_n_u8(uint8_t(seen + 1));
+                uint8x16_t most = zero_v;
+                const uint8_t* const src = mask_ + uint64_t(begin + seen) * width_;
+                uint32_t cx = 0;
+                for (; cx + 16 <= width_; cx += 16) {
+                    const uint8x16_t pixels = vld1q_u8(src + cx);
+                    const uint8x16_t fg = vtstq_u8(pixels, pixels);
+                    const uint8x16_t least = vminq_u8(vld1q_u8(first + cx), vorrq_u8(row, fg));
+                    vst1q_u8(first + cx, least);
+                    vst1q_u8(after + cx, vbslq_u8(fg, vld1q_u8(after + cx), next));
+                    most = vmaxq_u8(most, least);
+                }
+                if (cx < width_) {
+                    uint8_t tail[16];
+                    std::memset(tail, 1, sizeof tail);
+                    std::memcpy(tail, src + cx, width_ - cx);
+                    const uint8x16_t fg = vtstq_u8(vld1q_u8(tail), vld1q_u8(tail));
+                    const uint8x16_t least = vminq_u8(vld1q_u8(first + cx), vorrq_u8(row, fg));
+                    vst1q_u8(first + cx, least);
+                    vst1q_u8(after + cx, vbslq_u8(fg, vld1q_u8(after + cx), next));
+                    most = vmaxq_u8(most, least);
+                }
+                all = vmaxvq_u8(most) != 255;
+            }
         }
         const uint8x16_t half = vdupq_n_u8(uint8_t(seen));
         for (uint32_t next = rows; next > seen; --next) { // up, until all columns had one again
-            uint8x16_t all = vdupq_n_u8(255);
+            uint8x16_t all = none;
             const uint8_t* const src = mask_ + uint64_t(begin + next - 1) * width_;
-            uint32_t x = 0;
-            for (; x + 16 <= width_; x += 16) {
-                const uint8x16_t pixels = vld1q_u8(src + x);
+            uint32_t cx = 0;
+            for (; cx + 16 <= width_; cx += 16) {
+                const uint8x16_t pixels = vld1q_u8(src + cx);
                 const uint8x16_t fg = vtstq_u8(pixels, pixels);
-                const uint8x16_t most = vmaxq_u8(vld1q_u8(after + x), vbicq_u8(vdupq_n_u8(uint8_t(next)), fg));
-                vst1q_u8(after + x, most);
+                const uint8x16_t most = vmaxq_u8(vld1q_u8(after + cx), vbicq_u8(vdupq_n_u8(uint8_t(next)), fg));
+                vst1q_u8(after + cx, most);
                 all = vandq_u8(all, vcgtq_u8(most, half));
             }
-            if (x < width_) {
+            if (cx < width_) {
                 uint8_t tail[16];
                 std::memset(tail, 1, sizeof tail);
-                std::memcpy(tail, src + x, width_ - x);
+                std::memcpy(tail, src + cx, width_ - cx);
                 const uint8x16_t fg = vtstq_u8(vld1q_u8(tail), vld1q_u8(tail));
-                const uint8x16_t most = vmaxq_u8(vld1q_u8(after + x), vbicq_u8(vdupq_n_u8(uint8_t(next)), fg));
-                vst1q_u8(after + x, most);
+                const uint8x16_t most = vmaxq_u8(vld1q_u8(after + cx), vbicq_u8(vdupq_n_u8(uint8_t(next)), fg));
+                vst1q_u8(after + cx, most);
                 all = vandq_u8(all, vcgtq_u8(most, half));
             }
             if (vminvq_u8(all)) return;
         }
     }
 
-    // For columns [begin, end), whole vectors: how far the nearest zeros outside every strip are, up from its first row and
-    // down from its last one, or 65535. Returns whether these columns hold any zero.
-    bool link_strips(uint32_t begin, uint32_t end) const {
+    // Register-resident strip linking in 64-column chunks (8 NEON uint16x8_t registers).
+    // Eliminates up_/down_ reloads across strips and reads uniform strips directly from read-only mask_.
+    bool link_strips_reg(uint32_t begin, uint32_t end) const {
         const uint16x8_t none = vdupq_n_u16(65535), one = vdupq_n_u16(1), missing = vdupq_n_u16(255);
         uint8x16_t least = vdupq_n_u8(255);
+        bool saw_zero = false;
         const auto at = [&](auto* array, uint32_t strip) { return array + uint64_t(strip) * wide_; };
-        for (uint32_t x = begin; x < end; x += 8) {
-            vst1q_u16(up_ + x, none);
-            vst1q_u16(at(down_, count_ - 1) + x, none);
-        }
-        for (uint32_t strip = 0; strip + 1 < count_; ++strip) {
-            const uint16x8_t rows = vdupq_n_u16(uint16_t(strips_[strip + 1] - strips_[strip]));
-            for (uint32_t x = begin; x < end; x += 8) {
-                const uint16x8_t after = vmovl_u8(vld1_u8(at(after_last_zero_, strip) + x));
-                const uint16x8_t further = vqaddq_u16(vld1q_u16(at(up_, strip) + x), rows);
-                const uint16x8_t here = vaddq_u16(vsubq_u16(rows, after), one);
-                vst1q_u16(at(up_, strip + 1) + x, vbslq_u16(vceqzq_u16(after), further, here));
+        for (uint32_t bx = begin; bx < end; bx += 64) {
+            const bool tail_chunk = bx + 64 > width_;
+            uint16x8_t u0 = none, u1 = none, u2 = none, u3 = none, u4 = none, u5 = none, u6 = none, u7 = none;
+            for (uint32_t s = 0; s < count_; ++s) {
+                const uint8_t k = kind_[s];
+                if (k != 2 && !done_[s]) {
+                    uint16_t* const up = at(up_, s) + bx;
+                    vst1q_u16(up + 0, u0); vst1q_u16(up + 8, u1);
+                    vst1q_u16(up + 16, u2); vst1q_u16(up + 24, u3);
+                    vst1q_u16(up + 32, u4); vst1q_u16(up + 40, u5);
+                    vst1q_u16(up + 48, u6); vst1q_u16(up + 56, u7);
+                }
+                if (s + 1 == count_) break;
+                const uint16x8_t rows = vdupq_n_u16(uint16_t(strips_[s + 1] - strips_[s]));
+                if (k == 2) {
+                    if (!tail_chunk) {
+                        u0 = u1 = u2 = u3 = u4 = u5 = u6 = u7 = one;
+                    } else {
+                        alignas(16) uint16_t tmp[64];
+                        vst1q_u16(tmp + 0, vqaddq_u16(u0, rows)); vst1q_u16(tmp + 8, vqaddq_u16(u1, rows));
+                        vst1q_u16(tmp + 16, vqaddq_u16(u2, rows)); vst1q_u16(tmp + 24, vqaddq_u16(u3, rows));
+                        vst1q_u16(tmp + 32, vqaddq_u16(u4, rows)); vst1q_u16(tmp + 40, vqaddq_u16(u5, rows));
+                        vst1q_u16(tmp + 48, vqaddq_u16(u6, rows)); vst1q_u16(tmp + 56, vqaddq_u16(u7, rows));
+                        const uint32_t valid = width_ > bx ? std::min(64u, width_ - bx) : 0u;
+                        for (uint32_t i = 0; i < valid; ++i) tmp[i] = 1;
+                        u0 = vld1q_u16(tmp + 0); u1 = vld1q_u16(tmp + 8);
+                        u2 = vld1q_u16(tmp + 16); u3 = vld1q_u16(tmp + 24);
+                        u4 = vld1q_u16(tmp + 32); u5 = vld1q_u16(tmp + 40);
+                        u6 = vld1q_u16(tmp + 48); u7 = vld1q_u16(tmp + 56);
+                    }
+                } else if (k == 3) {
+                    u0 = vqaddq_u16(u0, rows); u1 = vqaddq_u16(u1, rows);
+                    u2 = vqaddq_u16(u2, rows); u3 = vqaddq_u16(u3, rows);
+                    u4 = vqaddq_u16(u4, rows); u5 = vqaddq_u16(u5, rows);
+                    u6 = vqaddq_u16(u6, rows); u7 = vqaddq_u16(u7, rows);
+                } else if (k == 1) {
+                    alignas(16) uint8_t buf[64];
+                    const uint8_t* rp = mask_ + uint64_t(strips_[s]) * width_ + bx;
+                    if (tail_chunk) {
+                        std::memset(buf, 1, 64);
+                        if (width_ > bx) std::memcpy(buf, rp, std::min(64u, width_ - bx));
+                        rp = buf;
+                    }
+                    auto step_u1 = [&](uint16x8_t& u, int16x8_t zmask) __attribute__((always_inline)) {
+                        u = vbslq_u16(vreinterpretq_u16_s16(zmask), one, vqaddq_u16(u, rows));
+                    };
+                    const int8x16_t z01 = vreinterpretq_s8_u8(vceqzq_u8(vld1q_u8(rp + 0)));
+                    const int8x16_t z23 = vreinterpretq_s8_u8(vceqzq_u8(vld1q_u8(rp + 16)));
+                    const int8x16_t z45 = vreinterpretq_s8_u8(vceqzq_u8(vld1q_u8(rp + 32)));
+                    const int8x16_t z67 = vreinterpretq_s8_u8(vceqzq_u8(vld1q_u8(rp + 48)));
+                    step_u1(u0, vmovl_s8(vget_low_s8(z01))); step_u1(u1, vmovl_high_s8(z01));
+                    step_u1(u2, vmovl_s8(vget_low_s8(z23))); step_u1(u3, vmovl_high_s8(z23));
+                    step_u1(u4, vmovl_s8(vget_low_s8(z45))); step_u1(u5, vmovl_high_s8(z45));
+                    step_u1(u6, vmovl_s8(vget_low_s8(z67))); step_u1(u7, vmovl_high_s8(z67));
+                } else {
+                    const uint8_t* const ap = at(after_last_zero_, s) + bx;
+                    auto step_u = [&](uint16x8_t& u, uint16x8_t a) __attribute__((always_inline)) {
+                        u = vbslq_u16(vceqzq_u16(a), vqaddq_u16(u, rows), vaddq_u16(vsubq_u16(rows, a), one));
+                    };
+                    const uint8x16_t a01 = vld1q_u8(ap + 0), a23 = vld1q_u8(ap + 16);
+                    const uint8x16_t a45 = vld1q_u8(ap + 32), a67 = vld1q_u8(ap + 48);
+                    step_u(u0, vmovl_u8(vget_low_u8(a01))); step_u(u1, vmovl_high_u8(a01));
+                    step_u(u2, vmovl_u8(vget_low_u8(a23))); step_u(u3, vmovl_high_u8(a23));
+                    step_u(u4, vmovl_u8(vget_low_u8(a45))); step_u(u5, vmovl_high_u8(a45));
+                    step_u(u6, vmovl_u8(vget_low_u8(a67))); step_u(u7, vmovl_high_u8(a67));
+                }
+            }
+            uint16x8_t d0 = none, d1 = none, d2 = none, d3 = none, d4 = none, d5 = none, d6 = none, d7 = none;
+            for (uint32_t s = count_; s-- > 0;) {
+                const uint8_t k = kind_[s];
+                if (k != 2 && !done_[s]) {
+                    uint16_t* const dn = at(down_, s) + bx;
+                    vst1q_u16(dn + 0, d0); vst1q_u16(dn + 8, d1);
+                    vst1q_u16(dn + 16, d2); vst1q_u16(dn + 24, d3);
+                    vst1q_u16(dn + 32, d4); vst1q_u16(dn + 40, d5);
+                    vst1q_u16(dn + 48, d6); vst1q_u16(dn + 56, d7);
+                }
+                if (k == 2) {
+                    saw_zero = true;
+                    if (!s) break;
+                    const uint16x8_t rows = vdupq_n_u16(uint16_t(strips_[s + 1] - strips_[s]));
+                    if (!tail_chunk) {
+                        d0 = d1 = d2 = d3 = d4 = d5 = d6 = d7 = one;
+                    } else {
+                        alignas(16) uint16_t tmp[64];
+                        vst1q_u16(tmp + 0, vqaddq_u16(d0, rows)); vst1q_u16(tmp + 8, vqaddq_u16(d1, rows));
+                        vst1q_u16(tmp + 16, vqaddq_u16(d2, rows)); vst1q_u16(tmp + 24, vqaddq_u16(d3, rows));
+                        vst1q_u16(tmp + 32, vqaddq_u16(d4, rows)); vst1q_u16(tmp + 40, vqaddq_u16(d5, rows));
+                        vst1q_u16(tmp + 48, vqaddq_u16(d6, rows)); vst1q_u16(tmp + 56, vqaddq_u16(d7, rows));
+                        const uint32_t valid = width_ > bx ? std::min(64u, width_ - bx) : 0u;
+                        for (uint32_t i = 0; i < valid; ++i) tmp[i] = 1;
+                        d0 = vld1q_u16(tmp + 0); d1 = vld1q_u16(tmp + 8);
+                        d2 = vld1q_u16(tmp + 16); d3 = vld1q_u16(tmp + 24);
+                        d4 = vld1q_u16(tmp + 32); d5 = vld1q_u16(tmp + 40);
+                        d6 = vld1q_u16(tmp + 48); d7 = vld1q_u16(tmp + 56);
+                    }
+                } else if (k == 3) {
+                    if (!s) break;
+                    const uint16x8_t rows = vdupq_n_u16(uint16_t(strips_[s + 1] - strips_[s]));
+                    d0 = vqaddq_u16(d0, rows); d1 = vqaddq_u16(d1, rows);
+                    d2 = vqaddq_u16(d2, rows); d3 = vqaddq_u16(d3, rows);
+                    d4 = vqaddq_u16(d4, rows); d5 = vqaddq_u16(d5, rows);
+                    d6 = vqaddq_u16(d6, rows); d7 = vqaddq_u16(d7, rows);
+                } else if (k == 1) {
+                    saw_zero = true;
+                    if (!s) break;
+                    const uint16x8_t rows = vdupq_n_u16(uint16_t(strips_[s + 1] - strips_[s]));
+                    alignas(16) uint8_t buf[64];
+                    const uint8_t* rp = mask_ + uint64_t(strips_[s]) * width_ + bx;
+                    if (tail_chunk) {
+                        std::memset(buf, 1, 64);
+                        if (width_ > bx) std::memcpy(buf, rp, std::min(64u, width_ - bx));
+                        rp = buf;
+                    }
+                    auto step_d1 = [&](uint16x8_t& d, int16x8_t zmask) __attribute__((always_inline)) {
+                        d = vbslq_u16(vreinterpretq_u16_s16(zmask), one, vqaddq_u16(d, rows));
+                    };
+                    const int8x16_t z01 = vreinterpretq_s8_u8(vceqzq_u8(vld1q_u8(rp + 0)));
+                    const int8x16_t z23 = vreinterpretq_s8_u8(vceqzq_u8(vld1q_u8(rp + 16)));
+                    const int8x16_t z45 = vreinterpretq_s8_u8(vceqzq_u8(vld1q_u8(rp + 32)));
+                    const int8x16_t z67 = vreinterpretq_s8_u8(vceqzq_u8(vld1q_u8(rp + 48)));
+                    step_d1(d0, vmovl_s8(vget_low_s8(z01))); step_d1(d1, vmovl_high_s8(z01));
+                    step_d1(d2, vmovl_s8(vget_low_s8(z23))); step_d1(d3, vmovl_high_s8(z23));
+                    step_d1(d4, vmovl_s8(vget_low_s8(z45))); step_d1(d5, vmovl_high_s8(z45));
+                    step_d1(d6, vmovl_s8(vget_low_s8(z67))); step_d1(d7, vmovl_high_s8(z67));
+                } else {
+                    const uint8_t* const fp = at(first_zero_, s) + bx;
+                    const uint8x16_t f01 = vld1q_u8(fp + 0), f23 = vld1q_u8(fp + 16);
+                    const uint8x16_t f45 = vld1q_u8(fp + 32), f67 = vld1q_u8(fp + 48);
+                    least = vminq_u8(least, vminq_u8(vminq_u8(f01, f23), vminq_u8(f45, f67)));
+                    if (!s) break;
+                    const uint16x8_t rows = vdupq_n_u16(uint16_t(strips_[s + 1] - strips_[s]));
+                    auto step_d = [&](uint16x8_t& d, uint16x8_t f) __attribute__((always_inline)) {
+                        d = vbslq_u16(vceqq_u16(f, missing), vqaddq_u16(d, rows), vaddq_u16(f, one));
+                    };
+                    step_d(d0, vmovl_u8(vget_low_u8(f01))); step_d(d1, vmovl_high_u8(f01));
+                    step_d(d2, vmovl_u8(vget_low_u8(f23))); step_d(d3, vmovl_high_u8(f23));
+                    step_d(d4, vmovl_u8(vget_low_u8(f45))); step_d(d5, vmovl_high_u8(f45));
+                    step_d(d6, vmovl_u8(vget_low_u8(f67))); step_d(d7, vmovl_high_u8(f67));
+                }
             }
         }
-        for (uint32_t strip = count_; strip-- > 0;) {
-            const uint16x8_t rows = vdupq_n_u16(uint16_t(strips_[strip + 1] - strips_[strip]));
-            for (uint32_t x = begin; x < end; x += 16) least = vminq_u8(least, vld1q_u8(at(first_zero_, strip) + x));
-            if (!strip) break;
-            for (uint32_t x = begin; x < end; x += 8) {
-                const uint16x8_t first = vmovl_u8(vld1_u8(at(first_zero_, strip) + x));
-                const uint16x8_t further = vqaddq_u16(vld1q_u16(at(down_, strip) + x), rows);
-                vst1q_u16(at(down_, strip - 1) + x, vbslq_u16(vceqq_u16(first, missing), further, vaddq_u16(first, one)));
-            }
-        }
-        return vminvq_u8(least) != 255;
+        return saw_zero || vminvq_u8(least) != 255;
     }
 
     template <bool Stream>
@@ -636,7 +852,7 @@ private:
     template <bool Stream>
     bool solve_identical_strip(uint32_t strip) const noexcept {
         const uint32_t begin = strips_[strip], rows = strips_[strip + 1] - begin;
-        if (!strip_rows_identical(begin, rows)) return false;
+        if (kind_[strip] != 1 && !strip_rows_identical(begin, rows)) return false;
         const uint8_t* const ref = mask_ + uint64_t(begin) * width_;
         const uint16_t* const up = up_ + uint64_t(strip) * wide_;
         const uint16_t* const down = down_ + uint64_t(strip) * wide_;
@@ -744,26 +960,33 @@ private:
 
     // Solves the rows of a strip.
     template <bool Linked>
-    bool solve(uint32_t strip, Lane& lane, const std::atomic<bool>& hard) const {
+    bool solve(uint32_t strip, Lane& lane, const std::atomic<bool>& hard) {
         const uint32_t begin = strips_[strip], rows = strips_[strip + 1] - begin;
         if (!rows) return true;
         const bool use_stream = stream_ && (reinterpret_cast<uintptr_t>(out_) & 15u) == 0 && (width_ & 1u) == 0;
         // Fast whole-strip background zero exit (skips look_outside + below + cost on all-zero strips!).
         if (strip_all_zero(begin, rows)) {
-            double* const base = out_ + uint64_t(begin) * width_;
-            const uint64_t total = uint64_t(rows) * width_;
-            if (use_stream) {
-                const float64x2_t z = vdupq_n_f64(0.0);
-                uint64_t i = 0;
-                for (; i + 8 <= total; i += 8) {
-                    store_f64_pair<true>(base + i, z, z);
-                    store_f64_pair<true>(base + i + 4, z, z);
+            if constexpr (!Linked) {
+                kind_[strip] = 2;
+                if (hard.load(std::memory_order_relaxed)) return false;
+                if (use_stream) {
+                    double* const base = out_ + uint64_t(begin) * width_;
+                    const float64x2_t z = vdupq_n_f64(0.0);
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        if ((r & 3u) == 0 && hard.load(std::memory_order_relaxed)) return false;
+                        double* const dst = base + uint64_t(r) * width_;
+                        uint32_t i = 0;
+                        for (; i + 8 <= width_; i += 8) {
+                            store_f64_pair<true>(dst + i, z, z);
+                            store_f64_pair<true>(dst + i + 4, z, z);
+                        }
+                        for (; i + 4 <= width_; i += 4) store_f64_pair<true>(dst + i, z, z);
+                        for (; i < width_; ++i) dst[i] = 0.0;
+                    }
+                    return true;
                 }
-                for (; i + 4 <= total; i += 4) store_f64_pair<true>(base + i, z, z);
-                for (; i < total; ++i) base[i] = 0.0;
-            } else {
-                std::memset(base, 0, total * sizeof(double));
             }
+            write_strip_zeros(begin, rows, use_stream);
             return true;
         }
         if constexpr (Linked) {
@@ -1185,7 +1408,7 @@ private:
     bool stream_ = false;
     std::vector<uint32_t> strips_;            // first row of each strip, then height_
     uint32_t count_, tallest_ = 0;            // strips; rows of the tallest one
-    std::vector<uint8_t> done_;               // strips solved in the first attempt
+    std::vector<uint8_t> done_, kind_;        // solved in pass 0; strip kind (0=general, 1=identical, 2=all_zero, 3=all_fg)
     // Per strip and column, see find_zeros() and link_strips().
     uint8_t *first_zero_ = nullptr, *after_last_zero_ = nullptr;
     uint16_t *up_ = nullptr, *down_ = nullptr;

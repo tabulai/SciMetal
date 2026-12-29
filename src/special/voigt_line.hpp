@@ -49,6 +49,7 @@ private:
     double inv_scale_ = 0;
     alignas(64) float table_[max_centres * split][4];      // cubic in t about each interval's centre
     alignas(64) float fast_table_[max_centres * split][4]; // cubic in u = |x| - x_mid for zero-cancel eval
+    alignas(64) float x_mid_[max_centres * split];         // precomputed float(x_exact) for each interval
 };
 
 class VoigtLineExact {

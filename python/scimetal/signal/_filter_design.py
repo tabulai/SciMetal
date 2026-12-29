@@ -306,6 +306,12 @@ class _SosScratch(threading.local):
         self.info = _native.RouteInfo(struct_size=_SOS_INFO_SIZE, abi_version=_native.SM_ARRAY_ABI_VERSION)
         self.w = _native.ArrayResult()
         self.h = _native.ArrayResult()
+        self.arr_ref = ctypes.byref(self.arr)
+        self.grid_ref = ctypes.byref(self.grid)
+        self.opts_ref = ctypes.byref(self.opts)
+        self.w_ref = ctypes.byref(self.w)
+        self.h_ref = ctypes.byref(self.h)
+        self.info_ref = ctypes.byref(self.info)
 
 
 _sos_scratch = _SosScratch()
@@ -324,16 +330,18 @@ def _sos_sweep_fast(sos, points, values, step, fs, execution=None):
     flags = sos.flags
     if flags.c_contiguous and flags.aligned:
         arr = sc.arr
-        arr.data = sos.__array_interface__["data"][0]
+        arr.data = sos.ctypes.data
         arr.dtype = _SOS_F32_CODE if sos.dtype == _F32_DTYPE else _SOS_F64_CODE
         arr.shape[0] = sos.shape[0]
         arr.shape[1] = 6
+        arr_ref = sc.arr_ref
         held = sos
     else:
         arr, held = _native.as_native(sos)
+        arr_ref = ctypes.byref(arr)
     grid = sc.grid
     grid.points = points
-    grid.values = None if values is None else values.__array_interface__["data"][0]
+    grid.values = None if values is None else values.ctypes.data
     grid.step = step
     grid.sample_rate = fs
     opts = sc.opts
@@ -347,8 +355,7 @@ def _sos_sweep_fast(sos, points, values, step, fs, execution=None):
     w, h = sc.w, sc.h
     w.buffer = None
     h.buffer = None
-    status = entry(_native.context(), ctypes.byref(arr), ctypes.byref(grid), ctypes.byref(opts),
-                   ctypes.byref(w), ctypes.byref(h), ctypes.byref(info))
+    status = entry(_native.context(), arr_ref, sc.grid_ref, sc.opts_ref, sc.w_ref, sc.h_ref, sc.info_ref)
     if status != _native.SM_OK:
         try:
             _native.check(status)

@@ -42,7 +42,7 @@ _TLS = threading.local()
 
 class _CallScratch:
     __slots__ = ("d0", "d1", "d2", "f1", "f2", "g1", "g2", "r0", "r1", "r2", "info", "info_ref",
-                 "opts", "opts_ref", "f1_addr", "f2_addr", "g1_addr", "g2_addr")
+                 "opts", "opts_ref", "res", "res_ref", "f1_addr", "f2_addr", "g1_addr", "g2_addr")
 
     def __init__(self):
         asz, abi, Array = _native._ARRAY_SIZE, _native.SM_ARRAY_ABI_VERSION, _native.Array
@@ -58,6 +58,8 @@ class _CallScratch:
         self.info_ref = ctypes.byref(self.info)
         self.opts = _native.route_options()
         self.opts_ref = ctypes.byref(self.opts)
+        self.res = _native.ArrayResult()
+        self.res_ref = ctypes.byref(self.res)
 
 
 def _scratch():
@@ -139,12 +141,13 @@ def _call(entry, args, dtype, middle):
             d2.data = s.g2_addr
         d1.dtype = code
         d2.dtype = code
-        res = _native.ArrayResult()
+        res = s.res
+        res.buffer = None
         info = s.info
         info.engine = 0
         info.compute_dtype = 0
         try:
-            _native.check(entry(_native.context(), s.r0, s.r1, s.r2, middle, ctypes.byref(res), s.info_ref))
+            _native.check(entry(_native.context(), s.r0, s.r1, s.r2, middle, s.res_ref, s.info_ref))
         except MemoryError:
             raise NotAccelerated("the Voigt buffers exceed the memory budget") from None
         return _native.to_numpy(res), info
@@ -178,12 +181,13 @@ def _call_f64_exact(entry, args, kernel, erfcx_fn):
         d2.data = s.g2_addr
         d1.dtype = 2
         d2.dtype = 2
-        res = _native.ArrayResult()
+        res = s.res
+        res.buffer = None
         info = s.info
         info.engine = 0
         info.compute_dtype = 0
         try:
-            _native.check(entry(_native.context(), s.r0, s.r1, s.r2, kernel, erfcx_fn, ctypes.byref(res), s.info_ref))
+            _native.check(entry(_native.context(), s.r0, s.r1, s.r2, kernel, erfcx_fn, s.res_ref, s.info_ref))
         except MemoryError:
             raise NotAccelerated("the Voigt buffers exceed the memory budget") from None
         return _native.to_numpy(res), info

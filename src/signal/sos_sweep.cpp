@@ -94,8 +94,8 @@ struct Complex {
 
 // Vectorized bit-exact exp(-i * radians) for float32 using double-precision
 // Cody-Waite reduction + degree-13/12 Taylor polynomials on [-pi/4, pi/4].
-// Processes 2 points per iteration (1 float64x2_t) for zero NEON spills;
-// max Taylor error <= 4e-13 with margin 1e-11 gives <0.03% boundary fallbacks.
+// Evaluates 4 points per iteration (2 float64x2_t -> 16-byte vst1q_f32 stores)
+// for high FMA ILP; max Taylor error <= 4e-13 with margin 1e-11 gives <0.03% fallbacks.
 [[gnu::noinline]] bool phases_f32_fast(const float* radians, uint32_t n, float* re_out, float* im_out,
                                        bool& nonzero_im) {
     alignas(64) static constexpr double sc[12] = {
@@ -117,13 +117,13 @@ struct Complex {
     const float64x2_t sc4 = vld1q_f64(sc + 6), sc5 = vld1q_f64(sc + 8), sc6 = vld1q_f64(sc + 10);
 
     bool all_finite = true;
-    float32x2_t min_abs_im = vdup_n_f32(1.0f);
-    uint32x2_t any_bad = vdup_n_u32(0);
+    float32x4_t min_abs_im = vdupq_n_f32(1.0f);
+    uint32x4_t any_bad = vdupq_n_u32(0);
     alignas(64) uint32_t bad_flags[block];
 
-    uint32_t i = 0;
-    for (; i + 2 <= n; i += 2) {
-        const float64x2_t x = vcvt_f64_f32(vneg_f32(vld1_f32(radians + i)));
+    const auto eval2 = [&](float32x2_t rad2, float32x2_t& c_out, float32x2_t& s_out,
+                           uint32x2_t& bad_out) __attribute__((always_inline)) {
+        const float64x2_t x = vcvt_f64_f32(vneg_f32(rad2));
         const float64x2_t ax = vabsq_f64(x);
         const uint64x2_t in_range = vandq_u64(vcgtq_f64(ax, zero_d), vcleq_f64(ax, max_arg));
         const float64x2_t xs = vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(x), in_range));
@@ -148,16 +148,29 @@ struct Complex {
         const float64x2_t es = vfmaq_f64(abs_eps, vabsq_f64(sv), rel_eps);
         const float32x2_t clo = vcvt_f32_f64(vsubq_f64(cv, ec)), chi = vcvt_f32_f64(vaddq_f64(cv, ec));
         const float32x2_t slo = vcvt_f32_f64(vsubq_f64(sv, es)), shi = vcvt_f32_f64(vaddq_f64(sv, es));
-        vst1_f32(re_out + i, clo);
-        vst1_f32(im_out + i, slo);
-        min_abs_im = vmin_f32(min_abs_im, vabs_f32(slo));
+        c_out = clo;
+        s_out = slo;
         const uint32x2_t diff = vorr_u32(veor_u32(vreinterpret_u32_f32(clo), vreinterpret_u32_f32(chi)),
                                          veor_u32(vreinterpret_u32_f32(slo), vreinterpret_u32_f32(shi)));
-        const uint32x2_t bad = vorr_u32(vmvn_u32(vmovn_u64(in_range)), diff);
-        any_bad = vorr_u32(any_bad, bad);
-        vst1_u32(bad_flags + i, bad);
+        bad_out = vorr_u32(vmvn_u32(vmovn_u64(in_range)), diff);
+    };
+
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t rad4 = vld1q_f32(radians + i);
+        float32x2_t c0, s0, c1, s1;
+        uint32x2_t b0, b1;
+        eval2(vget_low_f32(rad4), c0, s0, b0);
+        eval2(vget_high_f32(rad4), c1, s1, b1);
+        const float32x4_t cv4 = vcombine_f32(c0, c1), sv4 = vcombine_f32(s0, s1);
+        const uint32x4_t bad4 = vcombine_u32(b0, b1);
+        vst1q_f32(re_out + i, cv4);
+        vst1q_f32(im_out + i, sv4);
+        min_abs_im = vminq_f32(min_abs_im, vabsq_f32(sv4));
+        any_bad = vorrq_u32(any_bad, bad4);
+        vst1q_u32(bad_flags + i, bad4);
     }
-    if (vget_lane_u64(vreinterpret_u64_u32(any_bad), 0)) [[unlikely]] {
+    if (vmaxvq_u32(any_bad)) [[unlikely]] {
         for (uint32_t j = 0; j < i; ++j) {
             if (!bad_flags[j]) continue;
             const float r = radians[j];
@@ -165,7 +178,7 @@ struct Complex {
             const auto val = exponential(0.0f, -r);
             re_out[j] = val.re;
             im_out[j] = val.im;
-            if (!(std::fabs(val.im) >= 0x1p-40f)) min_abs_im = vdup_n_f32(0.0f);
+            if (!(std::fabs(val.im) >= 0x1p-40f)) min_abs_im = vdupq_n_f32(0.0f);
         }
     }
     for (; i < n; ++i) {
@@ -174,9 +187,9 @@ struct Complex {
         const auto v = exponential(0.0f, -r);
         re_out[i] = v.re;
         im_out[i] = v.im;
-        if (!(std::fabs(v.im) >= 0x1p-40f)) min_abs_im = vdup_n_f32(0.0f);
+        if (!(std::fabs(v.im) >= 0x1p-40f)) min_abs_im = vdupq_n_f32(0.0f);
     }
-    nonzero_im = std::min(vget_lane_f32(min_abs_im, 0), vget_lane_f32(min_abs_im, 1)) >= 0x1p-40f;
+    nonzero_im = vminvq_f32(min_abs_im) >= 0x1p-40f;
     return all_finite;
 }
 

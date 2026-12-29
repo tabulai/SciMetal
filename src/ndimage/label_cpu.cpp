@@ -165,9 +165,10 @@ private:
     };
     static constexpr uint32_t round = 32; // words per round of link_row(); its pairs of 16-bit offsets need a small one
     struct Edges {
-        static constexpr uint32_t full = 4096;
+        static constexpr uint32_t full = 1024;
         uint32_t count = 0;
         Edge list[full + round * 32 + 1];
+        alignas(64) uint32_t links[round * 32 + 8];
     };
 
     uint64_t lay_out(uint8_t* const scratch) {
@@ -203,26 +204,30 @@ private:
     uint32_t& stop(uint32_t column, uint32_t y) const { return stop_[uint64_t(column) * height_ + y]; }
 
     // Packs row y of a tile and numbers its pieces from `next`, each its own parent. Returns the next free number.
-    uint32_t pack_row(uint32_t y, const Tile& tile, uint32_t next) const {
+    [[gnu::noinline]] uint32_t pack_row(uint32_t y, const Tile& tile, uint32_t next) const {
         const uint8_t* const mask = mask_ + uint64_t(y) * width_;
         const uint64_t readable = uint64_t(height_ - y) * width_;
         uint64_t* const bits = bits_ + uint64_t(y) * words_;
         uint32_t* const first = first_ + uint64_t(y) * words_;
+        uint32_t* const parent = parent_;
         const uint32_t begin = next;
         uint32_t k = tile.left;
-        // Pack 2 words at a time when safely in bounds to halve GPR<->NEON popcount transfers.
+        // Pack 128 pixels (2 words) 100% in NEON (pack + store + run_starts + popcount, zero GPR round-trip).
+        static constexpr uint8_t kWeights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+        const uint8x16_t vw = vld1q_u8(kWeights);
         for (; k + 2 <= tile.right && uint64_t(k + 2) * 64 <= width_; k += 2) {
-            const uint8_t* m0 = mask + uint64_t(k) * 64;
-            const uint64_t w0 = simd::pack_mask64_u8(
-                vtstq_u8(vld1q_u8(m0), vld1q_u8(m0)), vtstq_u8(vld1q_u8(m0 + 16), vld1q_u8(m0 + 16)),
-                vtstq_u8(vld1q_u8(m0 + 32), vld1q_u8(m0 + 32)), vtstq_u8(vld1q_u8(m0 + 48), vld1q_u8(m0 + 48)));
-            const uint8_t* m1 = m0 + 64;
-            const uint64_t w1 = simd::pack_mask64_u8(
-                vtstq_u8(vld1q_u8(m1), vld1q_u8(m1)), vtstq_u8(vld1q_u8(m1 + 16), vld1q_u8(m1 + 16)),
-                vtstq_u8(vld1q_u8(m1 + 32), vld1q_u8(m1 + 32)), vtstq_u8(vld1q_u8(m1 + 48), vld1q_u8(m1 + 48)));
-            bits[k] = w0;
-            bits[k + 1] = w1;
-            const uint64x2_t rs = pair_of(run_starts(w0), run_starts(w1));
+            const uint8_t* const m0 = mask + uint64_t(k) * 64;
+            const uint8x16_t p01 = vpaddq_u8(vandq_u8(vtstq_u8(vld1q_u8(m0), vld1q_u8(m0)), vw),
+                                             vandq_u8(vtstq_u8(vld1q_u8(m0 + 16), vld1q_u8(m0 + 16)), vw));
+            const uint8x16_t p23 = vpaddq_u8(vandq_u8(vtstq_u8(vld1q_u8(m0 + 32), vld1q_u8(m0 + 32)), vw),
+                                             vandq_u8(vtstq_u8(vld1q_u8(m0 + 48), vld1q_u8(m0 + 48)), vw));
+            const uint8x16_t p45 = vpaddq_u8(vandq_u8(vtstq_u8(vld1q_u8(m0 + 64), vld1q_u8(m0 + 64)), vw),
+                                             vandq_u8(vtstq_u8(vld1q_u8(m0 + 80), vld1q_u8(m0 + 80)), vw));
+            const uint8x16_t p67 = vpaddq_u8(vandq_u8(vtstq_u8(vld1q_u8(m0 + 96), vld1q_u8(m0 + 96)), vw),
+                                             vandq_u8(vtstq_u8(vld1q_u8(m0 + 112), vld1q_u8(m0 + 112)), vw));
+            const uint64x2_t w01 = vreinterpretq_u64_u8(vpaddq_u8(vpaddq_u8(p01, p23), vpaddq_u8(p45, p67)));
+            vst1q_u64(bits + k, w01);
+            const uint64x2_t rs = vbicq_u64(w01, vshlq_n_u64(w01, 1));
             const uint64x2_t cnt = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u64(rs)))));
             first[k] = next;
             next += uint32_t(vgetq_lane_u64(cnt, 0));
@@ -239,10 +244,10 @@ private:
         uint32x4_t n1 = vaddq_u32(n0, four);
         uint32_t piece = begin;
         for (; piece + 8 <= next + 1; piece += 8, n0 = vaddq_u32(n0, eight), n1 = vaddq_u32(n1, eight)) {
-            vst1q_u32(parent_ + piece, n0);
-            vst1q_u32(parent_ + piece + 4, n1);
+            vst1q_u32(parent + piece, n0);
+            vst1q_u32(parent + piece + 4, n1);
         }
-        for (; piece <= next; piece += 4, n0 = vaddq_u32(n0, four)) vst1q_u32(parent_ + piece, n0);
+        for (; piece <= next; piece += 4, n0 = vaddq_u32(n0, four)) vst1q_u32(parent + piece, n0);
         return next;
     }
 
@@ -254,21 +259,33 @@ private:
     }
 
     // Links every piece of row y to the piece above its first contact, and adds an edge for every further contact.
-    void link_row(uint32_t y, const Tile& tile, Edges& edges) const {
-        const uint64_t *const bits = bits_ + uint64_t(y) * words_, *const above = bits - words_;
-        const uint64_t* const bridge = y - tile.top >= 2 ? above - words_ : nullptr;
-        const uint32_t *const first = first_ + uint64_t(y) * words_, *const first_above = first - words_;
+    [[gnu::noinline]] void link_row(uint32_t y, const Tile& tile, Edges& edges) const {
+        const uint32_t words = words_, width = width_, full_words = width / 64;
+        const uint64_t *const bits = bits_ + uint64_t(y) * words, *const above = bits - words;
+        const uint64_t* const bridge = y - tile.top >= 2 ? above - words : nullptr;
+        const uint32_t *const first = first_ + uint64_t(y) * words, *const first_above = first - words;
+        uint32_t* const parent = parent_;
+        uint32_t* const links = edges.links;
+        const uint8_t* const rank_tbl = &tables.rank[0][0];
+        const uint8_t* const pick_tbl = &tables.pick[0][0];
         uint64_t last = 0, last_contact = 0;
+        uint32_t jk[round + 2];
+        uint64_t jmask[round + 2];
         for (uint32_t from = tile.left; from < tile.right; from += round) {
             const uint32_t to = std::min(tile.right, from + round);
-            uint32_t links[round * 32 + 4], joins[round * 32 + 4], link_count = 0, join_count = 0;
-            uint32_t* const own = parent_ + first[from];
-            const uint32_t* const other = parent_ + first_above[from];
+            uint32_t link_count = 0, jn = 0;
+            uint32_t cross_mask = 0;
+            const uint32_t base_cur = first[from], base_up = first_above[from];
+            uint32_t* const own = parent + base_cur;
+            const uint32_t* const other = parent + base_up;
+            const uint32_t base_cur_m1 = base_cur + 1, base_up_m1 = base_up + 1;
             for (uint32_t k = from; k < to; ++k) {
                 const uint64_t cur = bits[k], up = above[k], contact = cur & up;
+                const uint64_t cross = cur & (last >> 63);
+                cross_mask |= uint32_t(cross) << (k - from);
                 uint64_t link = contact & ~(cur + contact);        // the first contact of every piece
                 uint64_t join = contact & ~(contact << 1) & ~link; // the start of every later one
-                const uint64_t continued = link & ~(cur + 1) & (0 - (cur & last >> 63));
+                const uint64_t continued = link & ~(cur + 1) & (0 - cross);
                 link ^= continued;
                 join |= continued & ~(last_contact >> 63);
                 last = cur;
@@ -279,64 +296,50 @@ private:
                 }
                 if (!(link | join)) [[unlikely]] continue;
                 if (cur == up && !join) [[unlikely]] { // the same pieces as above, one for one
-                    uint32_t* const to_link = parent_ + first[k];
-                    const uint32_t* const from_above = parent_ + first_above[k];
+                    uint32_t* const to_link = parent + first[k];
+                    const uint32_t* const from_above = parent + first_above[k];
                     const uint32_t count = count_bits(run_starts(cur));
                     uint32_t i = 0;
                     for (; i + 4 <= count; i += 4) vst1q_u32(to_link + i, vld1q_u32(from_above + i));
                     for (; i < count; ++i) to_link[i] = from_above[i];
                     continue;
                 }
+                // Branchlessly defer words with join contacts to a compact post-loop (eliminates
+                // random join mispredicts and intermediate joins[] buffer completely).
+                jk[jn] = k;
+                jmask[jn] = join;
+                jn += (join != 0);
+                if (!link) [[unlikely]] continue;
                 const uint64_t cur_starts = run_starts(cur), up_starts = run_starts(up);
                 const uint64x2_t starts = pair_of(cur_starts, up_starts);
-                const uint32_t before = first[k] - first[from] - 1, before_above = first_above[k] - first_above[from] - 1;
-                const uint64x2_t offsets_pair = pair_of(before, before_above);
-                const auto pair = [&](uint64_t contacts) __attribute__((always_inline)) {
-                    const Edge found = locate(starts, offsets_pair, contacts ^ (contacts - 1));
-                    return (found.a & 0xffff) | found.b << 16;
-                };
-                if (!link) [[unlikely]] {
-                    for (; join; join &= join - 1) joins[join_count++] = pair(join);
-                    continue;
-                }
+                const uint32_t before = first[k] - base_cur_m1, before_above = first_above[k] - base_up_m1;
                 if ((link & (link - 1)) == 0) [[unlikely]] { // exactly 1 link contact
-                    for (; join; join &= join - 1) joins[join_count++] = pair(join);
-                    links[link_count++] = pair(link);
+                    const Edge found = locate(starts, pair_of(before, before_above), link ^ (link - 1));
+                    links[link_count++] = (found.a & 0xffff) | (found.b << 16);
                     continue;
                 }
-                // Branch-free 8-byte parallel emit: compute both 8-byte exclusive prefix sums
-                // 100% inside NEON (zero GPR round-trip) via 64-bit Kogge-Stone shift+add.
+                // Branch-free 8-byte parallel emit: 100% NEON Kogge-Stone prefix sum + byte-scaled lpref.
                 uint64x2_t pref = vreinterpretq_u64_u8(vcntq_u8(vreinterpretq_u8_u64(starts)));
                 pref = vreinterpretq_u64_u8(vaddq_u8(vreinterpretq_u8_u64(pref), vreinterpretq_u8_u64(vshlq_n_u64(pref, 8))));
                 pref = vreinterpretq_u64_u8(vaddq_u8(vreinterpretq_u8_u64(pref), vreinterpretq_u8_u64(vshlq_n_u64(pref, 16))));
                 pref = vreinterpretq_u64_u8(vaddq_u8(vreinterpretq_u8_u64(pref), vreinterpretq_u8_u64(vshlq_n_u64(pref, 32))));
                 pref = vshlq_n_u64(pref, 8);
-                if (join) {
-                    const uint64_t cur_pref = vgetq_lane_u64(pref, 0), up_pref = vgetq_lane_u64(pref, 1);
-                    do {
-                        const uint32_t p = uint32_t(__builtin_ctzll(join));
-                        const uint32_t sh = p & ~7u, bit = p & 7u;
-                        const uint32_t a = before + uint32_t((cur_pref >> sh) & 255) + tables.rank[(cur_starts >> sh) & 255][bit];
-                        const uint32_t b = before_above + uint32_t((up_pref >> sh) & 255) + tables.rank[(up_starts >> sh) & 255][bit];
-                        joins[join_count++] = (a & 0xffff) | (b << 16);
-                        join &= join - 1;
-                    } while (join);
-                }
                 const uint8x16_t bytes = vzip1q_u8(vreinterpretq_u8_u64(pref), vreinterpretq_u8_u64(vextq_u64(pref, pref, 1)));
                 const uint16x8_t base = vreinterpretq_u16_u32(vdupq_n_u32((before & 0xffff) | before_above << 16));
                 const uint32x4_t off_lo = vreinterpretq_u32_u16(vaddw_u8(base, vget_low_u8(bytes)));
                 const uint32x4_t off_hi = vreinterpretq_u32_u16(vaddw_high_u8(base, bytes));
-                const uint64_t lpref = vget_lane_u64(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(link))), 0) * 0x0101010101010101ull;
-                uint32_t* const dst_base = links + link_count;
-                const auto emit_byte_at = [&](uint32_t i, uint32x4_t off_dup, uint32_t dst_off) __attribute__((always_inline)) {
+                // Max 32 link bits/word * 4 = 128 <= 255: multiply by 0x0404... to get direct byte offsets!
+                const uint64_t lpref = vget_lane_u64(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(link))), 0) * 0x0404040404040404ull;
+                uint8_t* const dst_bytes = reinterpret_cast<uint8_t*>(links + link_count);
+                const auto emit_byte_at = [&](uint32_t i, uint32x4_t off_dup, uint32_t byte_off) __attribute__((always_inline)) {
                     const uint64_t lc = (link >> (8 * i)) & 255;
-                    const uint8x16_t ranks = vcombine_u8(vld1_u8(tables.rank[(cur_starts >> (8 * i)) & 255]),
-                                                         vld1_u8(tables.rank[(up_starts >> (8 * i)) & 255]));
-                    const uint8x16_t found = vqtbl1q_u8(ranks, vld1q_u8(tables.pick[lc]));
-                    vst1q_u32(dst_base + dst_off,
+                    const uint8x16_t ranks = vcombine_u8(vld1_u8(rank_tbl + ((cur_starts >> (8 * i)) & 255) * 8),
+                                                         vld1_u8(rank_tbl + ((up_starts >> (8 * i)) & 255) * 8));
+                    const uint8x16_t found = vqtbl1q_u8(ranks, vld1q_u8(pick_tbl + lc * 16));
+                    vst1q_u32(reinterpret_cast<uint32_t*>(dst_bytes + byte_off),
                               vreinterpretq_u32_u16(vaddq_u16(vreinterpretq_u16_u8(found), vreinterpretq_u16_u32(off_dup))));
                 };
-                if (width_ - k * 64 >= 64) {
+                if (k < full_words) [[likely]] {
                     emit_byte_at(0, vdupq_laneq_u32(off_lo, 0), 0);
                     emit_byte_at(1, vdupq_laneq_u32(off_lo, 1), uint32_t(lpref & 255));
                     emit_byte_at(2, vdupq_laneq_u32(off_lo, 2), uint32_t((lpref >> 8) & 255));
@@ -345,53 +348,89 @@ private:
                     emit_byte_at(5, vdupq_laneq_u32(off_hi, 1), uint32_t((lpref >> 32) & 255));
                     emit_byte_at(6, vdupq_laneq_u32(off_hi, 2), uint32_t((lpref >> 40) & 255));
                     emit_byte_at(7, vdupq_laneq_u32(off_hi, 3), uint32_t((lpref >> 48) & 255));
-                    link_count += uint32_t(lpref >> 56);
+                    link_count += uint32_t(lpref >> 58);
                 } else {
-                    const uint32_t used = (width_ - k * 64 + 7) / 8;
+                    const uint32_t used = (width - k * 64 + 7) / 8;
                     uint32_t off_arr[8];
                     vst1q_u32(off_arr, off_lo);
                     vst1q_u32(off_arr + 4, off_hi);
                     for (uint32_t i = 0; i < used; ++i) {
-                        const uint32_t dst_off = i == 0 ? 0 : uint32_t((lpref >> (8 * (i - 1))) & 255);
-                        emit_byte_at(i, vld1q_dup_u32(off_arr + i), dst_off);
+                        const uint32_t byte_off = i == 0 ? 0 : uint32_t((lpref >> (8 * (i - 1))) & 255);
+                        emit_byte_at(i, vld1q_dup_u32(off_arr + i), byte_off);
                     }
-                    link_count += uint32_t((lpref >> (8 * (used - 1))) & 255);
+                    link_count += uint32_t((lpref >> (8 * (used - 1))) & 255) >> 2;
                 }
             }
             uint32_t li = 0;
-            for (; li + 4 <= link_count; li += 4) {
-                const uint32_t e0 = links[li], e1 = links[li + 1], e2 = links[li + 2], e3 = links[li + 3];
+            for (; li + 8 <= link_count; li += 8) {
+                uint64_t p0, p1, p2, p3;
+                std::memcpy(&p0, links + li, 8);
+                std::memcpy(&p1, links + li + 2, 8);
+                std::memcpy(&p2, links + li + 4, 8);
+                std::memcpy(&p3, links + li + 6, 8);
+                const uint32_t e0 = uint32_t(p0), e1 = uint32_t(p0 >> 32);
+                const uint32_t e2 = uint32_t(p1), e3 = uint32_t(p1 >> 32);
+                const uint32_t e4 = uint32_t(p2), e5 = uint32_t(p2 >> 32);
+                const uint32_t e6 = uint32_t(p3), e7 = uint32_t(p3 >> 32);
                 const uint32_t v0 = other[e0 >> 16], v1 = other[e1 >> 16], v2 = other[e2 >> 16], v3 = other[e3 >> 16];
+                const uint32_t v4 = other[e4 >> 16], v5 = other[e5 >> 16], v6 = other[e6 >> 16], v7 = other[e7 >> 16];
                 own[e0 & 0xffff] = v0;
                 own[e1 & 0xffff] = v1;
                 own[e2 & 0xffff] = v2;
                 own[e3 & 0xffff] = v3;
+                own[e4 & 0xffff] = v4;
+                own[e5 & 0xffff] = v5;
+                own[e6 & 0xffff] = v6;
+                own[e7 & 0xffff] = v7;
             }
             for (; li < link_count; ++li) own[links[li] & 0xffff] = other[links[li] >> 16];
-            link_words(y, std::max(from, tile.left + 1), to);
-            Edge* end = edges.list + edges.count;
-            for (uint32_t i = 0; i < join_count; ++i) {
-                *end = {own[joins[i] & 0xffff], other[joins[i] >> 16]};
-                end += end->a != end->b;
+            for (uint32_t cm = cross_mask; cm; cm &= cm - 1) {
+                const uint32_t k = from + uint32_t(__builtin_ctz(cm));
+                const uint32_t fk = first[k];
+                parent[fk] = parent[fk - 1];
             }
-            edges.count = uint32_t(end - edges.list);
-            if (edges.count > Edges::full) join_edges(edges);
+            if (jn) {
+                Edge* end = edges.list + edges.count;
+                for (uint32_t j = 0; j < jn; ++j) {
+                    const uint32_t k = jk[j];
+                    uint64_t join = jmask[j];
+                    const uint64x2_t starts = pair_of(run_starts(bits[k]), run_starts(above[k]));
+                    const uint64x2_t offs = pair_of(first[k] - 1, first_above[k] - 1);
+                    do {
+                        const Edge found = locate(starts, offs, join ^ (join - 1));
+                        const uint32_t a = parent[found.a], b = parent[found.b];
+                        *end = {a, b};
+                        end += a != b;
+                        join &= join - 1;
+                    } while (join);
+                }
+                edges.count = uint32_t(end - edges.list);
+                if (edges.count > Edges::full) join_edges(edges);
+            }
         }
     }
 
-    void join_edges(Edges& edges) const {
+    [[gnu::noinline]] void join_edges(Edges& edges) const {
+        uint32_t* const parent = parent_;
+        const auto find_local = [parent](uint32_t p) __attribute__((always_inline)) {
+            while (parent[p] != p) p = parent[p] = parent[parent[p]];
+            return p;
+        };
         constexpr uint32_t batch = 256;
         for (uint32_t from = 0; from < edges.count; from += batch) {
             Edge kept[batch + 1];
             uint32_t count = 0;
-            for (uint32_t i = from; i < std::min(edges.count, from + batch); ++i) {
-                kept[count] = edges.list[i];
-                count += parent_[edges.list[i].a] != parent_[edges.list[i].b];
+            const uint32_t lim = std::min(edges.count, from + batch);
+            for (uint32_t i = from; i < lim; ++i) {
+                const Edge e = edges.list[i];
+                kept[count] = e;
+                count += parent[e.a] != parent[e.b];
             }
             for (uint32_t i = 0; i < count; ++i) {
-                const uint32_t a = find(parent_[kept[i].a]), b = find(parent_[kept[i].b]), low = std::min(a, b);
-                parent_[std::max(a, b)] = low;
-                parent_[kept[i].a] = parent_[kept[i].b] = low;
+                const uint32_t ka = kept[i].a, kb = kept[i].b;
+                const uint32_t a = find_local(parent[ka]), b = find_local(parent[kb]), low = std::min(a, b);
+                parent[std::max(a, b)] = low;
+                parent[ka] = parent[kb] = low;
             }
         }
         edges.count = 0;
@@ -629,34 +668,34 @@ private:
             uint32_t k = tile.left;
             if (use_stream) {
                 for (; k + 2 <= full_right; k += 2) {
-                    const uint64_t b0 = bits[k], b1 = bits[k + 1];
-                    const uint64x2_t ends = pair_of(b0 & ~(b0 >> 1), b1 & ~(b1 >> 1));
+                    const uint64x2_t b01 = vld1q_u64(bits + k);
+                    const uint64x2_t ends = vbicq_u64(b01, vshrq_n_u64(b01, 1));
                     const uint64x2_t cnt = vreinterpretq_u64_u8(vcntq_u8(vreinterpretq_u8_u64(ends)));
-                    spread_labels_full<true>(b0, vgetq_lane_u64(cnt, 0) * 0x0101010101010101ull << 8,
+                    spread_labels_full<true>(vgetq_lane_u64(b01, 0), vgetq_lane_u64(cnt, 0) * 0x0101010101010100ull,
                                              parent + first[k], row + uint64_t(k) * 64);
-                    spread_labels_full<true>(b1, vgetq_lane_u64(cnt, 1) * 0x0101010101010101ull << 8,
+                    spread_labels_full<true>(vgetq_lane_u64(b01, 1), vgetq_lane_u64(cnt, 1) * 0x0101010101010100ull,
                                              parent + first[k + 1], row + uint64_t(k + 1) * 64);
                 }
                 for (; k < full_right; ++k) {
                     const uint64_t b0 = bits[k];
                     const uint64_t before = vget_lane_u64(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(b0 & ~(b0 >> 1)))), 0) *
-                                                0x0101010101010101ull << 8;
+                                                0x0101010101010100ull;
                     spread_labels_full<true>(b0, before, parent + first[k], row + uint64_t(k) * 64);
                 }
             } else {
                 for (; k + 2 <= full_right; k += 2) {
-                    const uint64_t b0 = bits[k], b1 = bits[k + 1];
-                    const uint64x2_t ends = pair_of(b0 & ~(b0 >> 1), b1 & ~(b1 >> 1));
+                    const uint64x2_t b01 = vld1q_u64(bits + k);
+                    const uint64x2_t ends = vbicq_u64(b01, vshrq_n_u64(b01, 1));
                     const uint64x2_t cnt = vreinterpretq_u64_u8(vcntq_u8(vreinterpretq_u8_u64(ends)));
-                    spread_labels_full<false>(b0, vgetq_lane_u64(cnt, 0) * 0x0101010101010101ull << 8,
+                    spread_labels_full<false>(vgetq_lane_u64(b01, 0), vgetq_lane_u64(cnt, 0) * 0x0101010101010100ull,
                                               parent + first[k], row + uint64_t(k) * 64);
-                    spread_labels_full<false>(b1, vgetq_lane_u64(cnt, 1) * 0x0101010101010101ull << 8,
+                    spread_labels_full<false>(vgetq_lane_u64(b01, 1), vgetq_lane_u64(cnt, 1) * 0x0101010101010100ull,
                                               parent + first[k + 1], row + uint64_t(k + 1) * 64);
                 }
                 for (; k < full_right; ++k) {
                     const uint64_t b0 = bits[k];
                     const uint64_t before = vget_lane_u64(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(b0 & ~(b0 >> 1)))), 0) *
-                                                0x0101010101010101ull << 8;
+                                                0x0101010101010100ull;
                     spread_labels_full<false>(b0, before, parent + first[k], row + uint64_t(k) * 64);
                 }
             }

@@ -18,7 +18,7 @@ _CACHED_LIB = None
 
 
 class _SegScratch:
-    __slots__ = ("desc", "desc_ref", "opts", "opts_ref", "info", "info_ref", "count", "count_ref")
+    __slots__ = ("desc", "desc_ref", "opts", "opts_ref", "info", "info_ref", "res", "res_ref", "count", "count_ref")
 
     def __init__(self):
         self.desc = _native.Array(_native._ARRAY_SIZE, _native.SM_ARRAY_ABI_VERSION, 0, _BOOL_CODE, 2, (1, 1))
@@ -27,6 +27,8 @@ class _SegScratch:
         self.opts_ref = ctypes.byref(self.opts)
         self.info = _native.new_route_info()
         self.info_ref = ctypes.byref(self.info)
+        self.res = _native.ArrayResult()
+        self.res_ref = ctypes.byref(self.res)
         self.count = ctypes.c_uint32()
         self.count_ref = ctypes.byref(self.count)
 
@@ -75,7 +77,8 @@ def _run(operation, mask):
     s.opts.precision = _native._PRECISIONS[_config.get_precision()]
     s.info.engine = 0
     s.info.compute_dtype = 0
-    result = _native.ArrayResult()
+    result = s.res
+    result.buffer = None
     if mask.flags.c_contiguous:
         d = s.desc
         d.data = mask.ctypes.data
@@ -89,10 +92,10 @@ def _run(operation, mask):
     try:
         if operation == "label":
             _native.check(function(_native.context(), desc_ref, s.opts_ref,
-                                   ctypes.byref(result), s.count_ref, s.info_ref))
+                                   s.res_ref, s.count_ref, s.info_ref))
         else:
             _native.check(function(_native.context(), desc_ref, s.opts_ref,
-                                   ctypes.byref(result), s.info_ref))
+                                   s.res_ref, s.info_ref))
     except MemoryError as refusal:
         raise NotAccelerated(f"native segmentation memory unavailable: {refusal}") from None
     del held

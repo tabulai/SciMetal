@@ -429,6 +429,7 @@ void VoigtLine::build_table(double y, double amplitude, uint32_t n) noexcept {
                     fast_table_[idx][1] = static_cast<float>(d1);
                     fast_table_[idx][2] = static_cast<float>(d2);
                     fast_table_[idx][3] = static_cast<float>(d3);
+                    x_mid_[idx] = x_mid;
                 }
             }
         }
@@ -540,7 +541,7 @@ bool VoigtLine::evaluate_impl(const float* x, uint64_t count, float* out) const 
                                       float32x4_t& far0, float32x4_t& far1, float32x4_t& far2,
                                       float32x4_t& far3) __attribute__((always_inline)) {
         const float32x4_t row = vld1q_f32(fast_table_[k]);
-        const float32x4_t x_mid = vdupq_n_f32(static_cast<float>((static_cast<double>(k) + 0.5) * inv_scale_));
+        const float32x4_t x_mid = vdupq_n_f32(x_mid_[k]);
         const float32x4_t d0 = vdupq_laneq_f32(row, 0), d2 = vdupq_laneq_f32(row, 2);
         for (uint32_t i = begin; i < end; i += 16) {
             const float32x4_t u0 = vsubq_f32(vabsq_f32(vld1q_f32(in + i)), x_mid);
@@ -591,22 +592,33 @@ bool VoigtLine::evaluate_impl(const float* x, uint64_t count, float* out) const 
     };
 
     const uint64_t full = count & ~uint64_t{block_size - 1};
-    for (uint64_t first = 0; first < full; first += block_size) {
+    for (uint64_t first = 0; first < full;) {
         const float* in = x + first;
         float* to = out + first;
         bool done = false;
+        uint64_t step = block_size;
         const float start = std::fabs(in[0]) * scale_, stop = std::fabs(in[block_size - 1]) * scale_;
         if (start < intervals_ && stop < intervals_) {
             const uint32_t ks = static_cast<uint32_t>(start), ke = static_cast<uint32_t>(stop);
             if (ks == ke) {
+                // Coalesce up to 8 consecutive 64-element blocks sharing interval ks to amortize
+                // table loads and vmaxvq_f32 verification across smooth/monotonic grids.
+                uint32_t span = block_size;
+                constexpr uint32_t max_span = block_size * 8;
+                while (span < max_span && first + span + block_size <= full) {
+                    const float next_stop = std::fabs(in[span + block_size - 1]) * scale_;
+                    if (!(next_stop < intervals_) || static_cast<uint32_t>(next_stop) != ks) break;
+                    span += block_size;
+                }
                 float32x4_t far0 = vdupq_n_f32(0), far1 = vdupq_n_f32(0), far2 = vdupq_n_f32(0), far3 = vdupq_n_f32(0);
                 if (prescaled_) {
-                    eval_same_k_fast(in, to, 0, block_size, ks, far0, far1, far2, far3);
+                    eval_same_k_fast(in, to, 0, span, ks, far0, far1, far2, far3);
                     done = vmaxvq_f32(vmaxq_f32(vmaxq_f32(far0, far1), vmaxq_f32(far2, far3))) <= max_u2_;
                 } else {
-                    eval_same_k(in, to, 0, block_size, ks, far0, far1, far2, far3);
+                    eval_same_k(in, to, 0, span, ks, far0, far1, far2, far3);
                     done = vmaxvq_f32(vmaxq_f32(vmaxq_f32(far0, far1), vmaxq_f32(far2, far3))) <= 0.251001f;
                 }
+                if (done) step = span;
             } else if (ks + 1 == ke || ke + 1 == ks) {
                 const uint32_t k0 = ks < ke ? ks : ke;
                 const float thr = static_cast<float>(k0 + 1);
@@ -670,6 +682,7 @@ bool VoigtLine::evaluate_impl(const float* x, uint64_t count, float* out) const 
             if (!(highest <= position_limit)) return false;
             block(in, to, vminvq_f32(vminq_f32(small[0], small[1])), highest);
         }
+        first += step;
     }
     if (full < count) {
         const uint64_t n = count - full;
