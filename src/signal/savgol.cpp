@@ -11,11 +11,10 @@
 namespace sm::detail {
 namespace {
 constexpr uint64_t longest_window = 4096;
-// From this much work (elements times tap pairs, the measure of the ndimage
-// router) AUTO filters in single precision: where ndimage turns to the
-// single-precision GPU engine, which this pass outruns at every size measured
-// (up to 2^26 elements). Below it results keep SciPy's bits.
-constexpr uint64_t single_work = uint64_t{80} << 20;
+// From this much work (elements times tap pairs) AUTO filters in single
+// precision when the accuracy guards pass. Below it results keep SciPy's bits.
+constexpr uint64_t single_work_f32 = uint64_t{16} << 20;
+constexpr uint64_t single_work_f64 = uint64_t{32} << 20;
 
 // Whether weights mirror each other within `slack`, as they are or negated.
 ndimage::Symmetry symmetry(const double* w, size_t n, double slack) {
@@ -69,6 +68,7 @@ sm_status sm_signal_savgol_filter(sm_context* context, const sm_array* in, const
         double largest = 0.0;
         for (size_t j = 0; j < filter.window; ++j) largest = std::fmax(largest, std::fabs(filter.weights[j]));
         const uint64_t steps = filter.window % 2 ? filter.window / 2 + 1 : filter.window;
+        const uint64_t single_work = in->dtype == SM_FLOAT32 ? single_work_f32 : single_work_f64;
         bool single = options->execution == SM_EXECUTION_AUTO && options->precision != SM_PRECISION_STRICT &&
                       shape.elements >= (single_work + steps - 1) / steps;
         if (single) {

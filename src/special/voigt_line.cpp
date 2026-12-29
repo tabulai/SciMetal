@@ -1,7 +1,11 @@
 #include "special/voigt_line.hpp"
+#include "core/cpu_neon.hpp"
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <numbers>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -13,17 +17,46 @@ namespace {
 constexpr double inv_sqrt_pi = std::numbers::inv_sqrtpi;
 constexpr double inv_sqrt_two_pi = 0.398942280401432677939946;
 constexpr float position_limit = 1e8f;
-constexpr double wings_from = 8;    // |z| from which the asymptotic series is used
-constexpr uint32_t block_size = 64; // positions examined together
+constexpr double wings_from = 8;        // |z| from which the asymptotic series is used (float32 line)
+constexpr double exact_wings_from = 10; // |z| from which the asymptotic series is used (double exact line)
+constexpr uint32_t block_size = 64;     // positions examined together (256B f32 / 512B f64)
 
-inline double fma(double a, double b, double c) { return __builtin_fma(a, b, c); } // a * b + c
+template <bool Stream>
+inline void store_f32_pair(float* dst, float32x4_t a, float32x4_t b) noexcept {
+#if defined(__aarch64__)
+    if constexpr (Stream) {
+        asm volatile("stnp %q1, %q2, [%3]"
+                     : "=m"(*reinterpret_cast<char (*)[32]>(dst))
+                     : "w"(a), "w"(b), "r"(dst));
+        return;
+    }
+#endif
+    vst1q_f32(dst, a);
+    vst1q_f32(dst + 4, b);
+}
+
+template <bool Stream>
+inline void store_f64_pair(double* dst, float64x2_t a, float64x2_t b) noexcept {
+#if defined(__aarch64__)
+    if constexpr (Stream) {
+        asm volatile("stnp %q1, %q2, [%3]"
+                     : "=m"(*reinterpret_cast<char (*)[32]>(dst))
+                     : "w"(a), "w"(b), "r"(dst));
+        return;
+    }
+#endif
+    vst1q_f64(dst, a);
+    vst1q_f64(dst + 2, b);
+}
+
+inline double fma_d(double a, double b, double c) { return __builtin_fma(a, b, c); } // a * b + c
 
 // w on the real axis at the expansion centres u = (k + 1/2) / 32: exp(-u^2) and
 // 2/sqrt(pi) times Dawson's integral. The latter follows its differential
 // equation from centre to centre, along which errors shrink.
 struct Axis {
     static constexpr uint32_t count = 344;
-    double u[count], real[count], imaginary[count];
+    alignas(64) double u[count], real[count], imaginary[count];
     Axis() noexcept {
         double value = 0, at = 0; // Im w(0) = 0
         for (uint32_t k = 0; k < count; ++k) {
@@ -72,7 +105,37 @@ struct Refine {
 };
 constexpr Refine refine;
 
-// Weideman (1994), N = 32: w(z) for Im z > 0 to about 1e-13. With M = 2N,
+// Map from a degree-9 Taylor polynomial around a centre (spacing 1/32) to
+// degree-7 polynomials over the 2 sub-intervals of width 1/64, with Chebyshev
+// economization of degrees 8 and 9 on [-1/2, 1/2].
+struct RefineExact {
+    double map[10][16] = {};
+    constexpr RefineExact() {
+        for (int part = 0; part < 2; ++part)
+            for (int m = 0; m < 10; ++m) {
+                double b[10] = {};
+                b[m] = 1;
+                const double d = (part + 0.5) / 2 - 0.5; // -0.25 or +0.25
+                for (int i = 0; i < 9; ++i)
+                    for (int j = 8; j >= i; --j) b[j] += b[j + 1] * d;
+                for (int j = 0, unit = 1; j < 10; ++j, unit *= 2) b[j] /= unit;
+                // T8(2t)/32768 = t^8 - (1/2)t^6 + (5/64)t^4 - (1/256)t^2 + 1/32768
+                // T9(2t)/131072 = t^9 - (9/16)t^7 + (27/256)t^5 - (15/2048)t^3 + (9/65536)t
+                const double b8 = b[8], b9 = b[9];
+                map[m][8 * part + 0] = b[0] - b8 / 32768.0;
+                map[m][8 * part + 1] = b[1] - 9.0 * b9 / 65536.0;
+                map[m][8 * part + 2] = b[2] + b8 / 256.0;
+                map[m][8 * part + 3] = b[3] + 15.0 * b9 / 2048.0;
+                map[m][8 * part + 4] = b[4] - 5.0 * b8 / 64.0;
+                map[m][8 * part + 5] = b[5] - 27.0 * b9 / 256.0;
+                map[m][8 * part + 6] = b[6] + 0.5 * b8;
+                map[m][8 * part + 7] = b[7] + 9.0 * b9 / 16.0;
+            }
+    }
+};
+constexpr RefineExact refine_exact;
+
+// Weideman (1994), N = 32: w(z) for Im z > 0 to about 2e-14. With M = 2N,
 // L = sqrt(N / sqrt 2) and t = L tan(k pi / 2M), k = 1-M..M-1, the values are
 // Re FFT(fftshift([0, (L^2 + t^2) exp(-t^2)])) / 2M at indices N..1.
 constexpr double weideman_length = 4.756828460010884;
@@ -86,11 +149,185 @@ constexpr double weideman[] = {
     0.14060716226893757, 0.29544451071508704, 0.54601397206393409, 0.90192548936479955,
     1.3455441692345449, 1.8256696296324813, 2.2635372999002676, 2.5722534081245692,
 };
+
+// Weideman (1994), N = 40: w(z) for Im z >= 0.05 to < 8e-16 abs / < 6e-14 rel.
+constexpr double weideman40_length = 5.3182958969449885;
+constexpr double weideman40[] = {
+    -1.7782104277376346e-15, 1.2442163732423919e-15, 1.1330330646562234e-14, -5.394808429316202e-15,
+    -7.0794779778713792e-14, 1.3636041457690459e-14, 4.5307339276301687e-13, 1.2009598791424322e-13,
+    -2.9076379707248684e-12, -2.7274182912151447e-12, 1.7714363309551116e-11, 3.4727332121065047e-11,
+    -9.0551299791741255e-11, -3.5632341521818489e-10, 2.1085999613035256e-10, 3.0177804921649453e-09,
+    3.2497465163316973e-09, -1.8315616800990142e-08, -6.3517734893991926e-08, 1.4198642359075642e-08,
+    5.9121369529110952e-07, 1.4835661133546716e-06, -1.0660138983310546e-06, -1.8007447144659883e-05,
+    -5.5913092642314872e-05, -3.9393631454787331e-05, 0.0004398070159869397, 0.0027054056330738348,
+    0.010048186242783461, 0.029202916471241864, 0.071823617790743227, 0.15504263802479484,
+    0.29989437996150048, 0.5266528988277086, 0.8472174576593815, 1.2563815675765131,
+    1.7253830848179779, 2.2015137948783119, 2.6160541527618606, 2.8996245093897053,
+};
+
+// NEON-vectorized evaluation of w(u[k] + i*y) for k = 0..n-1 (even n or padded up to max_centres).
+template <bool HighPrecision>
+void eval_centres_neon(double y, uint32_t n, int small_y_terms, double* re, double* im) noexcept {
+    const Axis& nodes = axis();
+    const double* u = nodes.u;
+    const uint32_t nv = (n + 1) & ~1u;
+    if (y < 0.1) {
+        alignas(64) double a0[Axis::count], b0[Axis::count], re1[Axis::count], im1[Axis::count];
+        const float64x2_t vy = vdupq_n_f64(y), vneg_y = vdupq_n_f64(-y);
+        const float64x2_t vneg2 = vdupq_n_f64(-2.0), v2inv = vdupq_n_f64(2.0 * inv_sqrt_pi);
+        for (uint32_t k = 0; k < nv; k += 2) {
+            const float64x2_t vu = vld1q_f64(u + k);
+            const float64x2_t va = vld1q_f64(nodes.real + k), vb = vld1q_f64(nodes.imaginary + k);
+            const float64x2_t vneg2u = vmulq_f64(vneg2, vu);
+            const float64x2_t vr1 = vmulq_f64(vneg_y, vfmaq_f64(v2inv, vneg2u, vb));
+            const float64x2_t vi1 = vmulq_f64(vy, vmulq_f64(vneg2u, va));
+            vst1q_f64(a0 + k, va);
+            vst1q_f64(b0 + k, vb);
+            vst1q_f64(re1 + k, vr1);
+            vst1q_f64(im1 + k, vi1);
+            vst1q_f64(re + k, vaddq_f64(va, vr1));
+            vst1q_f64(im + k, vaddq_f64(vb, vi1));
+        }
+        for (int m = 1; m < small_y_terms; ++m) {
+            const float64x2_t vf = vdupq_n_f64(2.0 * y / (m + 1)), vg = vdupq_n_f64(2.0 * y * y / (m + 1));
+            for (uint32_t k = 0; k < nv; k += 2) {
+                const float64x2_t v = vmulq_f64(vf, vld1q_f64(u + k));
+                const float64x2_t vr1 = vld1q_f64(re1 + k), vi1 = vld1q_f64(im1 + k);
+                const float64x2_t va = vfmaq_f64(vmulq_f64(vg, vld1q_f64(a0 + k)), v, vi1);
+                const float64x2_t vb = vfmsq_f64(vmulq_f64(vg, vld1q_f64(b0 + k)), v, vr1);
+                vst1q_f64(a0 + k, vr1);
+                vst1q_f64(b0 + k, vi1);
+                vst1q_f64(re1 + k, va);
+                vst1q_f64(im1 + k, vb);
+                vst1q_f64(re + k, vaddq_f64(vld1q_f64(re + k), va));
+                vst1q_f64(im + k, vaddq_f64(vld1q_f64(im + k), vb));
+            }
+        }
+    } else {
+        const double wlen = HighPrecision ? weideman40_length : weideman_length;
+        const double* const wcoef = HighPrecision ? weideman40 : weideman;
+        const size_t wcount = HighPrecision ? std::size(weideman40) : std::size(weideman);
+        const float64x2_t near = vdupq_n_f64(wlen + y), far = vdupq_n_f64(wlen - y);
+        const float64x2_t near2 = vmulq_f64(near, near), one = vdupq_n_f64(1.0);
+        const float64x2_t two = vdupq_n_f64(2.0), vinv = vdupq_n_f64(inv_sqrt_pi);
+        // Evaluate 4 centres (2 float64x2_t vectors) at a time completely in registers!
+        uint32_t k = 0;
+        for (; k + 4 <= nv; k += 4) {
+            const float64x2_t u0 = vld1q_f64(u + k), u1 = vld1q_f64(u + k + 2);
+            const float64x2_t n0 = vdivq_f64(one, vfmaq_f64(near2, u0, u0));
+            const float64x2_t n1 = vdivq_f64(one, vfmaq_f64(near2, u1, u1));
+            const float64x2_t qr0 = vmulq_f64(near, n0), qi0 = vmulq_f64(u0, n0);
+            const float64x2_t qr1 = vmulq_f64(near, n1), qi1 = vmulq_f64(u1, n1);
+            const float64x2_t zr0 = vfmsq_f64(vmulq_f64(far, qr0), u0, qi0);
+            const float64x2_t zi0 = vfmaq_f64(vmulq_f64(far, qi0), u0, qr0);
+            const float64x2_t zr1 = vfmsq_f64(vmulq_f64(far, qr1), u1, qi1);
+            const float64x2_t zi1 = vfmaq_f64(vmulq_f64(far, qi1), u1, qr1);
+            // Even/odd Horner using z^2 halves dependency chain latency!
+            const float64x2_t z2r0 = vfmsq_f64(vmulq_f64(zr0, zr0), zi0, zi0);
+            const float64x2_t z2i0 = vmulq_f64(two, vmulq_f64(zr0, zi0));
+            const float64x2_t z2r1 = vfmsq_f64(vmulq_f64(zr1, zr1), zi1, zi1);
+            const float64x2_t z2i1 = vmulq_f64(two, vmulq_f64(zr1, zi1));
+            float64x2_t er0 = vdupq_n_f64(wcoef[0]), ei0 = vdupq_n_f64(0.0);
+            float64x2_t or0 = vdupq_n_f64(wcoef[1]), oi0 = vdupq_n_f64(0.0);
+            float64x2_t er1 = er0, ei1 = ei0, or1 = or0, oi1 = oi0;
+            for (size_t j = 2; j < wcount; j += 2) {
+                const float64x2_t ce = vdupq_n_f64(wcoef[j]), co = vdupq_n_f64(wcoef[j + 1]);
+                const float64x2_t ter0 = vfmaq_f64(vfmsq_f64(ce, ei0, z2i0), er0, z2r0);
+                ei0 = vfmaq_f64(vmulq_f64(ei0, z2r0), er0, z2i0);
+                er0 = ter0;
+                const float64x2_t tor0 = vfmaq_f64(vfmsq_f64(co, oi0, z2i0), or0, z2r0);
+                oi0 = vfmaq_f64(vmulq_f64(oi0, z2r0), or0, z2i0);
+                or0 = tor0;
+                const float64x2_t ter1 = vfmaq_f64(vfmsq_f64(ce, ei1, z2i1), er1, z2r1);
+                ei1 = vfmaq_f64(vmulq_f64(ei1, z2r1), er1, z2i1);
+                er1 = ter1;
+                const float64x2_t tor1 = vfmaq_f64(vfmsq_f64(co, oi1, z2i1), or1, z2r1);
+                oi1 = vfmaq_f64(vmulq_f64(oi1, z2r1), or1, z2i1);
+                or1 = tor1;
+            }
+            const float64x2_t pr0 = vfmaq_f64(vfmsq_f64(or0, ei0, zi0), er0, zr0);
+            const float64x2_t pi0 = vfmaq_f64(vfmaq_f64(oi0, ei0, zr0), er0, zi0);
+            const float64x2_t pr1 = vfmaq_f64(vfmsq_f64(or1, ei1, zi1), er1, zr1);
+            const float64x2_t pi1 = vfmaq_f64(vfmaq_f64(oi1, ei1, zr1), er1, zi1);
+            const float64x2_t a0 = vfmaq_f64(vinv, two, vfmsq_f64(vmulq_f64(pr0, qr0), pi0, qi0));
+            const float64x2_t b0 = vmulq_f64(two, vfmaq_f64(vmulq_f64(pi0, qr0), pr0, qi0));
+            const float64x2_t a1 = vfmaq_f64(vinv, two, vfmsq_f64(vmulq_f64(pr1, qr1), pi1, qi1));
+            const float64x2_t b1 = vmulq_f64(two, vfmaq_f64(vmulq_f64(pi1, qr1), pr1, qi1));
+            vst1q_f64(re + k, vfmsq_f64(vmulq_f64(a0, qr0), b0, qi0));
+            vst1q_f64(im + k, vfmaq_f64(vmulq_f64(b0, qr0), a0, qi0));
+            vst1q_f64(re + k + 2, vfmsq_f64(vmulq_f64(a1, qr1), b1, qi1));
+            vst1q_f64(im + k + 2, vfmaq_f64(vmulq_f64(b1, qr1), a1, qi1));
+        }
+        for (; k < nv; k += 2) {
+            const float64x2_t u0 = vld1q_f64(u + k);
+            const float64x2_t n0 = vdivq_f64(one, vfmaq_f64(near2, u0, u0));
+            const float64x2_t qr0 = vmulq_f64(near, n0), qi0 = vmulq_f64(u0, n0);
+            const float64x2_t zr0 = vfmsq_f64(vmulq_f64(far, qr0), u0, qi0);
+            const float64x2_t zi0 = vfmaq_f64(vmulq_f64(far, qi0), u0, qr0);
+            float64x2_t r = vdupq_n_f64(0.0), imv = vdupq_n_f64(0.0);
+            for (size_t j = 0; j < wcount; ++j) {
+                const float64x2_t t = vfmaq_f64(vfmsq_f64(vdupq_n_f64(wcoef[j]), imv, zi0), r, zr0);
+                imv = vfmaq_f64(vmulq_f64(imv, zr0), r, zi0);
+                r = t;
+            }
+            const float64x2_t a0 = vfmaq_f64(vinv, two, vfmsq_f64(vmulq_f64(r, qr0), imv, qi0));
+            const float64x2_t b0 = vmulq_f64(two, vfmaq_f64(vmulq_f64(imv, qr0), r, qi0));
+            vst1q_f64(re + k, vfmsq_f64(vmulq_f64(a0, qr0), b0, qi0));
+            vst1q_f64(im + k, vfmaq_f64(vmulq_f64(b0, qr0), a0, qi0));
+        }
+    }
+}
+
+template <class Entry, class WidthT>
+class LineCache {
+public:
+    static std::shared_ptr<const Entry> get(WidthT sigma, WidthT gamma) {
+        static LineCache cache;
+        return cache.lookup(sigma, gamma);
+    }
+
+private:
+    static constexpr size_t capacity = 16;
+    struct Slot {
+        uint64_t k0 = 0, k1 = 0;
+        std::shared_ptr<const Entry> value;
+    };
+    static uint64_t bits_of(float v) noexcept { return std::bit_cast<uint32_t>(v); }
+    static uint64_t bits_of(double v) noexcept { return std::bit_cast<uint64_t>(v); }
+    std::shared_ptr<const Entry> lookup(WidthT sigma, WidthT gamma) {
+        const uint64_t k0 = bits_of(sigma), k1 = bits_of(gamma);
+        {
+            std::lock_guard lock(mutex_);
+            for (size_t i = 0; i < count_; ++i) {
+                if (slots_[i].k0 == k0 && slots_[i].k1 == k1) return slots_[i].value;
+            }
+        }
+        auto created = std::make_shared<const Entry>(sigma, gamma);
+        std::lock_guard lock(mutex_);
+        for (size_t i = 0; i < count_; ++i) {
+            if (slots_[i].k0 == k0 && slots_[i].k1 == k1) return slots_[i].value;
+        }
+        const size_t idx = count_ < capacity ? count_++ : (cursor_++ % capacity);
+        slots_[idx] = {k0, k1, created};
+        return created;
+    }
+
+    std::mutex mutex_;
+    std::array<Slot, capacity> slots_{};
+    size_t count_ = 0;
+    size_t cursor_ = 0;
+};
 } // namespace
+
+// ---- VoigtLine (float32 fast/refined) ---------------------------------------
 
 bool VoigtLine::supports(float sigma, float gamma) noexcept {
     const auto width = [](float v) { return v == 0 || (v >= 1e-8f && v <= 1e8f); };
     return width(sigma) && width(gamma);
+}
+
+std::shared_ptr<const VoigtLine> VoigtLine::get(float sigma, float gamma) {
+    return LineCache<VoigtLine, float>::get(sigma, gamma);
 }
 
 VoigtLine::VoigtLine(float sigma, float gamma) noexcept : sigma_(sigma) {
@@ -108,6 +345,9 @@ VoigtLine::VoigtLine(float sigma, float gamma) noexcept : sigma_(sigma) {
     const double y = gamma * inverse, scale = split * per_unit * inverse;
     scale_ = static_cast<float>(scale);
     scale_low_ = static_cast<float>(scale - scale_);
+    inv_scale_ = 1.0 / scale;
+    prescaled_ = (sigma >= 1e-4f && sigma <= 1e4f);
+    max_u2_ = static_cast<float>((0.501 * inv_scale_) * (0.501 * inv_scale_));
     double reach = 0; // of the table, in units of u
     if (gamma == 0) {
         // Up to where the profile nears the end of float32's normal range;
@@ -123,88 +363,72 @@ VoigtLine::VoigtLine(float sigma, float gamma) noexcept : sigma_(sigma) {
     if (centres) build_table(y, amplitude, centres);
 }
 
-// Taylor coefficients of the profile around each centre z = u + iy, from
-// w' = -2 z w + 2i/sqrt(pi) and its derivatives, re-expanded over the
-// intervals between the centres.
 void VoigtLine::build_table(double y, double amplitude, uint32_t n) noexcept {
     const Axis& nodes = axis();
     const double* u = nodes.u;
-    double re[max_centres], im[max_centres], re1[max_centres], im1[max_centres];
-    if (y < 0.1) {
-        // Re w is small next to Im w in the wings; expand from the axis, where
-        // it is known to full relative accuracy: terms (iy)^m w^(m)(u) / m!.
-        double a0[max_centres], b0[max_centres];
-        for (uint32_t k = 0; k < n; ++k) {
-            a0[k] = nodes.real[k];
-            b0[k] = nodes.imaginary[k];
-            re1[k] = -y * fma(-2 * u[k], b0[k], 2 * inv_sqrt_pi);
-            im1[k] = y * (-2 * u[k] * a0[k]);
-            re[k] = a0[k] + re1[k];
-            im[k] = b0[k] + im1[k];
-        }
-        const int last = y < 1e-3 ? 4 : 12;
-        for (int m = 1; m < last; ++m) {
-            const double f = 2 * y / (m + 1), g = 2 * y * y / (m + 1);
-            for (uint32_t k = 0; k < n; ++k) {
-                const double v = f * u[k], a = fma(v, im1[k], g * a0[k]), b = fma(-v, re1[k], g * b0[k]);
-                a0[k] = re1[k], b0[k] = im1[k], re1[k] = a, im1[k] = b;
-                re[k] += a;
-                im[k] += b;
-            }
-        }
-    } else {
-        double zr[max_centres], zi[max_centres], qr[max_centres], qi[max_centres];
-        const double near = weideman_length + y, far = weideman_length - y;
-        for (uint32_t k = 0; k < n; ++k) {
-            const double norm = 1 / fma(u[k], u[k], near * near);
-            qr[k] = near * norm; // 1 / (L - iz)
-            qi[k] = u[k] * norm;
-            zr[k] = fma(far, qr[k], -u[k] * qi[k]);
-            zi[k] = fma(far, qi[k], u[k] * qr[k]);
-            re[k] = im[k] = 0;
-        }
-        for (const double c : weideman)
-            for (uint32_t k = 0; k < n; ++k) {
-                const double t = fma(re[k], zr[k], fma(-im[k], zi[k], c));
-                im[k] = fma(re[k], zi[k], im[k] * zr[k]);
-                re[k] = t;
-            }
-        for (uint32_t k = 0; k < n; ++k) {
-            const double a = 2 * fma(re[k], qr[k], -im[k] * qi[k]) + inv_sqrt_pi, b = 2 * fma(re[k], qi[k], im[k] * qr[k]);
-            re[k] = fma(a, qr[k], -b * qi[k]);
-            im[k] = fma(a, qi[k], b * qr[k]);
-        }
-    }
+    alignas(64) double re[max_centres], im[max_centres], re1[max_centres], im1[max_centres];
+    eval_centres_neon<false>(y, n, y < 1e-3 ? 4 : 12, re, im);
+
     constexpr uint32_t terms = 8;
     constexpr double h = 1.0 / per_unit;
-    double c[terms][max_centres];
-    for (uint32_t k = 0; k < n; ++k) {
-        re1[k] = -2 * h * fma(u[k], re[k], -y * im[k]);
-        im1[k] = fma(-2 * h, fma(u[k], im[k], y * re[k]), 2 * h * inv_sqrt_pi);
-        c[0][k] = amplitude * re[k];
-        c[1][k] = amplitude * re1[k];
+    alignas(64) double c[terms][max_centres];
+    const uint32_t nv = (n + 1) & ~1u;
+    const float64x2_t vy = vdupq_n_f64(y), vamp = vdupq_n_f64(amplitude);
+    const float64x2_t vneg2h = vdupq_n_f64(-2.0 * h), v2hinv = vdupq_n_f64(2.0 * h * inv_sqrt_pi);
+    for (uint32_t k = 0; k < nv; k += 2) {
+        const float64x2_t vu = vld1q_f64(u + k), vr = vld1q_f64(re + k), vi = vld1q_f64(im + k);
+        const float64x2_t vr1 = vmulq_f64(vneg2h, vfmsq_f64(vmulq_f64(vu, vr), vy, vi));
+        const float64x2_t vi1 = vfmaq_f64(v2hinv, vneg2h, vfmaq_f64(vmulq_f64(vy, vr), vu, vi));
+        vst1q_f64(re1 + k, vr1);
+        vst1q_f64(im1 + k, vi1);
+        vst1q_f64(c[0] + k, vmulq_f64(vamp, vr));
+        vst1q_f64(c[1] + k, vmulq_f64(vamp, vr1));
     }
     for (uint32_t m = 1; m + 1 < terms; ++m) {
-        const double f = -2 * h / (m + 1), g = f * h;
-        for (uint32_t k = 0; k < n; ++k) {
-            const double a = fma(f, fma(u[k], re1[k], -y * im1[k]), g * re[k]);
-            const double b = fma(f, fma(u[k], im1[k], y * re1[k]), g * im[k]);
-            re[k] = re1[k], im[k] = im1[k], re1[k] = a, im1[k] = b;
-            c[m + 1][k] = amplitude * a;
+        const float64x2_t vf = vdupq_n_f64(-2.0 * h / (m + 1)), vg = vdupq_n_f64(-2.0 * h * h / (m + 1));
+        for (uint32_t k = 0; k < nv; k += 2) {
+            const float64x2_t vu = vld1q_f64(u + k), vr = vld1q_f64(re + k), vi = vld1q_f64(im + k);
+            const float64x2_t vr1 = vld1q_f64(re1 + k), vi1 = vld1q_f64(im1 + k);
+            const float64x2_t va = vfmaq_f64(vmulq_f64(vg, vr), vf, vfmsq_f64(vmulq_f64(vu, vr1), vy, vi1));
+            const float64x2_t vb = vfmaq_f64(vmulq_f64(vg, vi), vf, vfmaq_f64(vmulq_f64(vy, vr1), vu, vi1));
+            vst1q_f64(re + k, vr1);
+            vst1q_f64(im + k, vi1);
+            vst1q_f64(re1 + k, va);
+            vst1q_f64(im1 + k, vb);
+            vst1q_f64(c[m + 1] + k, vmulq_f64(vamp, va));
         }
     }
-    // Each interval's cubic is a fixed linear map of the expansion around its centre.
     for (uint32_t k = 0; k < n; ++k) {
-        double cubic[4 * split] = {};
-        for (uint32_t m = 0; m < terms; ++m)
-            for (uint32_t j = 0; j < 4 * split; ++j) cubic[j] = fma(c[m][k], refine.map[m][j], cubic[j]);
-        for (uint32_t j = 0; j < 4 * split; ++j) table_[split * k + j / 4][j % 4] = static_cast<float>(cubic[j]);
+        float64x2_t acc[8];
+        const float64x2_t c0 = vdupq_n_f64(c[0][k]);
+        for (uint32_t j = 0; j < 8; ++j) acc[j] = vmulq_f64(c0, vld1q_f64(refine.map[0] + 2 * j));
+        for (uint32_t m = 1; m < terms; ++m) {
+            const float64x2_t cm = vdupq_n_f64(c[m][k]);
+            for (uint32_t j = 0; j < 8; ++j) acc[j] = vfmaq_f64(acc[j], cm, vld1q_f64(refine.map[m] + 2 * j));
+        }
+        const double scale_d = 1.0 / inv_scale_;
+        for (uint32_t p = 0; p < split; ++p) {
+            const uint32_t idx = split * k + p;
+            vst1q_f32(table_[idx], vcvt_high_f32_f64(vcvt_f32_f64(acc[2 * p]), acc[2 * p + 1]));
+            if (prescaled_) {
+                const double c0 = vgetq_lane_f64(acc[2 * p], 0), c1 = vgetq_lane_f64(acc[2 * p], 1);
+                const double c2 = vgetq_lane_f64(acc[2 * p + 1], 0), c3 = vgetq_lane_f64(acc[2 * p + 1], 1);
+                const double x_exact = (static_cast<double>(idx) + 0.5) * inv_scale_;
+                const float x_mid = static_cast<float>(x_exact);
+                const double dt = (static_cast<double>(x_mid) - x_exact) * scale_d;
+                const double p0 = c0 + dt * (c1 + dt * (c2 + dt * c3));
+                const double p1 = c1 + dt * (2.0 * c2 + 3.0 * dt * c3);
+                const double p2 = c2 + 3.0 * dt * c3;
+                const double s2 = scale_d * scale_d;
+                fast_table_[idx][0] = static_cast<float>(p0);
+                fast_table_[idx][1] = static_cast<float>(p1 * scale_d);
+                fast_table_[idx][2] = static_cast<float>(p2 * s2);
+                fast_table_[idx][3] = static_cast<float>(c3 * s2 * scale_d);
+            }
+        }
     }
 }
 
-// For |z| >= 8, w(z) = i/(sqrt(pi) z) (1 + 1/(2z^2) + 3/(2z^2)^2 + ...). With
-// m = max(8, y)^2 and s = m / (u^2 + y^2) in (0, 1], Re w = y/(sqrt(pi) m) s P(s)
-// where P is close to 1; interpolate it by a polynomial of degree 7.
 void VoigtLine::build_wings(double y, double amplitude) noexcept {
     constexpr int count = 8;
     static constexpr double at[count] = { // Chebyshev points of [0, 1]
@@ -214,7 +438,6 @@ void VoigtLine::build_wings(double y, double amplitude) noexcept {
     const double m = std::max(wings_from * wings_from, y * y);
     double value[count];
     for (int i = 0; i < count; ++i) {
-        // 1/(2 z^2), and the real part divided by that of the leading term.
         const double r = at[i] / m, u = std::sqrt(std::max(m / at[i] - y * y, 0.0));
         const double qr = 0.5 * (u * u - y * y) * r * r, qi = -u * y * r * r;
         double tr = 1, ti = 0, sr = 1, si = 0;
@@ -227,7 +450,6 @@ void VoigtLine::build_wings(double y, double amplitude) noexcept {
         }
         value[i] = sr - u / y * si;
     }
-    // Newton's divided differences, then powers of s.
     for (int j = 1; j < count; ++j)
         for (int i = count - 1; i >= j; --i) value[i] = (value[i] - value[i - 1]) / (at[i] - at[i - j]);
     double power[count] = {value[count - 1]};
@@ -241,8 +463,6 @@ void VoigtLine::build_wings(double y, double amplitude) noexcept {
     wing_shift_ = static_cast<float>(y * y / m);
 }
 
-// Positions the vector loops leave out: the Gaussian where float32 runs out of
-// normal numbers (rounded from double precision, as SciPy does), and widths of zero.
 void VoigtLine::finish(const float* x, uint32_t count, float* out) const noexcept {
     for (uint32_t i = 0; i < count; ++i) {
         if (kind_ == Kind::delta) {
@@ -254,7 +474,6 @@ void VoigtLine::finish(const float* x, uint32_t count, float* out) const noexcep
     }
 }
 
-// One block with |x| in [lowest, highest], in whichever regions that spans.
 void VoigtLine::block(const float* x, float* out, float lowest, float highest) const noexcept {
     const float32x4_t scale = vdupq_n_f32(scale_), low = vdupq_n_f32(scale_low_), minus_half = vdupq_n_f32(-0.5f);
     const auto lookup = [&](float32x4_t a, float32x4_t position) {
@@ -267,15 +486,19 @@ void VoigtLine::block(const float* x, float* out, float lowest, float highest) c
         const float32x4_t c0 = vreinterpretq_f32_f64(vtrn1q_f64(e01, e23)), c1 = vreinterpretq_f32_f64(vtrn1q_f64(o01, o23));
         const float32x4_t c2 = vreinterpretq_f32_f64(vtrn2q_f64(e01, e23)), c3 = vreinterpretq_f32_f64(vtrn2q_f64(o01, o23));
         const float32x4_t t = vfmaq_f32(vfmaq_f32(vsubq_f32(minus_half, vcvtq_f32_u32(k)), a, scale), a, low);
-        return vfmaq_f32(c0, t, vfmaq_f32(c1, t, vfmaq_f32(c2, t, c3)));
+        const float32x4_t t2 = vmulq_f32(t, t);
+        return vfmaq_f32(vfmaq_f32(c0, t, c1), t2, vfmaq_f32(c2, t, c3));
     };
     const float32x4_t wing_scale = vdupq_n_f32(wing_scale_), wing_shift = vdupq_n_f32(wing_shift_), one = vdupq_n_f32(1);
     const auto wing = [&](float32x4_t a) {
         const float32x4_t v = vmulq_f32(a, wing_scale);
         const float32x4_t s = vdivq_f32(one, vfmaq_f32(wing_shift, v, v));
-        float32x4_t p = vdupq_n_f32(wings_[7]);
-        for (int j = 6; j >= 0; --j) p = vfmaq_f32(vdupq_n_f32(wings_[j]), s, p);
-        return vmulq_f32(s, p);
+        const float32x4_t s2 = vmulq_f32(s, s), s4 = vmulq_f32(s2, s2);
+        const float32x4_t p01 = vfmaq_f32(vdupq_n_f32(wings_[0]), s, vdupq_n_f32(wings_[1]));
+        const float32x4_t p23 = vfmaq_f32(vdupq_n_f32(wings_[2]), s, vdupq_n_f32(wings_[3]));
+        const float32x4_t p45 = vfmaq_f32(vdupq_n_f32(wings_[4]), s, vdupq_n_f32(wings_[5]));
+        const float32x4_t p67 = vfmaq_f32(vdupq_n_f32(wings_[6]), s, vdupq_n_f32(wings_[7]));
+        return vmulq_f32(s, vfmaq_f32(vfmaq_f32(p01, s2, p23), s4, vfmaq_f32(p45, s2, p67)));
     };
     const float32x4_t end = vdupq_n_f32(intervals_);
     if (kind_ == Kind::delta) {
@@ -303,37 +526,130 @@ void VoigtLine::block(const float* x, float* out, float lowest, float highest) c
     }
 }
 
-bool VoigtLine::evaluate(const float* x, uint64_t count, float* out) const noexcept {
+template <bool Stream>
+bool VoigtLine::evaluate_impl(const float* x, uint64_t count, float* out) const noexcept {
     const float32x4_t scale = vdupq_n_f32(scale_), low = vdupq_n_f32(scale_low_);
-    float padded[block_size], results[block_size];
-    for (uint64_t first = 0; first < count; first += block_size) {
-        const uint64_t n = std::min<uint64_t>(block_size, count - first);
+    const float32x4_t half_vec = vdupq_n_f32(0.5f), one_vec = vdupq_n_f32(1.0f);
+    const auto eval_same_k_fast = [&](const float* in, float* to, uint32_t begin, uint32_t end, uint32_t k,
+                                      float32x4_t& far0, float32x4_t& far1, float32x4_t& far2,
+                                      float32x4_t& far3) __attribute__((always_inline)) {
+        const float32x4_t row = vld1q_f32(fast_table_[k]);
+        const float32x4_t x_mid = vdupq_n_f32(static_cast<float>((static_cast<double>(k) + 0.5) * inv_scale_));
+        const float32x4_t d0 = vdupq_laneq_f32(row, 0), d2 = vdupq_laneq_f32(row, 2);
+        for (uint32_t i = begin; i < end; i += 16) {
+            const float32x4_t u0 = vsubq_f32(vabsq_f32(vld1q_f32(in + i)), x_mid);
+            const float32x4_t u1 = vsubq_f32(vabsq_f32(vld1q_f32(in + i + 4)), x_mid);
+            const float32x4_t u2 = vsubq_f32(vabsq_f32(vld1q_f32(in + i + 8)), x_mid);
+            const float32x4_t u3 = vsubq_f32(vabsq_f32(vld1q_f32(in + i + 12)), x_mid);
+            const float32x4_t u0_2 = vmulq_f32(u0, u0), u1_2 = vmulq_f32(u1, u1);
+            const float32x4_t u2_2 = vmulq_f32(u2, u2), u3_2 = vmulq_f32(u3, u3);
+            far0 = vmaxq_f32(far0, u0_2);
+            far1 = vmaxq_f32(far1, u1_2);
+            far2 = vmaxq_f32(far2, u2_2);
+            far3 = vmaxq_f32(far3, u3_2);
+            const float32x4_t s0 = vfmaq_f32(vfmaq_laneq_f32(d0, u0, row, 1), u0_2, vfmaq_laneq_f32(d2, u0, row, 3));
+            const float32x4_t s1 = vfmaq_f32(vfmaq_laneq_f32(d0, u1, row, 1), u1_2, vfmaq_laneq_f32(d2, u1, row, 3));
+            const float32x4_t s2 = vfmaq_f32(vfmaq_laneq_f32(d0, u2, row, 1), u2_2, vfmaq_laneq_f32(d2, u2, row, 3));
+            const float32x4_t s3 = vfmaq_f32(vfmaq_laneq_f32(d0, u3, row, 1), u3_2, vfmaq_laneq_f32(d2, u3, row, 3));
+            store_f32_pair<Stream>(to + i, s0, s1);
+            store_f32_pair<Stream>(to + i + 8, s2, s3);
+        }
+    };
+    const auto eval_same_k = [&](const float* in, float* to, uint32_t begin, uint32_t end, uint32_t k,
+                                 float32x4_t& far0, float32x4_t& far1, float32x4_t& far2,
+                                 float32x4_t& far3) __attribute__((always_inline)) {
+        const float32x4_t row = vld1q_f32(table_[k]), centre = vdupq_n_f32(-(static_cast<float>(k) + 0.5f));
+        const float32x4_t c0 = vdupq_laneq_f32(row, 0), c2 = vdupq_laneq_f32(row, 2);
+        for (uint32_t i = begin; i < end; i += 16) {
+            const float32x4_t a0 = vabsq_f32(vld1q_f32(in + i));
+            const float32x4_t a1 = vabsq_f32(vld1q_f32(in + i + 4));
+            const float32x4_t a2 = vabsq_f32(vld1q_f32(in + i + 8));
+            const float32x4_t a3 = vabsq_f32(vld1q_f32(in + i + 12));
+            const float32x4_t t0 = vfmaq_f32(vfmaq_f32(centre, a0, scale), a0, low);
+            const float32x4_t t1 = vfmaq_f32(vfmaq_f32(centre, a1, scale), a1, low);
+            const float32x4_t t2 = vfmaq_f32(vfmaq_f32(centre, a2, scale), a2, low);
+            const float32x4_t t3 = vfmaq_f32(vfmaq_f32(centre, a3, scale), a3, low);
+            const float32x4_t t0_2 = vmulq_f32(t0, t0), t1_2 = vmulq_f32(t1, t1);
+            const float32x4_t t2_2 = vmulq_f32(t2, t2), t3_2 = vmulq_f32(t3, t3);
+            far0 = vmaxq_f32(far0, t0_2);
+            far1 = vmaxq_f32(far1, t1_2);
+            far2 = vmaxq_f32(far2, t2_2);
+            far3 = vmaxq_f32(far3, t3_2);
+            const float32x4_t s0 = vfmaq_f32(vfmaq_laneq_f32(c0, t0, row, 1), t0_2, vfmaq_laneq_f32(c2, t0, row, 3));
+            const float32x4_t s1 = vfmaq_f32(vfmaq_laneq_f32(c0, t1, row, 1), t1_2, vfmaq_laneq_f32(c2, t1, row, 3));
+            const float32x4_t s2 = vfmaq_f32(vfmaq_laneq_f32(c0, t2, row, 1), t2_2, vfmaq_laneq_f32(c2, t2, row, 3));
+            const float32x4_t s3 = vfmaq_f32(vfmaq_laneq_f32(c0, t3, row, 1), t3_2, vfmaq_laneq_f32(c2, t3, row, 3));
+            store_f32_pair<Stream>(to + i, s0, s1);
+            store_f32_pair<Stream>(to + i + 8, s2, s3);
+        }
+    };
+
+    const uint64_t full = count & ~uint64_t{block_size - 1};
+    for (uint64_t first = 0; first < full; first += block_size) {
         const float* in = x + first;
         float* to = out + first;
-        if (n < block_size) { // the end runs through a padded copy
-            std::copy_n(in, n, padded);
-            std::fill(padded + n, padded + block_size, padded[0]);
-            in = padded;
-            to = results;
-        }
-        // Neighbouring positions usually share an interval. If the two ends do,
-        // evaluate its cubic and confirm that every position belonged to it.
         bool done = false;
         const float start = std::fabs(in[0]) * scale_, stop = std::fabs(in[block_size - 1]) * scale_;
-        if (start < intervals_ && stop < intervals_ && static_cast<uint32_t>(start) == static_cast<uint32_t>(stop)) {
-            const uint32_t k = static_cast<uint32_t>(start);
-            const float32x4_t row = vld1q_f32(table_[k]), centre = vdupq_n_f32(-(static_cast<float>(k) + 0.5f));
-            const float32x4_t c0 = vdupq_laneq_f32(row, 0), c1 = vdupq_laneq_f32(row, 1);
-            const float32x4_t c2 = vdupq_laneq_f32(row, 2), c3 = vdupq_laneq_f32(row, 3);
-            float32x4_t far[4] = {vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0)};
-            for (uint32_t i = 0; i < block_size; i += 16)
-                for (uint32_t j = 0; j < 4; ++j) {
-                    const float32x4_t a = vabsq_f32(vld1q_f32(in + i + 4 * j));
-                    const float32x4_t t = vfmaq_f32(vfmaq_f32(centre, a, scale), a, low);
-                    far[j] = vmaxq_f32(far[j], vabsq_f32(t)); // keeps NaN
-                    vst1q_f32(to + i + 4 * j, vfmaq_f32(c0, t, vfmaq_f32(c1, t, vfmaq_f32(c2, t, c3))));
+        if (start < intervals_ && stop < intervals_) {
+            const uint32_t ks = static_cast<uint32_t>(start), ke = static_cast<uint32_t>(stop);
+            if (ks == ke) {
+                float32x4_t far0 = vdupq_n_f32(0), far1 = vdupq_n_f32(0), far2 = vdupq_n_f32(0), far3 = vdupq_n_f32(0);
+                if (prescaled_) {
+                    eval_same_k_fast(in, to, 0, block_size, ks, far0, far1, far2, far3);
+                    done = vmaxvq_f32(vmaxq_f32(vmaxq_f32(far0, far1), vmaxq_f32(far2, far3))) <= max_u2_;
+                } else {
+                    eval_same_k(in, to, 0, block_size, ks, far0, far1, far2, far3);
+                    done = vmaxvq_f32(vmaxq_f32(vmaxq_f32(far0, far1), vmaxq_f32(far2, far3))) <= 0.251001f;
                 }
-            done = vmaxvq_f32(vmaxq_f32(vmaxq_f32(far[0], far[1]), vmaxq_f32(far[2], far[3]))) <= 0.501f;
+            } else if (ks + 1 == ke || ke + 1 == ks) {
+                const uint32_t k0 = ks < ke ? ks : ke;
+                const float thr = static_cast<float>(k0 + 1);
+                uint32_t m16 = 0;
+                if (ks < ke) {
+                    if (std::fabs(in[32]) * scale_ < thr) m16 += 32;
+                    if (std::fabs(in[m16 + 16]) * scale_ < thr) m16 += 16;
+                } else {
+                    if (std::fabs(in[32]) * scale_ >= thr) m16 += 32;
+                    if (std::fabs(in[m16 + 16]) * scale_ >= thr) m16 += 16;
+                }
+                float32x4_t far0 = vdupq_n_f32(0), far1 = vdupq_n_f32(0), far2 = vdupq_n_f32(0), far3 = vdupq_n_f32(0);
+                if (prescaled_) {
+                    if (m16 > 0) eval_same_k_fast(in, to, 0, m16, ks, far0, far1, far2, far3);
+                    if (m16 + 16 < block_size) eval_same_k_fast(in, to, m16 + 16, block_size, ke, far0, far1, far2, far3);
+                } else {
+                    if (m16 > 0) eval_same_k(in, to, 0, m16, ks, far0, far1, far2, far3);
+                    if (m16 + 16 < block_size) eval_same_k(in, to, m16 + 16, block_size, ke, far0, far1, far2, far3);
+                }
+                const float far_limit = prescaled_ ? max_u2_ : 0.251001f;
+                const bool sides_ok = vmaxvq_f32(vmaxq_f32(vmaxq_f32(far0, far1), vmaxq_f32(far2, far3))) <= far_limit;
+                if (sides_ok) {
+                    const float32x4_t r0 = vld1q_f32(table_[k0]), r1 = vld1q_f32(table_[k0 + 1]);
+                    const float32x4_t a0 = vdupq_laneq_f32(r0, 0), a1 = vdupq_laneq_f32(r0, 1);
+                    const float32x4_t a2 = vdupq_laneq_f32(r0, 2), a3 = vdupq_laneq_f32(r0, 3);
+                    const float32x4_t b0 = vdupq_laneq_f32(r1, 0), b1 = vdupq_laneq_f32(r1, 1);
+                    const float32x4_t b2 = vdupq_laneq_f32(r1, 2), b3 = vdupq_laneq_f32(r1, 3);
+                    const float32x4_t centre0 = vdupq_n_f32(-(static_cast<float>(k0) + 0.5f));
+                    float32x4_t ft0 = vdupq_n_f32(0), ft1 = vdupq_n_f32(0);
+                    for (uint32_t i = m16; i < m16 + 16; i += 8) {
+                        const float32x4_t x0 = vabsq_f32(vld1q_f32(in + i));
+                        const float32x4_t x1 = vabsq_f32(vld1q_f32(in + i + 4));
+                        const float32x4_t u0 = vfmaq_f32(vfmaq_f32(centre0, x0, scale), x0, low);
+                        const float32x4_t u1 = vfmaq_f32(vfmaq_f32(centre0, x1, scale), x1, low);
+                        const uint32x4_t in0 = vcleq_f32(u0, half_vec), in1 = vcleq_f32(u1, half_vec);
+                        const float32x4_t t0 = vbslq_f32(in0, u0, vsubq_f32(u0, one_vec));
+                        const float32x4_t t1 = vbslq_f32(in1, u1, vsubq_f32(u1, one_vec));
+                        const float32x4_t t0_2 = vmulq_f32(t0, t0), t1_2 = vmulq_f32(t1, t1);
+                        ft0 = vmaxq_f32(ft0, t0_2);
+                        ft1 = vmaxq_f32(ft1, t1_2);
+                        const float32x4_t s0 = vfmaq_f32(vfmaq_f32(vbslq_f32(in0, a0, b0), t0, vbslq_f32(in0, a1, b1)),
+                                                         t0_2, vfmaq_f32(vbslq_f32(in0, a2, b2), t0, vbslq_f32(in0, a3, b3)));
+                        const float32x4_t s1 = vfmaq_f32(vfmaq_f32(vbslq_f32(in1, a0, b0), t1, vbslq_f32(in1, a1, b1)),
+                                                         t1_2, vfmaq_f32(vbslq_f32(in1, a2, b2), t1, vbslq_f32(in1, a3, b3)));
+                        store_f32_pair<Stream>(to + i, s0, s1);
+                    }
+                    done = vmaxvq_f32(vmaxq_f32(ft0, ft1)) <= 0.251001f;
+                }
+            }
         }
         if (!done) {
             float32x4_t small[2], large[2];
@@ -348,13 +664,533 @@ bool VoigtLine::evaluate(const float* x, uint64_t count, float* out) const noexc
             if (!(highest <= position_limit)) return false;
             block(in, to, vminvq_f32(vminq_f32(small[0], small[1])), highest);
         }
-        if (n < block_size) std::copy_n(results, n, out + first);
+    }
+    if (full < count) {
+        const uint64_t n = count - full;
+        float padded[block_size], results[block_size];
+        std::copy_n(x + full, n, padded);
+        std::fill(padded + n, padded + block_size, padded[0]);
+        float32x4_t small[2], large[2];
+        small[0] = small[1] = large[0] = large[1] = vabsq_f32(vld1q_f32(padded));
+        for (uint32_t i = 0; i < block_size; i += 8)
+            for (uint32_t j = 0; j < 2; ++j) {
+                const float32x4_t a = vabsq_f32(vld1q_f32(padded + i + 4 * j));
+                small[j] = vminq_f32(small[j], a);
+                large[j] = vmaxq_f32(large[j], a);
+            }
+        const float highest = vmaxvq_f32(vmaxq_f32(large[0], large[1]));
+        if (!(highest <= position_limit)) return false;
+        block(padded, results, vminvq_f32(vminq_f32(small[0], small[1])), highest);
+        std::copy_n(results, n, out + full);
     }
     return true;
 }
+
+bool VoigtLine::evaluate(const float* x, uint64_t count, float* out, bool stream) const noexcept {
+    if (stream && (reinterpret_cast<uintptr_t>(out) & 15u) == 0)
+        return evaluate_impl<true>(x, count, out);
+    return evaluate_impl<false>(x, count, out);
+}
+
+// ---- VoigtLineExact (bit-exact float32 verified from double precision + fast float64) ------
+
+bool VoigtLineExact::supports(double sigma, double gamma) noexcept {
+    const auto positive = [](double v) { return v >= 1e-7 && v <= 1e7; };
+    if (sigma == 0.0) return positive(gamma);
+    if (gamma == 0.0) return positive(sigma);
+    return positive(sigma) && positive(gamma);
+}
+
+std::shared_ptr<const VoigtLineExact> VoigtLineExact::get(double sigma, double gamma) {
+    return LineCache<VoigtLineExact, double>::get(sigma, gamma);
+}
+
+VoigtLineExact::VoigtLineExact(double sigma, double gamma) noexcept : sigma_(sigma), gamma_(gamma) {
+    if (sigma == 0.0) {
+        kind_ = Kind::lorentzian;
+        wing_scale2_ = 1.0 / (gamma_ * gamma_);
+        wing_shift_ = 1.0;
+        wings_[0] = 1.0 / (std::numbers::pi * gamma_);
+        eps_ = 1e-12;
+        return;
+    }
+    const double inverse = std::numbers::sqrt2 / 2.0 / sigma_, amplitude = inv_sqrt_two_pi / sigma_;
+    const double y = gamma_ * inverse;
+    scale_ = split * per_unit * inverse;
+    double reach = 0.0;
+    if (gamma == 0.0) {
+        kind_ = Kind::gaussian;
+        reach = std::min(10.5, std::sqrt(std::max(0.0, 84.0 + std::log(amplitude))));
+        eps_ = 1e-11;
+    } else {
+        kind_ = Kind::table;
+        reach = std::sqrt(std::max(exact_wings_from * exact_wings_from - y * y, 0.0));
+        build_wings(y, amplitude);
+        // Weideman N=40 (y >= 0.1), small-y Taylor (y < 0.1), and 12-term wings all have
+        // <= 1e-13 relative error vs SciPy wofz; 5e-12 leaves a >25x safety margin.
+        eps_ = 5e-12;
+    }
+    const uint32_t centres = std::min(static_cast<uint32_t>(std::ceil(per_unit * reach)), max_centres);
+    intervals_ = static_cast<double>(split * centres);
+    if (centres) build_table(y, amplitude, centres);
+}
+
+void VoigtLineExact::build_table(double y, double amplitude, uint32_t n) noexcept {
+    const Axis& nodes = axis();
+    const double* u = nodes.u;
+    alignas(64) double re[max_centres], im[max_centres], re1[max_centres], im1[max_centres];
+    eval_centres_neon<true>(y, n, y < 1e-3 ? 10 : 28, re, im);
+
+    constexpr uint32_t terms = 10;
+    constexpr double h = 1.0 / per_unit;
+    alignas(64) double c[terms][max_centres];
+    const uint32_t nv = (n + 1) & ~1u;
+    const float64x2_t vy = vdupq_n_f64(y), vamp = vdupq_n_f64(amplitude);
+    const float64x2_t vneg2h = vdupq_n_f64(-2.0 * h), v2hinv = vdupq_n_f64(2.0 * h * inv_sqrt_pi);
+    for (uint32_t k = 0; k < nv; k += 2) {
+        const float64x2_t vu = vld1q_f64(u + k), vr = vld1q_f64(re + k), vi = vld1q_f64(im + k);
+        const float64x2_t vr1 = vmulq_f64(vneg2h, vfmsq_f64(vmulq_f64(vu, vr), vy, vi));
+        const float64x2_t vi1 = vfmaq_f64(v2hinv, vneg2h, vfmaq_f64(vmulq_f64(vy, vr), vu, vi));
+        vst1q_f64(re1 + k, vr1);
+        vst1q_f64(im1 + k, vi1);
+        vst1q_f64(c[0] + k, vmulq_f64(vamp, vr));
+        vst1q_f64(c[1] + k, vmulq_f64(vamp, vr1));
+    }
+    for (uint32_t m = 1; m + 1 < terms; ++m) {
+        const float64x2_t vf = vdupq_n_f64(-2.0 * h / (m + 1)), vg = vdupq_n_f64(-2.0 * h * h / (m + 1));
+        for (uint32_t k = 0; k < nv; k += 2) {
+            const float64x2_t vu = vld1q_f64(u + k), vr = vld1q_f64(re + k), vi = vld1q_f64(im + k);
+            const float64x2_t vr1 = vld1q_f64(re1 + k), vi1 = vld1q_f64(im1 + k);
+            const float64x2_t va = vfmaq_f64(vmulq_f64(vg, vr), vf, vfmsq_f64(vmulq_f64(vu, vr1), vy, vi1));
+            const float64x2_t vb = vfmaq_f64(vmulq_f64(vg, vi), vf, vfmaq_f64(vmulq_f64(vy, vr1), vu, vi1));
+            vst1q_f64(re + k, vr1);
+            vst1q_f64(im + k, vi1);
+            vst1q_f64(re1 + k, va);
+            vst1q_f64(im1 + k, vb);
+            vst1q_f64(c[m + 1] + k, vmulq_f64(vamp, va));
+        }
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        float64x2_t acc[8];
+        const float64x2_t c0 = vdupq_n_f64(c[0][k]);
+        for (uint32_t j = 0; j < 8; ++j) acc[j] = vmulq_f64(c0, vld1q_f64(refine_exact.map[0] + 2 * j));
+        for (uint32_t m = 1; m < terms; ++m) {
+            const float64x2_t cm = vdupq_n_f64(c[m][k]);
+            for (uint32_t j = 0; j < 8; ++j) acc[j] = vfmaq_f64(acc[j], cm, vld1q_f64(refine_exact.map[m] + 2 * j));
+        }
+        for (uint32_t j = 0; j < 4; ++j) {
+            vst1q_f64(table_[split * k + 0] + 2 * j, acc[j]);
+            vst1q_f64(table_[split * k + 1] + 2 * j, acc[4 + j]);
+        }
+    }
+}
+
+void VoigtLineExact::build_wings(double y, double amplitude) noexcept {
+    constexpr int count = wing_terms;
+    // Chebyshev points of [0, 1] for count = 12: 0.5 * (1 - cos((2*i + 1) * pi / 24))
+    static constexpr double at[count] = {
+        0.0042775692623750615, 0.03806023374435663, 0.10332332985438246, 0.19561928532885212,
+        0.30865828381745514, 0.43473690392356137, 0.5652630960764386, 0.6913417161825449,
+        0.8043807146711479, 0.8966766701456176, 0.9619397662556434, 0.9957224307376249
+    };
+    const double m = std::max(exact_wings_from * exact_wings_from, y * y);
+    double value[count];
+    for (int i = 0; i < count; ++i) {
+        const double r = at[i] / m, u = std::sqrt(std::max(m / at[i] - y * y, 0.0));
+        const double qr = 0.5 * (u * u - y * y) * r * r, qi = -u * y * r * r;
+        double tr = 1, ti = 0, sr = 1, si = 0;
+        for (int k = 1; k <= 24; ++k) {
+            const double a = (tr * qr - ti * qi) * (2 * k - 1);
+            ti = (tr * qi + ti * qr) * (2 * k - 1);
+            tr = a;
+            sr += tr;
+            si += ti;
+        }
+        value[i] = sr - u / y * si;
+    }
+    for (int j = 1; j < count; ++j)
+        for (int i = count - 1; i >= j; --i) value[i] = (value[i] - value[i - 1]) / (at[i] - at[i - j]);
+    double power[count] = {value[count - 1]};
+    for (int i = count - 2; i >= 0; --i) {
+        for (int j = count - 1; j > 0; --j) power[j] = power[j - 1] - at[i] * power[j];
+        power[0] = value[i] - at[i] * power[0];
+    }
+    const double peak = amplitude * inv_sqrt_pi * y / m;
+    for (int j = 0; j < count; ++j) wings_[j] = peak * power[j];
+    const double inv_s = std::numbers::sqrt2 / 2.0 / sigma_;
+    wing_scale2_ = (inv_s * inv_s) / m;
+    wing_shift_ = (y * y) / m;
+}
+
+void VoigtLineExact::fallback_block(const float* x, uint32_t n, float* out, sm_special_ternary kernel) const noexcept {
+    const float64x2_t one_minus = vdupq_n_f64(1.0 - eps_), one_plus = vdupq_n_f64(1.0 + eps_);
+    const float64x2_t min_val = vdupq_n_f64(1e-36), max_val = vdupq_n_f64(1e36);
+    const float64x2_t ws2 = vdupq_n_f64(wing_scale2_), wsh = vdupq_n_f64(wing_shift_), one = vdupq_n_f64(1.0);
+    const float64x2_t vscale = vdupq_n_f64(scale_), vhalf = vdupq_n_f64(0.5);
+
+    const auto eval_poly7 = [](float64x2_t t, const double* c) __attribute__((always_inline)) {
+        const float64x2_t t2 = vmulq_f64(t, t), t4 = vmulq_f64(t2, t2);
+        const float64x2_t p01 = vfmaq_f64(vdupq_n_f64(c[0]), t, vdupq_n_f64(c[1]));
+        const float64x2_t p23 = vfmaq_f64(vdupq_n_f64(c[2]), t, vdupq_n_f64(c[3]));
+        const float64x2_t p45 = vfmaq_f64(vdupq_n_f64(c[4]), t, vdupq_n_f64(c[5]));
+        const float64x2_t p67 = vfmaq_f64(vdupq_n_f64(c[6]), t, vdupq_n_f64(c[7]));
+        return vfmaq_f64(vfmaq_f64(p01, t2, p23), t4, vfmaq_f64(p45, t2, p67));
+    };
+    const auto eval_wing = [&](float64x2_t a) __attribute__((always_inline)) {
+        const float64x2_t s = vdivq_f64(one, vfmaq_f64(wsh, vmulq_f64(a, a), ws2));
+        if (kind_ == Kind::lorentzian) return vmulq_f64(s, vdupq_n_f64(wings_[0]));
+        const float64x2_t s2 = vmulq_f64(s, s), s4 = vmulq_f64(s2, s2), s8 = vmulq_f64(s4, s4);
+        const float64x2_t p01 = vfmaq_f64(vdupq_n_f64(wings_[0]), s, vdupq_n_f64(wings_[1]));
+        const float64x2_t p23 = vfmaq_f64(vdupq_n_f64(wings_[2]), s, vdupq_n_f64(wings_[3]));
+        const float64x2_t p45 = vfmaq_f64(vdupq_n_f64(wings_[4]), s, vdupq_n_f64(wings_[5]));
+        const float64x2_t p67 = vfmaq_f64(vdupq_n_f64(wings_[6]), s, vdupq_n_f64(wings_[7]));
+        const float64x2_t p89 = vfmaq_f64(vdupq_n_f64(wings_[8]), s, vdupq_n_f64(wings_[9]));
+        const float64x2_t p1011 = vfmaq_f64(vdupq_n_f64(wings_[10]), s, vdupq_n_f64(wings_[11]));
+        const float64x2_t lo = vfmaq_f64(vfmaq_f64(p01, s2, p23), s4, vfmaq_f64(p45, s2, p67));
+        const float64x2_t hi = vfmaq_f64(p89, s2, p1011);
+        return vmulq_f64(s, vfmaq_f64(lo, s8, hi));
+    };
+    const auto commit2 = [&](float64x2_t v, const float* src, float* dst) __attribute__((always_inline)) {
+        const float32x2_t flo = vcvt_f32_f64(vmulq_f64(v, one_minus));
+        const float32x2_t fhi = vcvt_f32_f64(vmulq_f64(v, one_plus));
+        const uint64x2_t ok = vandq_u64(vcgeq_f64(v, min_val), vcleq_f64(v, max_val));
+        const uint32x2_t ok32 = vmovn_u64(ok);
+        const uint32x2_t same = vceq_u32(vreinterpret_u32_f32(flo), vreinterpret_u32_f32(fhi));
+        const uint64_t bad = vget_lane_u64(vreinterpret_u64_u32(vmvn_u32(vand_u32(ok32, same))), 0);
+        vst1_f32(dst, flo);
+        if (bad) [[unlikely]] {
+            if (static_cast<uint32_t>(bad)) dst[0] = static_cast<float>(kernel(src[0], sigma_, gamma_, 0));
+            if (bad >> 32) dst[1] = static_cast<float>(kernel(src[1], sigma_, gamma_, 0));
+        }
+    };
+
+    uint32_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        const float64x2_t a = vabsq_f64(vcvt_f64_f32(vld1_f32(x + i)));
+        if (kind_ == Kind::lorentzian) {
+            commit2(eval_wing(a), x + i, out + i);
+            continue;
+        }
+        const float64x2_t pos = vmulq_f64(a, vscale);
+        const double p0 = vgetq_lane_f64(pos, 0), p1 = vgetq_lane_f64(pos, 1);
+        if (p0 < intervals_ && p1 < intervals_) {
+            const uint32_t k0 = static_cast<uint32_t>(p0), k1 = static_cast<uint32_t>(p1);
+            if (k0 == k1) {
+                const float64x2_t t = vsubq_f64(pos, vdupq_n_f64(static_cast<double>(k0) + 0.5));
+                commit2(eval_poly7(t, table_[k0]), x + i, out + i);
+            } else {
+                const double t0 = p0 - (static_cast<double>(k0) + 0.5);
+                const double t1 = p1 - (static_cast<double>(k1) + 0.5);
+                const double* c0 = table_[k0];
+                const double* c1 = table_[k1];
+                const float64x2_t t = vcombine_f64(vdup_n_f64(t0), vdup_n_f64(t1));
+                const float64x2_t t2 = vmulq_f64(t, t), t4 = vmulq_f64(t2, t2);
+                const auto pair = [](double u, double v) { return vcombine_f64(vdup_n_f64(u), vdup_n_f64(v)); };
+                const float64x2_t v01 = vfmaq_f64(pair(c0[0], c1[0]), t, pair(c0[1], c1[1]));
+                const float64x2_t v23 = vfmaq_f64(pair(c0[2], c1[2]), t, pair(c0[3], c1[3]));
+                const float64x2_t v45 = vfmaq_f64(pair(c0[4], c1[4]), t, pair(c0[5], c1[5]));
+                const float64x2_t v67 = vfmaq_f64(pair(c0[6], c1[6]), t, pair(c0[7], c1[7]));
+                commit2(vfmaq_f64(vfmaq_f64(v01, t2, v23), t4, vfmaq_f64(v45, t2, v67)), x + i, out + i);
+            }
+        } else if (kind_ == Kind::table && p0 >= intervals_ && p1 >= intervals_ &&
+                   vgetq_lane_f64(a, 0) <= position_limit && vgetq_lane_f64(a, 1) <= position_limit) {
+            commit2(eval_wing(a), x + i, out + i);
+        } else {
+            out[i] = static_cast<float>(kernel(x[i], sigma_, gamma_, 0));
+            out[i + 1] = static_cast<float>(kernel(x[i + 1], sigma_, gamma_, 0));
+        }
+    }
+    for (; i < n; ++i) out[i] = static_cast<float>(kernel(x[i], sigma_, gamma_, 0));
+    (void)vhalf;
+}
+
+template <bool Stream>
+void VoigtLineExact::evaluate_impl(const float* x, uint64_t count, float* out,
+                                   sm_special_ternary kernel) const noexcept {
+    if (kind_ == Kind::lorentzian) {
+        const float64x2_t one_minus = vdupq_n_f64(1.0 - eps_), one_plus = vdupq_n_f64(1.0 + eps_);
+        const float64x2_t min_val = vdupq_n_f64(1e-36), max_val = vdupq_n_f64(1e36);
+        const float64x2_t ws2 = vdupq_n_f64(wing_scale2_), one = vdupq_n_f64(1.0), peak = vdupq_n_f64(wings_[0]);
+        uint64_t i = 0;
+        for (; i + 4 <= count; i += 4) {
+            const float32x4_t vx = vld1q_f32(x + i);
+            const float64x2_t a0 = vcvt_f64_f32(vget_low_f32(vx)), a1 = vcvt_high_f64_f32(vx);
+            const float64x2_t v0 = vdivq_f64(peak, vfmaq_f64(one, vmulq_f64(a0, a0), ws2));
+            const float64x2_t v1 = vdivq_f64(peak, vfmaq_f64(one, vmulq_f64(a1, a1), ws2));
+            const float32x4_t flo = vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(v0, one_minus)), vmulq_f64(v1, one_minus));
+            const float32x4_t fhi = vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(v0, one_plus)), vmulq_f64(v1, one_plus));
+            const uint64x2_t ok0 = vandq_u64(vcgeq_f64(v0, min_val), vcleq_f64(v0, max_val));
+            const uint64x2_t ok1 = vandq_u64(vcgeq_f64(v1, min_val), vcleq_f64(v1, max_val));
+            const uint32x4_t ok = vuzp1q_u32(vreinterpretq_u32_u64(ok0), vreinterpretq_u32_u64(ok1));
+            const uint32x4_t bad = vmvnq_u32(vandq_u32(ok, vceqq_u32(vreinterpretq_u32_f32(flo), vreinterpretq_u32_f32(fhi))));
+            vst1q_f32(out + i, flo);
+            if (vmaxvq_u32(bad)) [[unlikely]] {
+                uint32_t lanes[4];
+                vst1q_u32(lanes, bad);
+                for (int l = 0; l < 4; ++l)
+                    if (lanes[l]) out[i + l] = static_cast<float>(kernel(x[i + l], sigma_, gamma_, 0));
+            }
+        }
+        for (; i < count; ++i) out[i] = static_cast<float>(kernel(x[i], sigma_, gamma_, 0));
+        return;
+    }
+
+    const float64x2_t vscale = vdupq_n_f64(scale_);
+    const float64x2_t one_minus = vdupq_n_f64(1.0 - eps_), one_plus = vdupq_n_f64(1.0 + eps_);
+
+    const auto eval_same_k = [&](const float* in, float* to, uint32_t begin, uint32_t end, uint32_t k,
+                                 float64x2_t& far0, float64x2_t& far1,
+                                 uint32x4_t& any_bad) __attribute__((always_inline)) {
+        const double* c = table_[k];
+        const float64x2_t c0 = vdupq_n_f64(c[0]), c1 = vdupq_n_f64(c[1]);
+        const float64x2_t c2 = vdupq_n_f64(c[2]), c3 = vdupq_n_f64(c[3]);
+        const float64x2_t c4 = vdupq_n_f64(c[4]), c5 = vdupq_n_f64(c[5]);
+        const float64x2_t c6 = vdupq_n_f64(c[6]), c7 = vdupq_n_f64(c[7]);
+        const float64x2_t centre = vdupq_n_f64(-(static_cast<double>(k) + 0.5));
+        const auto eval4 = [&](const float* p) __attribute__((always_inline)) -> float32x4_t {
+            const float32x4_t raw = vabsq_f32(vld1q_f32(p));
+            const float64x2_t a0 = vcvt_f64_f32(vget_low_f32(raw)), a1 = vcvt_high_f64_f32(raw);
+            const float64x2_t t0 = vfmaq_f64(centre, a0, vscale);
+            const float64x2_t t1 = vfmaq_f64(centre, a1, vscale);
+            const float64x2_t t0_2 = vmulq_f64(t0, t0), t0_4 = vmulq_f64(t0_2, t0_2);
+            const float64x2_t t1_2 = vmulq_f64(t1, t1), t1_4 = vmulq_f64(t1_2, t1_2);
+            far0 = vmaxq_f64(far0, t0_2);
+            far1 = vmaxq_f64(far1, t1_2);
+            const float64x2_t v0 = vfmaq_f64(
+                vfmaq_f64(vfmaq_f64(c0, t0, c1), t0_2, vfmaq_f64(c2, t0, c3)), t0_4,
+                vfmaq_f64(vfmaq_f64(c4, t0, c5), t0_2, vfmaq_f64(c6, t0, c7)));
+            const float64x2_t v1 = vfmaq_f64(
+                vfmaq_f64(vfmaq_f64(c0, t1, c1), t1_2, vfmaq_f64(c2, t1, c3)), t1_4,
+                vfmaq_f64(vfmaq_f64(c4, t1, c5), t1_2, vfmaq_f64(c6, t1, c7)));
+            const float32x4_t flo = vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(v0, one_minus)), vmulq_f64(v1, one_minus));
+            const float32x4_t fhi = vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(v0, one_plus)), vmulq_f64(v1, one_plus));
+            any_bad = vorrq_u32(any_bad, veorq_u32(vreinterpretq_u32_f32(flo), vreinterpretq_u32_f32(fhi)));
+            return flo;
+        };
+        if constexpr (Stream) {
+            for (uint32_t i = begin; i < end; i += 8) {
+                const float32x4_t r0 = eval4(in + i);
+                const float32x4_t r1 = eval4(in + i + 4);
+                store_f32_pair<true>(to + i, r0, r1);
+            }
+        } else {
+            for (uint32_t i = begin; i < end; i += 4) vst1q_f32(to + i, eval4(in + i));
+        }
+    };
+
+    const uint64_t full = count & ~uint64_t{block_size - 1};
+    for (uint64_t first = 0; first < full; first += block_size) {
+        const float* in = x + first;
+        float* to = out + first;
+        const double start = std::fabs(static_cast<double>(in[0])) * scale_;
+        const double stop = std::fabs(static_cast<double>(in[block_size - 1])) * scale_;
+        bool done = false;
+        if (start < intervals_ && stop < intervals_) {
+            const uint32_t ks = static_cast<uint32_t>(start), ke = static_cast<uint32_t>(stop);
+            if (ks == ke) {
+                if (table_[ks][0] >= 1e-20 && table_[ks][0] <= 1e30) {
+                    float64x2_t far0 = vdupq_n_f64(0.0), far1 = vdupq_n_f64(0.0);
+                    uint32x4_t any_bad = vdupq_n_u32(0);
+                    eval_same_k(in, to, 0, block_size, ks, far0, far1, any_bad);
+                    done = vmaxvq_f64(vmaxq_f64(far0, far1)) <= 0.251001 && !vmaxvq_u32(any_bad);
+                }
+            } else if ((ks + 1 == ke || ke + 1 == ks) &&
+                       table_[ks][0] >= 1e-20 && table_[ks][0] <= 1e30 &&
+                       table_[ke][0] >= 1e-20 && table_[ke][0] <= 1e30) {
+                const uint32_t k0 = ks < ke ? ks : ke;
+                const double thr = static_cast<double>(k0 + 1);
+                uint32_t m8 = 0;
+                if (ks < ke) {
+                    if (std::fabs(static_cast<double>(in[32])) * scale_ < thr) m8 += 32;
+                    if (std::fabs(static_cast<double>(in[m8 + 16])) * scale_ < thr) m8 += 16;
+                    if (std::fabs(static_cast<double>(in[m8 + 8])) * scale_ < thr) m8 += 8;
+                } else {
+                    if (std::fabs(static_cast<double>(in[32])) * scale_ >= thr) m8 += 32;
+                    if (std::fabs(static_cast<double>(in[m8 + 16])) * scale_ >= thr) m8 += 16;
+                    if (std::fabs(static_cast<double>(in[m8 + 8])) * scale_ >= thr) m8 += 8;
+                }
+                float64x2_t far0 = vdupq_n_f64(0.0), far1 = vdupq_n_f64(0.0);
+                uint32x4_t any_bad = vdupq_n_u32(0);
+                if (m8 > 0) eval_same_k(in, to, 0, m8, ks, far0, far1, any_bad);
+                if (m8 + 8 < block_size) eval_same_k(in, to, m8 + 8, block_size, ke, far0, far1, any_bad);
+                if (vmaxvq_f64(vmaxq_f64(far0, far1)) <= 0.251001 && !vmaxvq_u32(any_bad)) {
+                    fallback_block(in + m8, 8, to + m8, kernel);
+                    done = true;
+                }
+            }
+        }
+        if (!done) fallback_block(in, block_size, to, kernel);
+    }
+    if (full < count) fallback_block(x + full, static_cast<uint32_t>(count - full), out + full, kernel);
+}
+
+void VoigtLineExact::evaluate(const float* x, uint64_t count, float* out, sm_special_ternary kernel,
+                              bool stream) const noexcept {
+    if (stream && (reinterpret_cast<uintptr_t>(out) & 15u) == 0)
+        evaluate_impl<true>(x, count, out, kernel);
+    else
+        evaluate_impl<false>(x, count, out, kernel);
+}
+
+template <bool Stream>
+bool VoigtLineExact::evaluate_f64_impl(const double* x, uint64_t count, double* out) const noexcept {
+    if (kind_ == Kind::lorentzian) {
+        const float64x2_t ws2 = vdupq_n_f64(wing_scale2_), one = vdupq_n_f64(1.0), peak = vdupq_n_f64(wings_[0]);
+        uint64_t i = 0;
+        for (; i + 4 <= count; i += 4) {
+            const float64x2_t a0 = vabsq_f64(vld1q_f64(x + i)), a1 = vabsq_f64(vld1q_f64(x + i + 2));
+            if (!(vmaxvq_f64(vmaxq_f64(a0, a1)) <= 1e8)) return false;
+            store_f64_pair<Stream>(out + i, vdivq_f64(peak, vfmaq_f64(one, vmulq_f64(a0, a0), ws2)),
+                                   vdivq_f64(peak, vfmaq_f64(one, vmulq_f64(a1, a1), ws2)));
+        }
+        for (; i < count; ++i) {
+            const double a = std::fabs(x[i]);
+            if (!(a <= 1e8)) return false;
+            out[i] = wings_[0] / (1.0 + a * a * wing_scale2_);
+        }
+        return true;
+    }
+
+    const float64x2_t vscale = vdupq_n_f64(scale_);
+    const float64x2_t ws2 = vdupq_n_f64(wing_scale2_), wsh = vdupq_n_f64(wing_shift_), one = vdupq_n_f64(1.0);
+    const auto eval_wing = [&](float64x2_t a) __attribute__((always_inline)) {
+        const float64x2_t s = vdivq_f64(one, vfmaq_f64(wsh, vmulq_f64(a, a), ws2));
+        const float64x2_t s2 = vmulq_f64(s, s), s4 = vmulq_f64(s2, s2), s8 = vmulq_f64(s4, s4);
+        const float64x2_t p01 = vfmaq_f64(vdupq_n_f64(wings_[0]), s, vdupq_n_f64(wings_[1]));
+        const float64x2_t p23 = vfmaq_f64(vdupq_n_f64(wings_[2]), s, vdupq_n_f64(wings_[3]));
+        const float64x2_t p45 = vfmaq_f64(vdupq_n_f64(wings_[4]), s, vdupq_n_f64(wings_[5]));
+        const float64x2_t p67 = vfmaq_f64(vdupq_n_f64(wings_[6]), s, vdupq_n_f64(wings_[7]));
+        const float64x2_t p89 = vfmaq_f64(vdupq_n_f64(wings_[8]), s, vdupq_n_f64(wings_[9]));
+        const float64x2_t p1011 = vfmaq_f64(vdupq_n_f64(wings_[10]), s, vdupq_n_f64(wings_[11]));
+        const float64x2_t lo = vfmaq_f64(vfmaq_f64(p01, s2, p23), s4, vfmaq_f64(p45, s2, p67));
+        const float64x2_t hi = vfmaq_f64(p89, s2, p1011);
+        return vmulq_f64(s, vfmaq_f64(lo, s8, hi));
+    };
+    const auto eval_same_k = [&](const double* in, double* to, uint32_t begin, uint32_t end, uint32_t k,
+                                 float64x2_t& far0, float64x2_t& far1) __attribute__((always_inline)) {
+        const double* c = table_[k];
+        const float64x2_t c0 = vdupq_n_f64(c[0]), c1 = vdupq_n_f64(c[1]);
+        const float64x2_t c2 = vdupq_n_f64(c[2]), c3 = vdupq_n_f64(c[3]);
+        const float64x2_t c4 = vdupq_n_f64(c[4]), c5 = vdupq_n_f64(c[5]);
+        const float64x2_t c6 = vdupq_n_f64(c[6]), c7 = vdupq_n_f64(c[7]);
+        const float64x2_t centre = vdupq_n_f64(-(static_cast<double>(k) + 0.5));
+        for (uint32_t i = begin; i < end; i += 4) {
+            const float64x2_t a0 = vabsq_f64(vld1q_f64(in + i)), a1 = vabsq_f64(vld1q_f64(in + i + 2));
+            const float64x2_t t0 = vfmaq_f64(centre, a0, vscale);
+            const float64x2_t t1 = vfmaq_f64(centre, a1, vscale);
+            const float64x2_t t0_2 = vmulq_f64(t0, t0), t0_4 = vmulq_f64(t0_2, t0_2);
+            const float64x2_t t1_2 = vmulq_f64(t1, t1), t1_4 = vmulq_f64(t1_2, t1_2);
+            far0 = vmaxq_f64(far0, t0_2);
+            far1 = vmaxq_f64(far1, t1_2);
+            const float64x2_t v0 = vfmaq_f64(vfmaq_f64(vfmaq_f64(c0, t0, c1), t0_2, vfmaq_f64(c2, t0, c3)), t0_4,
+                                             vfmaq_f64(vfmaq_f64(c4, t0, c5), t0_2, vfmaq_f64(c6, t0, c7)));
+            const float64x2_t v1 = vfmaq_f64(vfmaq_f64(vfmaq_f64(c0, t1, c1), t1_2, vfmaq_f64(c2, t1, c3)), t1_4,
+                                             vfmaq_f64(vfmaq_f64(c4, t1, c5), t1_2, vfmaq_f64(c6, t1, c7)));
+            store_f64_pair<Stream>(to + i, v0, v1);
+        }
+    };
+    const auto eval_scalar_range = [&](const double* in, double* to, uint32_t n) __attribute__((always_inline)) -> bool {
+        for (uint32_t i = 0; i < n; ++i) {
+            const double a = std::fabs(in[i]);
+            if (!(a <= 1e8)) return false;
+            const double pos = a * scale_;
+            if (pos < intervals_) {
+                const uint32_t k = static_cast<uint32_t>(pos);
+                const double t = pos - (static_cast<double>(k) + 0.5);
+                const double* c = table_[k];
+                const double t2 = t * t, t4 = t2 * t2;
+                to[i] = fma_d(fma_d(fma_d(c[7], t, c[6]), t2, fma_d(c[5], t, c[4])), t4,
+                              fma_d(fma_d(c[3], t, c[2]), t2, fma_d(c[1], t, c[0])));
+            } else if (kind_ == Kind::table) {
+                to[i] = vgetq_lane_f64(eval_wing(vdupq_n_f64(a)), 0);
+            } else {
+                const double v = a / sigma_;
+                to[i] = v * v > 1500.0 ? 0.0 : inv_sqrt_two_pi / sigma_ * std::exp(-v * v / 2.0);
+            }
+        }
+        return true;
+    };
+
+    const uint64_t full = count & ~uint64_t{block_size - 1};
+    for (uint64_t first = 0; first < full; first += block_size) {
+        const double* in = x + first;
+        double* to = out + first;
+        bool done = false;
+        const double start = std::fabs(in[0]) * scale_, stop = std::fabs(in[block_size - 1]) * scale_;
+        if (start < intervals_ && stop < intervals_) {
+            const uint32_t ks = static_cast<uint32_t>(start), ke = static_cast<uint32_t>(stop);
+            if (ks == ke) {
+                float64x2_t far0 = vdupq_n_f64(0.0), far1 = vdupq_n_f64(0.0);
+                eval_same_k(in, to, 0, block_size, ks, far0, far1);
+                done = vmaxvq_f64(vmaxq_f64(far0, far1)) <= 0.251001;
+            } else if (ks + 1 == ke || ke + 1 == ks) {
+                const uint32_t k0 = ks < ke ? ks : ke;
+                const double thr = static_cast<double>(k0 + 1);
+                uint32_t m4 = 0;
+                if (ks < ke) {
+                    if (std::fabs(in[32]) * scale_ < thr) m4 += 32;
+                    if (std::fabs(in[m4 + 16]) * scale_ < thr) m4 += 16;
+                    if (std::fabs(in[m4 + 8]) * scale_ < thr) m4 += 8;
+                    if (std::fabs(in[m4 + 4]) * scale_ < thr) m4 += 4;
+                } else {
+                    if (std::fabs(in[32]) * scale_ >= thr) m4 += 32;
+                    if (std::fabs(in[m4 + 16]) * scale_ >= thr) m4 += 16;
+                    if (std::fabs(in[m4 + 8]) * scale_ >= thr) m4 += 8;
+                    if (std::fabs(in[m4 + 4]) * scale_ >= thr) m4 += 4;
+                }
+                float64x2_t far0 = vdupq_n_f64(0.0), far1 = vdupq_n_f64(0.0);
+                if (m4 > 0) eval_same_k(in, to, 0, m4, ks, far0, far1);
+                if (m4 + 4 < block_size) eval_same_k(in, to, m4 + 4, block_size, ke, far0, far1);
+                if (vmaxvq_f64(vmaxq_f64(far0, far1)) <= 0.251001) {
+                    if (!eval_scalar_range(in + m4, to + m4, 4)) return false;
+                    done = true;
+                }
+            }
+        } else if (kind_ == Kind::table && start >= intervals_ && stop >= intervals_) {
+            float64x2_t lo0 = vabsq_f64(vld1q_f64(in)), hi0 = lo0;
+            float64x2_t lo1 = lo0, hi1 = lo0;
+            for (uint32_t i = 0; i < block_size; i += 4) {
+                const float64x2_t a0 = vabsq_f64(vld1q_f64(in + i)), a1 = vabsq_f64(vld1q_f64(in + i + 2));
+                lo0 = vminq_f64(lo0, a0);
+                hi0 = vmaxq_f64(hi0, a0);
+                lo1 = vminq_f64(lo1, a1);
+                hi1 = vmaxq_f64(hi1, a1);
+                store_f64_pair<Stream>(to + i, eval_wing(a0), eval_wing(a1));
+            }
+            const double highest = vmaxvq_f64(vmaxq_f64(hi0, hi1));
+            const double lowest = vminvq_f64(vminq_f64(lo0, lo1));
+            if (!(highest <= 1e8)) return false;
+            done = lowest * scale_ >= intervals_;
+        }
+        if (!done) {
+            if (!eval_scalar_range(in, to, block_size)) return false;
+        }
+    }
+    if (full < count) {
+        if (!eval_scalar_range(x + full, out + full, static_cast<uint32_t>(count - full))) return false;
+    }
+    return true;
+}
+
+bool VoigtLineExact::evaluate_f64(const double* x, uint64_t count, double* out, bool stream) const noexcept {
+    if (stream && (reinterpret_cast<uintptr_t>(out) & 15u) == 0)
+        return evaluate_f64_impl<true>(x, count, out);
+    return evaluate_f64_impl<false>(x, count, out);
+}
 #else
 bool VoigtLine::supports(float, float) noexcept { return false; }
+std::shared_ptr<const VoigtLine> VoigtLine::get(float sigma, float gamma) {
+    return std::make_shared<const VoigtLine>(sigma, gamma);
+}
 VoigtLine::VoigtLine(float sigma, float) noexcept : sigma_(sigma) {}
-bool VoigtLine::evaluate(const float*, uint64_t, float*) const noexcept { return false; }
+bool VoigtLine::evaluate(const float*, uint64_t, float*, bool) const noexcept { return false; }
+
+bool VoigtLineExact::supports(double, double) noexcept { return false; }
+std::shared_ptr<const VoigtLineExact> VoigtLineExact::get(double sigma, double gamma) {
+    return std::make_shared<const VoigtLineExact>(sigma, gamma);
+}
+VoigtLineExact::VoigtLineExact(double, double) noexcept {}
+void VoigtLineExact::evaluate(const float*, uint64_t, float*, sm_special_ternary, bool) const noexcept {}
+bool VoigtLineExact::evaluate_f64(const double*, uint64_t, double*, bool) const noexcept { return false; }
 #endif
 } // namespace sm::detail::special

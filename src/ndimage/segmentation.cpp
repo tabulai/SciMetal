@@ -5,6 +5,7 @@
 #include "segmentation_cpu.hpp"
 
 #if defined(SM_ENABLE_METAL)
+#include "core/cpu_neon.hpp"
 #include "runtime/metal_compute.hpp"
 #include "sm/detail/parallel.hpp"
 #endif
@@ -80,7 +81,18 @@ BufferPtr distances(sm_context* ctx, const sm_array* input, const array::Shape& 
     auto result = array::allocate(ctx, n * sizeof(double));
     auto* values = reinterpret_cast<double*>(mutable_data(result.get()));
     parallel::parallel_for(n, 65536, [=](unsigned, uint64_t begin, uint64_t end) {
-        for (uint64_t i = begin; i < end; ++i) values[i] = std::sqrt(double(costs[i]));
+        uint64_t i = begin;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        for (; i + 8 <= end; i += 8) {
+            const uint32x4_t c0 = vld1q_u32(reinterpret_cast<const uint32_t*>(costs + i));
+            const uint32x4_t c1 = vld1q_u32(reinterpret_cast<const uint32_t*>(costs + i + 4));
+            vst1q_f64(values + i, vsqrtq_f64(vcvtq_f64_u64(vmovl_u32(vget_low_u32(c0)))));
+            vst1q_f64(values + i + 2, vsqrtq_f64(vcvtq_f64_u64(vmovl_high_u32(c0))));
+            vst1q_f64(values + i + 4, vsqrtq_f64(vcvtq_f64_u64(vmovl_u32(vget_low_u32(c1)))));
+            vst1q_f64(values + i + 6, vsqrtq_f64(vcvtq_f64_u64(vmovl_high_u32(c1))));
+        }
+#endif
+        for (; i < end; ++i) values[i] = std::sqrt(double(costs[i]));
     });
     return result;
 }

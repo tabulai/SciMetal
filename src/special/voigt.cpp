@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 
 #ifdef SM_ENABLE_METAL
 #include "runtime/metal_compute.hpp"
@@ -75,33 +76,175 @@ BufferPtr evaluate_lines(sm_context* ctx, const Inputs& inputs, const Lines& lin
     }
     auto result = array::allocate(ctx, elements * sizeof(float));
     auto* out = reinterpret_cast<float*>(mutable_data(result.get()));
+    const bool use_stream = elements * sizeof(float) >= (uint64_t{32} << 20);
     const unsigned lanes = parallel::choose_lanes(elements, 32768);
     std::atomic<bool> supported{true};
-    if (lines.count < lanes) { // the lanes share one line at a time
-        constexpr uint64_t piece = 1u << 16;
+    if (lines.count < lanes) { // the lanes share one line at a time via dynamic work-stealing
+        const uint64_t share = std::clamp<uint64_t>(lines.length / (uint64_t{lanes} * 4), 4096, 32768) & ~uint64_t{63};
         for (uint64_t line = 0; line < lines.count && supported; ++line) {
             const auto at = lines.origin(line);
-            const special::VoigtLine profile(sigma[at[1]], gamma[at[2]]);
+            const auto profile = special::VoigtLine::get(sigma[at[1]], gamma[at[2]]);
+            const float* const src = x + at[0];
+            float* const dst = out + line * lines.length;
             std::atomic<uint64_t> next{0};
-            const uint64_t step = std::min(piece, std::max<uint64_t>(lines.length / (4 * lanes), 4096));
-            parallel::run_lanes(parallel::choose_lanes(lines.length, 32768), [&](unsigned) {
-                for (uint64_t first; supported && (first = next.fetch_add(step)) < lines.length;)
-                    if (!profile.evaluate(x + at[0] + first, std::min(step, lines.length - first),
-                                          out + line * lines.length + first))
-                        supported = false;
+            parallel::run_lanes(lanes, [&](unsigned) {
+                for (uint64_t begin; supported.load(std::memory_order_relaxed) &&
+                                     (begin = next.fetch_add(share, std::memory_order_relaxed)) < lines.length;) {
+                    const uint64_t end = std::min(begin + share, lines.length);
+                    if (!profile->evaluate(src + begin, end - begin, dst + begin, use_stream))
+                        supported.store(false, std::memory_order_relaxed);
+                }
             });
         }
     } else {
         std::atomic<uint64_t> next{0};
         parallel::run_lanes(lanes, [&](unsigned) {
-            for (uint64_t line; supported && (line = next.fetch_add(1)) < lines.count;) {
+            for (uint64_t line; supported && (line = next.fetch_add(1, std::memory_order_relaxed)) < lines.count;) {
                 const auto at = lines.origin(line);
-                const special::VoigtLine profile(sigma[at[1]], gamma[at[2]]);
-                if (!profile.evaluate(x + at[0], lines.length, out + line * lines.length)) supported = false;
+                const auto profile = special::VoigtLine::get(sigma[at[1]], gamma[at[2]]);
+                if (!profile->evaluate(x + at[0], lines.length, out + line * lines.length, use_stream))
+                    supported.store(false, std::memory_order_relaxed);
             }
         });
     }
     if (!supported) throw Error(SM_ENOTSUP, "Voigt positions require SciPy for range or precision");
+    return result;
+}
+
+BufferPtr evaluate_exact_lines(sm_context* ctx, const Inputs& inputs, const Lines& lines, uint64_t elements,
+                               sm_special_ternary kernel) {
+    const auto* x = static_cast<const float*>(inputs[0]->data);
+    const auto* sigma = static_cast<const float*>(inputs[1]->data);
+    const auto* gamma = static_cast<const float*>(inputs[2]->data);
+    auto result = array::allocate(ctx, elements * sizeof(float));
+    auto* out = reinterpret_cast<float*>(mutable_data(result.get()));
+    const bool use_stream = elements * sizeof(float) >= (uint64_t{32} << 20);
+    const unsigned lanes = parallel::choose_lanes(elements, 16384);
+    if (lines.count < lanes) {
+        for (uint64_t line = 0; line < lines.count; ++line) {
+            const auto at = lines.origin(line);
+            const float s = sigma[at[1]], g = gamma[at[2]];
+            const float* const src = x + at[0];
+            float* const dst = out + line * lines.length;
+            if (special::VoigtLineExact::supports(s, g)) {
+                const auto profile = special::VoigtLineExact::get(s, g);
+                const uint64_t share = std::clamp<uint64_t>(lines.length / (uint64_t{lanes} * 4), 2048, 16384) & ~uint64_t{63};
+                std::atomic<uint64_t> next{0};
+                parallel::run_lanes(lanes, [&](unsigned) {
+                    for (uint64_t begin; (begin = next.fetch_add(share, std::memory_order_relaxed)) < lines.length;) {
+                        const uint64_t end = std::min(begin + share, lines.length);
+                        profile->evaluate(src + begin, end - begin, dst + begin, kernel, use_stream);
+                    }
+                });
+            } else {
+                const double ds = s, dg = g;
+                parallel::parallel_ranges(lines.length, 512, 64, [&](unsigned, uint64_t begin, uint64_t end) {
+                    for (uint64_t i = begin; i < end; ++i) dst[i] = static_cast<float>(kernel(src[i], ds, dg, 0));
+                });
+            }
+        }
+    } else {
+        std::atomic<uint64_t> next{0};
+        parallel::run_lanes(lanes, [&](unsigned) {
+            for (uint64_t line; (line = next.fetch_add(1, std::memory_order_relaxed)) < lines.count;) {
+                const auto at = lines.origin(line);
+                const float s = sigma[at[1]], g = gamma[at[2]];
+                const float* const src = x + at[0];
+                float* const dst = out + line * lines.length;
+                if (special::VoigtLineExact::supports(s, g)) {
+                    const auto profile = special::VoigtLineExact::get(s, g);
+                    profile->evaluate(src, lines.length, dst, kernel, use_stream);
+                } else {
+                    const double ds = s, dg = g;
+                    for (uint64_t i = 0; i < lines.length; ++i) dst[i] = static_cast<float>(kernel(src[i], ds, dg, 0));
+                }
+            }
+        });
+    }
+    return result;
+}
+
+BufferPtr evaluate_f64_lines(sm_context* ctx, const Inputs& inputs, const Lines& lines, uint64_t elements) {
+    const auto* x = static_cast<const double*>(inputs[0]->data);
+    const auto* sigma = static_cast<const double*>(inputs[1]->data);
+    const auto* gamma = static_cast<const double*>(inputs[2]->data);
+    for (uint64_t line = 0; line < lines.count; ++line) {
+        const auto at = lines.origin(line);
+        if (!special::VoigtLineExact::supports(sigma[at[1]], gamma[at[2]]))
+            throw Error(SM_ENOTSUP, "Voigt float64 widths require reference kernel");
+    }
+    auto result = array::allocate(ctx, elements * sizeof(double));
+    auto* out = reinterpret_cast<double*>(mutable_data(result.get()));
+    const bool use_stream = elements * sizeof(double) >= (uint64_t{32} << 20);
+    const unsigned lanes = parallel::choose_lanes(elements, 16384);
+    std::atomic<bool> supported{true};
+    if (lines.count < lanes) {
+        const uint64_t share = std::clamp<uint64_t>(lines.length / (uint64_t{lanes} * 4), 2048, 16384) & ~uint64_t{63};
+        for (uint64_t line = 0; line < lines.count && supported; ++line) {
+            const auto at = lines.origin(line);
+            const auto profile = special::VoigtLineExact::get(sigma[at[1]], gamma[at[2]]);
+            const double* const src = x + at[0];
+            double* const dst = out + line * lines.length;
+            std::atomic<uint64_t> next{0};
+            parallel::run_lanes(lanes, [&](unsigned) {
+                for (uint64_t begin; supported.load(std::memory_order_relaxed) &&
+                                     (begin = next.fetch_add(share, std::memory_order_relaxed)) < lines.length;) {
+                    const uint64_t end = std::min(begin + share, lines.length);
+                    if (!profile->evaluate_f64(src + begin, end - begin, dst + begin, use_stream))
+                        supported.store(false, std::memory_order_relaxed);
+                }
+            });
+        }
+    } else {
+        std::atomic<uint64_t> next{0};
+        parallel::run_lanes(lanes, [&](unsigned) {
+            for (uint64_t line; supported && (line = next.fetch_add(1, std::memory_order_relaxed)) < lines.count;) {
+                const auto at = lines.origin(line);
+                const auto profile = special::VoigtLineExact::get(sigma[at[1]], gamma[at[2]]);
+                if (!profile->evaluate_f64(x + at[0], lines.length, out + line * lines.length, use_stream))
+                    supported.store(false, std::memory_order_relaxed);
+            }
+        });
+    }
+    if (!supported) throw Error(SM_ENOTSUP, "Voigt float64 positions require reference kernel");
+    return result;
+}
+
+BufferPtr evaluate_exact_f64_symmetric(sm_context* ctx, const Inputs& inputs, const Lines& lines, uint64_t elements,
+                                       sm_special_ternary kernel) {
+    const auto* x = static_cast<const double*>(inputs[0]->data);
+    const auto* sigma = static_cast<const double*>(inputs[1]->data);
+    const auto* gamma = static_cast<const double*>(inputs[2]->data);
+    auto result = array::allocate(ctx, elements * sizeof(double));
+    auto* out = reinterpret_cast<double*>(mutable_data(result.get()));
+    const uint64_t len = lines.length;
+    const uint64_t half = len / 2;
+    const unsigned lanes = parallel::choose_lanes(half, 512);
+    const uint64_t share = std::clamp<uint64_t>(half / (uint64_t{lanes} * 16), 128, 4096) & ~uint64_t{31};
+    for (uint64_t line = 0; line < lines.count; ++line) {
+        const auto at = lines.origin(line);
+        const double ds = sigma[at[1]], dg = gamma[at[2]];
+        const double* const src = x + at[0];
+        double* const dst = out + line * len;
+        // Exact bit-level sign symmetry with dynamic work-stealing across non-uniform wofz regions!
+        const auto is_neg = [](double a, double b) noexcept {
+            return (std::bit_cast<uint64_t>(a) ^ (uint64_t{1} << 63)) == std::bit_cast<uint64_t>(b);
+        };
+        std::atomic<uint64_t> next{0};
+        parallel::run_lanes(lanes, [&](unsigned) {
+            for (uint64_t begin; (begin = next.fetch_add(share, std::memory_order_relaxed)) < half;) {
+                const uint64_t end = std::min(begin + share, half);
+                for (uint64_t i = begin; i < end; ++i) {
+                    const uint64_t j = len - 1 - i;
+                    const double xi = src[i], xj = src[j];
+                    const double vi = kernel(xi, ds, dg, 0);
+                    dst[i] = vi;
+                    dst[j] = is_neg(xi, xj) ? vi : kernel(xj, ds, dg, 0);
+                }
+            }
+        });
+        if (len & 1u) dst[half] = kernel(src[half], ds, dg, 0);
+    }
     return result;
 }
 
@@ -154,14 +297,25 @@ sm_status sm_special_voigt_profile(sm_context* ctx, const sm_array* x, const sm_
         Shapes shapes;
         for (size_t a = 0; a < inputs.size(); ++a) {
             shapes[a] = array::checked_shape(inputs[a]);
-            if (inputs[a]->dtype != SM_FLOAT32)
-                throw Error(SM_ENOTSUP, "the Metal Voigt kernel needs float32 inputs");
+            if (inputs[a]->dtype != inputs[0]->dtype || (inputs[a]->dtype != SM_FLOAT32 && inputs[a]->dtype != SM_FLOAT64))
+                throw Error(SM_ENOTSUP, "Voigt kernel needs float32 or float64 inputs of one dtype");
         }
         const auto shape = special::broadcast_shape(shapes);
         if (!shape.elements || shape.elements > UINT32_MAX)
             throw Error(SM_ENOTSUP, "Voigt output exceeds the supported nonempty Metal grid");
         if (route->precision == SM_PRECISION_STRICT)
             throw Error(SM_ENOTSUP, "strict Voigt evaluation uses SciPy");
+        if (inputs[0]->dtype == SM_FLOAT64) {
+            if (route->execution == SM_EXECUTION_GPU || route->precision != SM_PRECISION_FAST)
+                throw Error(SM_ENOTSUP, "float64 approximate Voigt runs on CPU in fast precision");
+            const auto lines = Lines::of(shapes, shape);
+            if (lines.length < 256)
+                throw Error(SM_ENOTSUP, "short float64 Voigt lines use exact kernel");
+            auto result = evaluate_f64_lines(ctx, inputs, lines, shape.elements);
+            array::publish(out, std::move(result), SM_FLOAT64, shape);
+            array::report(info, SM_EXECUTION_CPU, SM_FLOAT64);
+            return;
+        }
         if (route->execution != SM_EXECUTION_GPU) {
             const auto lines = Lines::of(shapes, shape);
             if (route->execution == SM_EXECUTION_CPU ? lines.length > 1 : lines_win(lines, shape.elements)) {
@@ -183,4 +337,53 @@ sm_status sm_special_voigt_profile(sm_context* ctx, const sm_array* x, const sm_
         operation.complete();
 #endif
     });
+}
+
+sm_status sm_special_voigt_exact(sm_context* ctx, const sm_array* x, const sm_array* sigma,
+                                 const sm_array* gamma, sm_special_ternary kernel,
+                                 sm_array_result* out, sm_route_info* info) {
+    if (x && sigma && gamma && kernel && out && x->dtype == sigma->dtype && x->dtype == gamma->dtype &&
+        (x->dtype == SM_FLOAT32 || x->dtype == SM_FLOAT64)) {
+        try {
+            array::check_route_info(info);
+            const Inputs inputs{x, sigma, gamma};
+            Shapes shapes;
+            for (size_t a = 0; a < inputs.size(); ++a) shapes[a] = array::checked_shape(inputs[a]);
+            const auto shape = special::broadcast_shape(shapes);
+            if (shape.elements > 0 && shape.elements <= UINT32_MAX) {
+                const auto lines = Lines::of(shapes, shape);
+                if (x->dtype == SM_FLOAT32 && lines.length >= 256) {
+                    return api(ctx, [&] {
+                        auto result = evaluate_exact_lines(ctx, inputs, lines, shape.elements, kernel);
+                        array::publish(out, std::move(result), SM_FLOAT32, shape);
+                        array::report(info, SM_EXECUTION_CPU, SM_FLOAT64);
+                    });
+                }
+                if (x->dtype == SM_FLOAT64 && lines.length >= 1024 && lines.count <= 16) {
+                    const auto* xd = static_cast<const double*>(x->data);
+                    const auto at0 = lines.origin(0);
+                    const double* s0 = xd + at0[0];
+                    const uint64_t len = lines.length;
+                    const auto is_neg = [](double a, double b) noexcept {
+                        return (std::bit_cast<uint64_t>(a) ^ (uint64_t{1} << 63)) == std::bit_cast<uint64_t>(b);
+                    };
+                    int hits = 0;
+                    for (uint64_t k = 0; k < 8; ++k) {
+                        const uint64_t idx = (len / 16) * k;
+                        hits += is_neg(s0[idx], s0[len - 1 - idx]);
+                    }
+                    if (hits >= 2) {
+                        return api(ctx, [&] {
+                            auto result = evaluate_exact_f64_symmetric(ctx, inputs, lines, shape.elements, kernel);
+                            array::publish(out, std::move(result), SM_FLOAT64, shape);
+                            array::report(info, SM_EXECUTION_CPU, SM_FLOAT64);
+                        });
+                    }
+                }
+            }
+        } catch (...) {
+            // Fall through to sm_special_map_ternary for uniform error handling.
+        }
+    }
+    return sm_special_map_ternary(ctx, x, sigma, gamma, kernel, out, info);
 }

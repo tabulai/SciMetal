@@ -9,16 +9,35 @@ kernel void sm_edt_nearby(constant int2& shape [[buffer(0)]],
                           device const uchar* mask [[buffer(1)]],
                           device int* squared [[buffer(2)]],
                           device atomic_uint& needs_envelope [[buffer(3)]],
-                          uint2 gid [[thread_position_in_grid]]) {
+                          uint2 gid [[thread_position_in_grid]],
+                          uint2 tid [[thread_position_in_threadgroup]],
+                          uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uchar cache[20 * 20];
+    int2 base = int2(tgid * 16u) - int2(2, 2);
+    uint flat = tid.y * 16u + tid.x;
+    for (uint idx = flat; idx < 400u; idx += 256u) {
+        int ly = int(idx / 20u);
+        int lx = int(idx - uint(ly) * 20u);
+        int2 g = base + int2(lx, ly);
+        uchar v = 1u;
+        if (g.x >= 0 && g.x < shape.x && g.y >= 0 && g.y < shape.y) v = mask[g.y * shape.x + g.x];
+        cache[idx] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (any(gid >= uint2(shape))) return;
     int2 p = int2(gid);
     int at = p.y * shape.x + p.x;
-    int best = mask[at] ? absent : 0;
+    int cx = int(tid.x) + 2;
+    int cy = int(tid.y) + 2;
+    int best = cache[cy * 20 + cx] ? absent : 0;
     if (best) {
-        for (int y = max(0, p.y - 2); y <= min(shape.y - 1, p.y + 2); ++y)
-            for (int x = max(0, p.x - 2); x <= min(shape.x - 1, p.x + 2); ++x)
-                if (!mask[y * shape.x + x])
-                    best = min(best, (y - p.y) * (y - p.y) + (x - p.x) * (x - p.x));
+        for (int dy = -2; dy <= 2; ++dy) {
+            int dy2 = dy * dy;
+            int row_off = (cy + dy) * 20 + cx;
+            for (int dx = -2; dx <= 2; ++dx)
+                if (!cache[row_off + dx])
+                    best = min(best, dy2 + dx * dx);
+        }
     }
     squared[at] = best;
     if (simd_any(best == absent) && simd_is_first())
