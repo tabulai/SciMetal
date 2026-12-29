@@ -108,6 +108,11 @@ inline int64_t extend(int64_t position, int64_t length, uint32_t mode) noexcept 
 // all taps (dense_correlate_blocks.cpp). Same results as the general engine;
 // false, with nothing written, when it leaves the case to that engine.
 bool run_blocks(const StencilSpec& spec, const TapTable& taps, const void* input, void* output);
+// Fast single-precision CPU NEON 2-row fused engine evaluating output rows [row_begin, row_end)
+// of a 2-D dense real correlation in exact GPU raster FMA order (from -0.0f, FTZ).
+// Direct typed loads/stores with optional ConvertReport tracking; returns false if unsupported.
+bool run_single_rows(const StencilSpec& spec, const TapTable& taps, const void* input, void* output,
+                     uint64_t row_begin, uint64_t row_end, array::ConvertReport* report);
 // The FIR order of run_scipy_fir. Every lane calls enter_lane first. Throws
 // SM_ENOTSUP when a result is not finite.
 bool run_fir_blocks(const StencilSpec& spec, const void* input, void* output, bool correlate, void (*enter_lane)());

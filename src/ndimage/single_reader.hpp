@@ -11,6 +11,23 @@
 #include <type_traits>
 
 namespace sm::detail::ndimage::fir {
+namespace nt {
+template <class V> struct Pair { V a, b; };
+template <class V>
+inline __attribute__((always_inline)) Pair<V> load(const void* p) noexcept {
+    static_assert(sizeof(V) == 16);
+    Pair<V> v;
+    __asm__("ldnp %q0, %q1, [%2]" : "=w"(v.a), "=w"(v.b) : "r"(p), "m"(*static_cast<const uint8_t(*)[32]>(p)));
+    return v;
+}
+inline __attribute__((always_inline)) void store_f32(void* p, float32x4_t a, float32x4_t b) noexcept {
+    __asm__("stnp %q1, %q2, [%0]" : : "r"(p), "w"(a), "w"(b) : "memory");
+}
+inline __attribute__((always_inline)) void store_f64(void* p, float64x2_t a, float64x2_t b) noexcept {
+    __asm__("stnp %q1, %q2, [%0]" : : "r"(p), "w"(a), "w"(b) : "memory");
+}
+} // namespace nt
+
 class SingleReader {
 public:
     SingleReader() = default;
@@ -20,22 +37,10 @@ public:
           size_(array::dtype_size(array.dtype)) {}
 
     void read(uint64_t element, float* to, uint64_t count) {
-        const uint8_t* const from = source_ + element * size_;
-        switch (dtype_) {
-        case SM_FLOAT32: return take(reinterpret_cast<const float*>(from), to, count);
-        case SM_FLOAT64: return take(reinterpret_cast<const double*>(from), to, count);
-        case SM_UINT8: return take_integers(from, to, count);
-        case SM_INT8: return take_integers(reinterpret_cast<const int8_t*>(from), to, count);
-        case SM_UINT16: return take_integers(reinterpret_cast<const uint16_t*>(from), to, count);
-        case SM_INT16: return take_integers(reinterpret_cast<const int16_t*>(from), to, count);
-        case SM_UINT32: return take_integers(reinterpret_cast<const uint32_t*>(from), to, count);
-        case SM_INT32: return take_integers(reinterpret_cast<const int32_t*>(from), to, count);
-        default: break;
-        }
-        array::ConvertReport part;
-        array::convert(from, dtype_, to, SM_FLOAT32, count, &part); // short runs stay on this lane
-        max_finite_ = std::max(max_finite_, part.max_finite);
-        inexact_ |= part.inexact_int;
+        read_impl<false>(element, to, count);
+    }
+    void read_streamed(uint64_t element, float* to, uint64_t count) {
+        read_impl<true>(element, to, count);
     }
 
     void merge_into(array::ConvertReport& report) const {
@@ -48,7 +53,35 @@ public:
     }
 
 private:
-    // Raises `top` to the finite ones among a vector's magnitudes; `infinite` gets nonzero lanes for infinities.
+    template <bool StreamOut>
+    void read_impl(uint64_t element, float* to, uint64_t count) {
+        const uint8_t* const from = source_ + element * size_;
+        switch (dtype_) {
+        case SM_FLOAT32: return take<StreamOut>(reinterpret_cast<const float*>(from), to, count);
+        case SM_FLOAT64: return take<StreamOut>(reinterpret_cast<const double*>(from), to, count);
+        case SM_UINT8: return take_integers<StreamOut>(from, to, count);
+        case SM_INT8: return take_integers<StreamOut>(reinterpret_cast<const int8_t*>(from), to, count);
+        case SM_UINT16: return take_integers<StreamOut>(reinterpret_cast<const uint16_t*>(from), to, count);
+        case SM_INT16: return take_integers<StreamOut>(reinterpret_cast<const int16_t*>(from), to, count);
+        case SM_UINT32: return take_integers<StreamOut>(reinterpret_cast<const uint32_t*>(from), to, count);
+        case SM_INT32: return take_integers<StreamOut>(reinterpret_cast<const int32_t*>(from), to, count);
+        default: break;
+        }
+        array::ConvertReport part;
+        array::convert(from, dtype_, to, SM_FLOAT32, count, &part);
+        max_finite_ = std::max(max_finite_, part.max_finite);
+        inexact_ |= part.inexact_int;
+    }
+
+    template <bool StreamOut>
+    static inline __attribute__((always_inline)) void write_f32_pair(float* to, float32x4_t a, float32x4_t b) noexcept {
+        if constexpr (StreamOut) nt::store_f32(to, a, b);
+        else {
+            vst1q_f32(to, a);
+            vst1q_f32(to + 4, b);
+        }
+    }
+
     static void add_magnitudes(const float* p, float32x4_t& top, uint32x4_t& infinite) {
         const float32x4_t a = vabsq_f32(vld1q_f32(p)), inf = vdupq_n_f32(INFINITY);
         top = vmaxq_f32(top, vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a), vcltq_f32(a, inf))));
@@ -60,7 +93,6 @@ private:
         infinite = vorrq_u32(infinite, vreinterpretq_u32_u64(vceqq_f64(a, inf)));
     }
 
-    // The largest magnitude settles a run without infinities and NaN, which FMAX keeps.
     template <class T> void settle(double most, const T* in, size_t n) {
         if (most < static_cast<double>(INFINITY)) {
             max_finite_ = std::max(max_finite_, most);
@@ -85,17 +117,22 @@ private:
         }
         max_finite_ = std::max(max_finite_, top);
     }
+
+    template <bool StreamOut>
     void take(const float* __restrict__ in, float* __restrict__ to, size_t n) {
-        float32x4_t top[4] = {};
+        float32x4_t top0 = vdupq_n_f32(0.0f), top1 = top0, top2 = top0, top3 = top0;
         size_t i = 0;
         for (; i + 16 <= n; i += 16) {
-            _Pragma("clang loop unroll(full)") for (size_t k = 0; k < 4; ++k) {
-                const float32x4_t v = vld1q_f32(in + i + 4 * k);
-                vst1q_f32(to + i + 4 * k, v);
-                top[k] = vmaxq_f32(top[k], vabsq_f32(v));
-            }
+            const auto p0 = nt::load<float32x4_t>(in + i);
+            const auto p1 = nt::load<float32x4_t>(in + i + 8);
+            write_f32_pair<StreamOut>(to + i, p0.a, p0.b);
+            write_f32_pair<StreamOut>(to + i + 8, p1.a, p1.b);
+            top0 = vmaxq_f32(top0, vabsq_f32(p0.a));
+            top1 = vmaxq_f32(top1, vabsq_f32(p0.b));
+            top2 = vmaxq_f32(top2, vabsq_f32(p1.a));
+            top3 = vmaxq_f32(top3, vabsq_f32(p1.b));
         }
-        float most = vmaxvq_f32(vmaxq_f32(vmaxq_f32(top[0], top[1]), vmaxq_f32(top[2], top[3])));
+        float most = vmaxvq_f32(vmaxq_f32(vmaxq_f32(top0, top1), vmaxq_f32(top2, top3)));
         for (; i < n; ++i) {
             to[i] = in[i];
             const float a = std::fabs(in[i]);
@@ -103,19 +140,23 @@ private:
         }
         settle(most, in, n);
     }
+
+    template <bool StreamOut>
     void take(const double* __restrict__ in, float* __restrict__ to, size_t n) {
-        float64x2_t top[4] = {};
+        float64x2_t top0 = vdupq_n_f64(0.0), top1 = top0, top2 = top0, top3 = top0;
         size_t i = 0;
         for (; i + 8 <= n; i += 8) {
-            float64x2_t v[4];
-            _Pragma("clang loop unroll(full)") for (size_t k = 0; k < 4; ++k) {
-                v[k] = vld1q_f64(in + i + 2 * k);
-                top[k] = vmaxq_f64(top[k], vabsq_f64(v[k]));
-            }
-            vst1q_f32(to + i, vcvt_high_f32_f64(vcvt_f32_f64(v[0]), v[1]));
-            vst1q_f32(to + i + 4, vcvt_high_f32_f64(vcvt_f32_f64(v[2]), v[3]));
+            const auto p0 = nt::load<float64x2_t>(in + i);
+            const auto p1 = nt::load<float64x2_t>(in + i + 4);
+            top0 = vmaxq_f64(top0, vabsq_f64(p0.a));
+            top1 = vmaxq_f64(top1, vabsq_f64(p0.b));
+            top2 = vmaxq_f64(top2, vabsq_f64(p1.a));
+            top3 = vmaxq_f64(top3, vabsq_f64(p1.b));
+            const float32x4_t f0 = vcvt_high_f32_f64(vcvt_f32_f64(p0.a), p0.b);
+            const float32x4_t f1 = vcvt_high_f32_f64(vcvt_f32_f64(p1.a), p1.b);
+            write_f32_pair<StreamOut>(to + i, f0, f1);
         }
-        double most = vmaxvq_f64(vmaxq_f64(vmaxq_f64(top[0], top[1]), vmaxq_f64(top[2], top[3])));
+        double most = vmaxvq_f64(vmaxq_f64(vmaxq_f64(top0, top1), vmaxq_f64(top2, top3)));
         for (; i < n; ++i) {
             to[i] = static_cast<float>(in[i]);
             const double a = std::fabs(in[i]);
@@ -124,40 +165,66 @@ private:
         settle(most, in, n);
     }
 
-    // Four integers as 32-bit ones: those of the element type, or unsigned.
-    static int32x4_t widen(const int8_t* p) { return vmovl_s16(vget_low_s16(vmovl_s8(vreinterpret_s8_s32(vld1_dup_s32(reinterpret_cast<const int32_t*>(p)))))); }
-    static int32x4_t widen(const int16_t* p) { return vmovl_s16(vld1_s16(p)); }
-    static int32x4_t widen(const int32_t* p) { return vld1q_s32(p); }
-    static uint32x4_t widen(const uint16_t* p) { return vmovl_u16(vld1_u16(p)); }
-    static uint32x4_t widen(const uint32_t* p) { return vld1q_u32(p); }
-    static void put(float* to, int32x4_t v, uint32x4_t& top) {
-        vst1q_f32(to, vcvtq_f32_s32(v));
-        top = vmaxq_u32(top, vreinterpretq_u32_s32(vabsq_s32(v))); // the magnitude of INT32_MIN too, as unsigned
+    template <bool StreamOut>
+    static inline __attribute__((always_inline)) void put8_u16(float* to, uint16x8_t v, uint32x4_t& top) noexcept {
+        const uint32x4_t lo = vmovl_u16(vget_low_u16(v)), hi = vmovl_u16(vget_high_u16(v));
+        write_f32_pair<StreamOut>(to, vcvtq_f32_u32(lo), vcvtq_f32_u32(hi));
+        top = vmaxq_u32(top, vmaxq_u32(lo, hi));
     }
-    static void put(float* to, uint32x4_t v, uint32x4_t& top) {
-        vst1q_f32(to, vcvtq_f32_u32(v));
-        top = vmaxq_u32(top, v);
+    template <bool StreamOut>
+    static inline __attribute__((always_inline)) void put8_s16(float* to, int16x8_t v, uint32x4_t& top) noexcept {
+        const int32x4_t lo = vmovl_s16(vget_low_s16(v)), hi = vmovl_s16(vget_high_s16(v));
+        write_f32_pair<StreamOut>(to, vcvtq_f32_s32(lo), vcvtq_f32_s32(hi));
+        top = vmaxq_u32(top, vmaxq_u32(vreinterpretq_u32_s32(vabsq_s32(lo)), vreinterpretq_u32_s32(vabsq_s32(hi))));
     }
-    static void put8(float* to, uint8x8_t v, uint32x4_t& top) {
-        const uint16x8_t wide = vmovl_u8(v);
-        put(to, vmovl_u16(vget_low_u16(wide)), top), put(to + 4, vmovl_u16(vget_high_u16(wide)), top);
-    }
-    static void put8(float* to, int8x8_t v, uint32x4_t& top) {
-        const int16x8_t wide = vmovl_s8(v);
-        put(to, vmovl_s16(vget_low_s16(wide)), top), put(to + 4, vmovl_s16(vget_high_s16(wide)), top);
-    }
-    template <class T> void take_integers(const T* __restrict__ in, float* __restrict__ to, size_t n) {
-        uint32x4_t top = vdupq_n_u32(0);
+
+    template <bool StreamOut, class T> void take_integers(const T* __restrict__ in, float* __restrict__ to, size_t n) {
+        uint32x4_t top0 = vdupq_n_u32(0), top1 = vdupq_n_u32(0);
         size_t i = 0;
-        if constexpr (sizeof(T) == 1) {
-            for (; i + 8 <= n; i += 8) {
-                if constexpr (std::is_signed_v<T>) put8(to + i, vld1_s8(in + i), top);
-                else put8(to + i, vld1_u8(in + i), top);
+        if constexpr (std::is_same_v<T, uint8_t>) {
+            for (; i + 32 <= n; i += 32) {
+                const auto p = nt::load<uint8x16_t>(in + i);
+                put8_u16<StreamOut>(to + i, vmovl_u8(vget_low_u8(p.a)), top0);
+                put8_u16<StreamOut>(to + i + 8, vmovl_high_u8(p.a), top1);
+                put8_u16<StreamOut>(to + i + 16, vmovl_u8(vget_low_u8(p.b)), top0);
+                put8_u16<StreamOut>(to + i + 24, vmovl_high_u8(p.b), top1);
             }
-        } else {
-            for (; i + 4 <= n; i += 4) put(to + i, widen(in + i), top);
+        } else if constexpr (std::is_same_v<T, int8_t>) {
+            for (; i + 32 <= n; i += 32) {
+                const auto p = nt::load<int8x16_t>(in + i);
+                put8_s16<StreamOut>(to + i, vmovl_s8(vget_low_s8(p.a)), top0);
+                put8_s16<StreamOut>(to + i + 8, vmovl_high_s8(p.a), top1);
+                put8_s16<StreamOut>(to + i + 16, vmovl_s8(vget_low_s8(p.b)), top0);
+                put8_s16<StreamOut>(to + i + 24, vmovl_high_s8(p.b), top1);
+            }
+        } else if constexpr (std::is_same_v<T, uint16_t>) {
+            for (; i + 16 <= n; i += 16) {
+                const auto p = nt::load<uint16x8_t>(in + i);
+                put8_u16<StreamOut>(to + i, p.a, top0);
+                put8_u16<StreamOut>(to + i + 8, p.b, top1);
+            }
+        } else if constexpr (std::is_same_v<T, int16_t>) {
+            for (; i + 16 <= n; i += 16) {
+                const auto p = nt::load<int16x8_t>(in + i);
+                put8_s16<StreamOut>(to + i, p.a, top0);
+                put8_s16<StreamOut>(to + i + 8, p.b, top1);
+            }
+        } else if constexpr (std::is_same_v<T, uint32_t>) {
+            for (; i + 8 <= n; i += 8) {
+                const auto p = nt::load<uint32x4_t>(in + i);
+                write_f32_pair<StreamOut>(to + i, vcvtq_f32_u32(p.a), vcvtq_f32_u32(p.b));
+                top0 = vmaxq_u32(top0, p.a);
+                top1 = vmaxq_u32(top1, p.b);
+            }
+        } else if constexpr (std::is_same_v<T, int32_t>) {
+            for (; i + 8 <= n; i += 8) {
+                const auto p = nt::load<int32x4_t>(in + i);
+                write_f32_pair<StreamOut>(to + i, vcvtq_f32_s32(p.a), vcvtq_f32_s32(p.b));
+                top0 = vmaxq_u32(top0, vreinterpretq_u32_s32(vabsq_s32(p.a)));
+                top1 = vmaxq_u32(top1, vreinterpretq_u32_s32(vabsq_s32(p.b)));
+            }
         }
-        uint32_t most = vmaxvq_u32(top);
+        uint32_t most = vmaxvq_u32(vmaxq_u32(top0, top1));
         for (; i < n; ++i) {
             to[i] = static_cast<float>(in[i]);
             const uint32_t v = static_cast<uint32_t>(in[i]);
@@ -178,7 +245,7 @@ private:
 // saturate and take NaN to 0 as the scalar rules do; narrower types keep the
 // low bits.
 inline void cast_run(const float* from, uint32_t dtype, void* to, uint64_t count, bool dense_safe) {
-    const auto whole = [&](float32x4_t v) { // the low 32 bits of a value cast to a type of at most 16
+    const auto whole = [&](float32x4_t v) {
         const int32x4_t plain = vcvtq_s32_f32(v);
         if (!dense_safe) return plain;
         return vbslq_s32(vcleq_f32(v, vdupq_n_f32(-1.0f)), vsubq_s32(vdupq_n_s32(0), vcvtq_s32_f32(vnegq_f32(v))), plain);

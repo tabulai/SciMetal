@@ -18,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -34,28 +35,164 @@ constexpr uint64_t row_step = 32;  // bands start at multiples of this: whole gr
 // thread groups are wide and flat.
 constexpr uint64_t thick_row = uint64_t{1} << 16, row_gap = 4096; // elements
 
-MTL::ComputePipelineState* pipeline(const Stage& stage, bool wide) {
-    static std::atomic<MTL::ComputePipelineState*> known[2][SM_FIR_FORMS][3][3][2] = {};
-    const uint32_t rows = stage.f->inner == 1, f = kind_of(stage.f), g = kind_of(stage.g);
-    auto& slot = known[rows][stage.form][f][g][wide];
+uint32_t fir_src_type_of(uint32_t dtype) noexcept {
+    switch (dtype) {
+    case SM_FLOAT32: return SM_FIR_TYPE_F32;
+    case SM_UINT8: return SM_FIR_TYPE_U8;
+    case SM_INT8: return SM_FIR_TYPE_I8;
+    case SM_UINT16: return SM_FIR_TYPE_U16;
+    case SM_INT16: return SM_FIR_TYPE_I16;
+    default: return SM_FIR_TYPES;
+    }
+}
+
+uint32_t fir_dst_type_of(uint32_t dtype, bool dense_safe) noexcept {
+    switch (dtype) {
+    case SM_FLOAT32: return SM_FIR_TYPE_F32;
+    case SM_FLOAT64: return SM_FIR_TYPE_F64;
+    case SM_INT8: return SM_FIR_TYPE_I8;
+    case SM_INT16: return SM_FIR_TYPE_I16;
+    case SM_INT32: return SM_FIR_TYPE_I32;
+    case SM_UINT8: return dense_safe ? SM_FIR_TYPES : SM_FIR_TYPE_U8;
+    case SM_UINT16: return dense_safe ? SM_FIR_TYPES : SM_FIR_TYPE_U16;
+    case SM_UINT32: return dense_safe ? SM_FIR_TYPES : SM_FIR_TYPE_U32;
+    default: return SM_FIR_TYPES;
+    }
+}
+
+array::ConvertReport small_int_report(uint32_t dtype) noexcept {
+    array::ConvertReport r;
+    r.max_finite = dtype == SM_INT8 ? 128.0 : dtype == SM_INT16 ? 32768.0 : dtype == SM_UINT16 ? 65535.0 : 255.0;
+    r.max_magnitude = r.max_finite;
+    return r;
+}
+
+uint32_t stage_variant(const Stage& stage) noexcept {
+    const bool is_rows = stage.f->inner == 1;
+    const uint64_t taps = stage.f->size;
+    if (is_rows) {
+        if (taps <= 65 && stage.f->length >= 64) return 5u;
+        if (taps <= 129 && stage.f->length >= 64) return 6u;
+        const bool two_src = stage.form == SM_FIR_FORM_MERGE || stage.form == SM_FIR_FORM_NORM || stage.form == SM_FIR_FORM_SQUARES;
+        return two_src ? 1u : 2u;
+    }
+    // TG column kernel beats sm_ndimage_fir_columns on thick 3-D Z-axis (stride >= 65536),
+    // while sm_ndimage_fir_columns (K=8) wins on normal 2-D/Y columns!
+    if (taps <= 33 && stage.f->inner >= thick_row) return 3u;
+    return 0u;
+}
+
+MTL::ComputePipelineState* pipeline(const Stage& stage, uint32_t src_type, uint32_t dst_type) {
+    static std::atomic<MTL::ComputePipelineState*> known[7][SM_FIR_FORMS][3][3][SM_FIR_TYPES][SM_FIR_TYPES] = {};
+    const uint32_t variant = stage_variant(stage);
+    const uint32_t f = kind_of(stage.f), g = kind_of(stage.g);
+    auto& slot = known[variant][stage.form][f][g][src_type][dst_type];
     if (auto* state = slot.load(std::memory_order_acquire)) return state;
     gpu::Specialization special;
     special.key = "form=" + std::to_string(stage.form) + " kinds=" + std::to_string(f) + std::to_string(g) +
-                  " wide=" + std::to_string(wide);
+                  " src=" + std::to_string(src_type) + " dst=" + std::to_string(dst_type);
     special.constants = {gpu::Constant::of(0, f), gpu::Constant::of(1, g), gpu::Constant::of(2, stage.form),
-                         gpu::Constant::of(3, wide)};
-    auto* state = gpu::resolve_pipeline(rows ? "sm_ndimage_fir_rows" : "sm_ndimage_fir_columns", &special);
+                         gpu::Constant::of(3, dst_type), gpu::Constant::of(4, src_type)};
+    static constexpr const char* kNames[7] = {
+        "sm_ndimage_fir_columns",
+        "sm_ndimage_fir_rows",
+        "sm_ndimage_fir_rows8",
+        "sm_ndimage_fir_cols_tg64",
+        "sm_ndimage_fir_cols_tg128",
+        "sm_ndimage_fir_rows_tg192",
+        "sm_ndimage_fir_rows_tg256",
+    };
+    auto* state = gpu::resolve_pipeline(kNames[variant], &special);
     slot.store(state, std::memory_order_release);
     return state;
 }
 
-// The smallest power of two that covers `extent`, at most `limit` (a power of two).
+enum class Fuse2D : uint8_t { None = 0, One = 1, Dual = 2, Add = 3 };
+
+Fuse2D can_fuse_2d(const Program& program, size_t i) noexcept {
+    if (i + 1 >= program.stages.size()) return Fuse2D::None;
+    const Stage &s0 = program.stages[i], &s1 = program.stages[i + 1];
+    if (s1.f->inner != 1 || s0.f->inner != s1.f->length) return Fuse2D::None;
+    if (s1.f->outer != s0.f->outer * s0.f->length) return Fuse2D::None;
+    if (s0.f->length < 8 || s1.f->length < 32) return Fuse2D::None;
+    for (size_t j = i + 2; j < program.stages.size(); ++j) {
+        const Stage& sj = program.stages[j];
+        if (s0.d >= first_temporary && (sj.a == s0.d || sj.b == s0.d)) return Fuse2D::None;
+        if (s0.e >= first_temporary && (sj.a == s0.e || sj.b == s0.e)) return Fuse2D::None;
+    }
+    if (s0.form == SM_FIR_FORM_ONE && s1.form == SM_FIR_FORM_ONE && s1.a == s0.d) {
+        // On 2-D, single-pass sep wins for tiny stencils (<= 5 taps: sobel/prewitt) on large planes, while >= 7 taps
+        // already fit their single band temporary in SLC so 2-pass columns(K=8)+rows_tg wins.
+        // On 3-D (stages >= 3), fusing Y+X eliminates t1 (32 MiB) from the SLC, winning up to 17 taps!
+        if (s0.f->length * s1.f->length < (uint64_t{1} << 16)) return Fuse2D::None;
+        const uint64_t limit = program.stages.size() >= 3 ? 17 : 5;
+        return (s0.f->size <= limit && s1.f->size <= limit) ? Fuse2D::One : Fuse2D::None;
+    }
+    if (s0.form == SM_FIR_FORM_SPLIT && (s1.form == SM_FIR_FORM_MERGE || s1.form == SM_FIR_FORM_NORM) &&
+        ((s1.a == s0.d && s1.b == s0.e) || (s1.a == s0.e && s1.b == s0.d)) &&
+        s0.g && s1.g && s0.f->length * s1.f->length >= (uint64_t{1} << 16) &&
+        kind_of(s0.f) != SM_NDIMAGE_SYMMETRY_NONE && kind_of(s0.g) != SM_NDIMAGE_SYMMETRY_NONE &&
+        s0.f->size == s0.g->size && s0.f->before == s0.g->before && s0.f->mode == s0.g->mode &&
+        s0.f->cval == s0.g->cval &&
+        s1.f->size == s1.g->size && s1.f->before == s1.g->before && s1.f->mode == s1.g->mode) {
+        return (s0.f->size <= 9 && s1.f->size <= 9) ? Fuse2D::Dual : Fuse2D::None;
+    }
+    if (s0.form == SM_FIR_FORM_ONE && s1.form == SM_FIR_FORM_ADD && s1.a == s0.a && s1.b == s0.d) {
+        return (s0.f->size <= SM_FIR_2D_ADD_MAX_TAPS && s1.f->size <= SM_FIR_2D_ADD_MAX_TAPS) ? Fuse2D::Add : Fuse2D::None;
+    }
+    return Fuse2D::None;
+}
+
+MTL::ComputePipelineState* pipeline_2d(Fuse2D mode, const Stage& s0, const Stage& s1, uint32_t src_type, uint32_t dst_type) {
+    if (mode == Fuse2D::One) {
+        static std::atomic<MTL::ComputePipelineState*> known_sep[3][3][SM_FIR_TYPES][SM_FIR_TYPES] = {};
+        const uint32_t ky1 = kind_of(s0.f), kx1 = kind_of(s1.f);
+        auto& slot = known_sep[ky1][kx1][src_type][dst_type];
+        if (auto* state = slot.load(std::memory_order_acquire)) return state;
+        gpu::Specialization special;
+        special.key = "sep k=" + std::to_string(ky1) + std::to_string(kx1) + " s=" + std::to_string(src_type) + " d=" + std::to_string(dst_type);
+        special.constants = {gpu::Constant::of(0, ky1), gpu::Constant::of(3, dst_type), gpu::Constant::of(4, src_type),
+                             gpu::Constant::of(5, kx1)};
+        auto* state = gpu::resolve_pipeline("sm_ndimage_fir_2d_sep", &special);
+        slot.store(state, std::memory_order_release);
+        return state;
+    }
+    if (mode == Fuse2D::Dual) {
+        static std::atomic<MTL::ComputePipelineState*> known_dual[2][3][3][3][3][SM_FIR_TYPES][SM_FIR_TYPES] = {};
+        const bool swapped = (s1.a == s0.e && s1.b == s0.d);
+        const Pass *fy0 = swapped ? s0.g : s0.f, *fy1 = swapped ? s0.f : s0.g;
+        const uint32_t ky1 = kind_of(fy0), ky2 = kind_of(fy1), kx1 = kind_of(s1.f), kx2 = kind_of(s1.g);
+        const uint32_t fi = s1.form == SM_FIR_FORM_NORM ? 1u : 0u;
+        auto& slot = known_dual[fi][ky1][ky2][kx1][kx2][src_type][dst_type];
+        if (auto* state = slot.load(std::memory_order_acquire)) return state;
+        gpu::Specialization special;
+        special.key = "dual f=" + std::to_string(s1.form) + " k=" + std::to_string(ky1) + std::to_string(ky2) +
+                      std::to_string(kx1) + std::to_string(kx2) + " s=" + std::to_string(src_type) + " d=" + std::to_string(dst_type);
+        special.constants = {gpu::Constant::of(0, ky1), gpu::Constant::of(1, ky2), gpu::Constant::of(2, s1.form),
+                             gpu::Constant::of(3, dst_type), gpu::Constant::of(4, src_type),
+                             gpu::Constant::of(5, kx1), gpu::Constant::of(6, kx2)};
+        auto* state = gpu::resolve_pipeline("sm_ndimage_fir_2d_dual", &special);
+        slot.store(state, std::memory_order_release);
+        return state;
+    }
+    static std::atomic<MTL::ComputePipelineState*> known_add[3][3][SM_FIR_TYPES][SM_FIR_TYPES] = {};
+    const uint32_t ky1 = kind_of(s0.f), kx1 = kind_of(s1.f);
+    auto& slot = known_add[ky1][kx1][src_type][dst_type];
+    if (auto* state = slot.load(std::memory_order_acquire)) return state;
+    gpu::Specialization special;
+    special.key = "add k=" + std::to_string(ky1) + std::to_string(kx1) + " s=" + std::to_string(src_type) + " d=" + std::to_string(dst_type);
+    special.constants = {gpu::Constant::of(0, ky1), gpu::Constant::of(3, dst_type), gpu::Constant::of(4, src_type),
+                         gpu::Constant::of(5, kx1)};
+    auto* state = gpu::resolve_pipeline("sm_ndimage_fir_2d_add", &special);
+    slot.store(state, std::memory_order_release);
+    return state;
+}
+
 uint32_t covering(uint64_t extent, uint32_t limit) {
     uint32_t threads = 1;
     while (threads < extent && threads < limit) threads <<= 1;
     return threads;
 }
-// Groups of 256 threads, 32 x 8 where the grid allows (whole cache lines side by side), 128 x 2 for thick rows.
 gpu::Grid grid_for(const uint64_t (&extent)[3], bool thick) {
     constexpr uint32_t threads = 256;
     gpu::Grid grid;
@@ -70,40 +207,55 @@ gpu::Grid grid_for(const uint64_t (&extent)[3], bool thick) {
 
 class Runner {
 public:
-    // Computes the first `limit` rows of the result, in float32 or float64; the
-    // buffer has room for all of them if `share`, so that somebody else can add the rest.
-    // Reads `source` if there is one, instead of what it is given to load().
-    Runner(sm_context* context, const Rows& rows, const Program& program, uint32_t out_dtype, uint64_t limit, bool share,
-           const sm_buffer* source = nullptr)
-        : context_(context), rows_(rows), program_(program), wide_(out_dtype == SM_FLOAT64), limit_(limit), external_(source) {
+    Runner(sm_context* context, const Rows& rows, const Program& program, uint32_t in_dtype, uint32_t out_dtype,
+           bool raw_src, bool direct_dst, uint64_t limit, bool share, const sm_buffer* source = nullptr)
+        : context_(context), rows_(rows), program_(program),
+          src_type_(raw_src ? fir_src_type_of(in_dtype) : SM_FIR_TYPE_F32),
+          dst_type_(direct_dst ? fir_dst_type_of(out_dtype, false) : SM_FIR_TYPE_F32),
+          src_elem_bytes_(raw_src ? array::dtype_size(in_dtype) : sizeof(float)),
+          dst_elem_bytes_(direct_dst ? array::dtype_size(out_dtype) : sizeof(float)),
+          raw_src_(raw_src), limit_(limit), external_(source) {
         const Pass& along = *program.stages[program.pivot].f;
         if (rows.along(along)) {
             behind_ = along.size - 1 - along.before + SM_FIR_SAMPLE_PADDING;
             if (along.mode == SM_NDIMAGE_WRAP) before_ = along.before;
-            // The first rows see the ones that far down again above themselves.
-            if (along.mode == SM_NDIMAGE_REFLECT || along.mode == SM_NDIMAGE_MIRROR) mirrored_ = std::min(along.before + 1, rows.count);
+            if (along.mode == SM_NDIMAGE_REFLECT || along.mode == SM_NDIMAGE_MIRROR)
+                mirrored_ = std::min(along.before + 1, rows.count);
         }
-        for (const Stage& stage : program.stages) (void)pipeline(stage, wide_ && stage.d == result_slot);
+        for (size_t i = 0; i < program.stages.size();) {
+            const Fuse2D f2d = i >= program.pivot ? can_fuse_2d(program, i) : Fuse2D::None;
+            if (f2d != Fuse2D::None) {
+                const uint32_t st = program.stages[i].a == source_slot ? src_type_ : SM_FIR_TYPE_F32;
+                const uint32_t dt = program.stages[i + 1].d == result_slot ? dst_type_ : SM_FIR_TYPE_F32;
+                (void)pipeline_2d(f2d, program.stages[i], program.stages[i + 1], st, dt);
+                i += 2;
+            } else {
+                const Stage& stage = program.stages[i];
+                const uint32_t st = stage.a == source_slot ? src_type_ : SM_FIR_TYPE_F32;
+                const uint32_t dt = stage.d == result_slot ? dst_type_ : SM_FIR_TYPE_F32;
+                (void)pipeline(stage, st, dt);
+                ++i;
+            }
+        }
         load_weights();
         source_row_ = rows.elements;
         if (!source) {
             if (wants_gap(program, rows)) source_row_ += row_gap;
-            source_ = array::allocate(context, rows.count * source_row_ * sizeof(float));
-            source_data_ = reinterpret_cast<float*>(mutable_data(source_.get()));
+            const uint64_t src_bytes = rows.count * source_row_ * src_elem_bytes_;
+            stream_source_ = src_bytes >= (uint64_t{64} << 20);
+            source_ = array::allocate(context, src_bytes);
+            source_data_ = mutable_data(source_.get());
         }
-        result_ = array::allocate(context, (share ? rows.count : roomy(limit)) * rows.elements * (wide_ ? sizeof(double) : sizeof(float)));
+        result_ = array::allocate(context, (share ? rows.count : roomy(limit)) * rows.elements * dst_elem_bytes_);
         result_data_ = mutable_data(result_.get());
     }
 
-    // Whether the source is better off with a gap between its rows. Only the
-    // pass along the rows can step over one.
     static bool wants_gap(const Program& program, const Rows& rows) {
         return rows.along(*program.stages.front().f) && rows.elements >= thick_row && rows.elements % (thick_row / 4) == 0 &&
                std::all_of(program.stages.begin() + 1, program.stages.end(),
                            [](const Stage& stage) { return stage.a != source_slot && stage.b != source_slot; });
     }
 
-    // Whether no stage but one looks at other rows, so that the array can be worked off in bands.
     static bool separable(const Program& program, const Rows& rows) {
         for (size_t i = 0; i < program.stages.size(); ++i) {
             const Pass& pass = *program.stages[i].f;
@@ -112,34 +264,63 @@ public:
         return true;
     }
 
-    // Input the runner needs: rows [0, loads()), and the last wraps() rows before any other.
     uint64_t loads() const noexcept { return std::min(rows_.count - wraps(), std::max(limit_ + behind_, mirrored_)); }
     uint64_t wraps() const noexcept { return before_; }
-    // Copies elements [first, end) of the input.
-    void load(SingleReader& reader, uint64_t first, uint64_t end) const {
-        if (source_row_ == rows_.elements) return reader.read(first, source_data_ + first, end - first);
+    void load(SingleReader& reader, const uint8_t* raw_input, uint64_t first, uint64_t end) const {
+        if (raw_src_) {
+            if (source_row_ == rows_.elements) {
+                std::memcpy(source_data_ + first * src_elem_bytes_, raw_input + first * src_elem_bytes_,
+                            (end - first) * src_elem_bytes_);
+                return;
+            }
+            while (first < end) {
+                const uint64_t row = first / rows_.elements, next = std::min(end, (row + 1) * rows_.elements);
+                const uint64_t dst_off = row * source_row_ + (first - row * rows_.elements);
+                std::memcpy(source_data_ + dst_off * src_elem_bytes_, raw_input + first * src_elem_bytes_,
+                            (next - first) * src_elem_bytes_);
+                first = next;
+            }
+            return;
+        }
+        float* const dst_f = reinterpret_cast<float*>(source_data_);
+        const auto copy = [&](uint64_t from, float* to, uint64_t count) {
+            if (stream_source_) reader.read_streamed(from, to, count);
+            else reader.read(from, to, count);
+        };
+        if (source_row_ == rows_.elements) return copy(first, dst_f + first, end - first);
         while (first < end) {
             const uint64_t row = first / rows_.elements, next = std::min(end, (row + 1) * rows_.elements);
-            reader.read(first, source_data_ + row * source_row_ + (first - row * rows_.elements), next - first);
+            copy(first, dst_f + row * source_row_ + (first - row * rows_.elements), next - first);
             first = next;
         }
     }
     uint8_t* result() const noexcept { return result_data_; }
 
     void allocate_temporaries(uint64_t band_rows) {
-        band_rows_ = std::min(limit_, round_up(band_rows));
-        for (size_t i = 0; i < program_.stages.size(); ++i)
-            for (const int slot : {program_.stages[i].d, program_.stages[i].e}) {
+        uint64_t target_band = round_up(band_rows);
+        // For 3-D volumes with thick planes (e.g. 512^3 = 1 MiB/plane), keep t0 + t1
+        // inside M1 Ultra's 96 MiB SLC without over-fragmenting dispatches.
+        const uint64_t plane_bytes = rows_.elements * sizeof(float);
+        if (program_.stages.size() >= 3 && plane_bytes >= (uint64_t{1} << 18)) {
+            const uint64_t slc_rows = std::max<uint64_t>(row_step, (uint64_t{32} << 20) / plane_bytes);
+            target_band = std::min(target_band, round_up(slc_rows));
+        }
+        band_rows_ = std::min(limit_, target_band);
+        for (size_t i = 0; i < program_.stages.size();) {
+            const Fuse2D f2d = i >= program_.pivot ? can_fuse_2d(program_, i) : Fuse2D::None;
+            const size_t out_idx = f2d != Fuse2D::None ? i + 1 : i;
+            for (const int slot : {program_.stages[out_idx].d, program_.stages[out_idx].e}) {
                 if (slot < first_temporary) continue;
                 Temporary& temporary = temporaries_[static_cast<size_t>(slot - first_temporary)];
                 if (temporary.buffer) continue;
-                temporary.whole = i < program_.pivot;
+                temporary.whole = out_idx < program_.pivot;
                 const uint64_t count = !temporary.whole ? band_rows_ : wraps() ? rows_.count : loads();
                 temporary.buffer = array::allocate(context_, roomy(count) * rows_.elements * sizeof(float));
             }
+            i += f2d != Fuse2D::None ? 2 : 1;
+        }
     }
 
-    // Encodes and commits everything that `loaded` rows allow and no earlier call did.
     void advance(uint64_t loaded) {
         const uint64_t end = reach(loaded);
         if (!end) return;
@@ -148,7 +329,6 @@ public:
         batch->commit();
         batches_.push_back(std::move(batch));
     }
-    // The same within a batch of the caller's.
     void advance(gpu::Batch& batch, uint64_t loaded) {
         const uint64_t end = reach(loaded);
         if (!end) return;
@@ -158,12 +338,21 @@ public:
             encode(batch, *stage, prepared_, loaded);
         }
         prepared_ = loaded;
-        for (uint64_t first = done_; first < end; first += band_rows_)
-            for (auto stage = pivot; stage != program_.stages.end(); ++stage)
-                encode(batch, *stage, first, std::min(end, first + band_rows_));
+        for (uint64_t first = done_; first < end; first += band_rows_) {
+            const uint64_t band_end = std::min(end, first + band_rows_);
+            for (size_t i = program_.pivot; i < program_.stages.size();) {
+                const Fuse2D f2d = can_fuse_2d(program_, i);
+                if (f2d != Fuse2D::None) {
+                    encode_2d(batch, f2d, program_.stages[i], program_.stages[i + 1], first, band_end);
+                    i += 2;
+                } else {
+                    encode(batch, program_.stages[i], first, band_end);
+                    ++i;
+                }
+            }
+        }
         done_ = end;
     }
-    // Returns the nanoseconds the GPU was at work.
     uint64_t wait() {
         uint64_t busy = 0;
         for (auto& batch : batches_) {
@@ -173,20 +362,16 @@ public:
         }
         return busy;
     }
-    void drop() { batches_.clear(); } // waits
+    void drop() { batches_.clear(); }
     BufferPtr take_result() { return std::move(result_); }
     const sm_buffer* result_buffer() const noexcept { return result_.get(); }
 
 private:
-    // The rows that so many loaded ones allow, or 0 if they are no more than are done.
     uint64_t reach(uint64_t loaded) const noexcept {
         const uint64_t end = loaded == loads() ? limit_ : (loaded - std::min(loaded, behind_)) / row_step * row_step;
         return end <= done_ || loaded < mirrored_ ? 0 : end;
     }
     static uint64_t round_up(uint64_t rows) noexcept { return (rows + row_step - 1) / row_step * row_step; }
-    // Room for so many rows, as a half, a quarter, ... of the array. The buffer
-    // cache would lend a buffer up to 1.5 times too large and clear the rest of
-    // it, every time; the division of the rows moves a little with every call.
     uint64_t roomy(uint64_t rows) const noexcept {
         uint64_t room = rows_.count;
         while (room > row_step && (room + 1) / 2 >= rows) room = (room + 1) / 2;
@@ -219,7 +404,6 @@ private:
         return SM_FIR_WEIGHT_PADDING;
     }
 
-    // Rows [first, end) of one stage.
     void encode(gpu::Batch& batch, const Stage& stage, uint64_t first, uint64_t end) {
         const Pass& f = *stage.f;
         SMNdimageFirParams p{};
@@ -234,27 +418,54 @@ private:
         p.cval = static_cast<float>(f.cval);
         p.cval2 = static_cast<float>(stage.g ? stage.g->cval : 0.0);
         const bool whole = first == 0 && end == rows_.count;
-        // The blocks of lines of this pass that the rows cover.
         const uint64_t first_block = whole ? 0 : first * (f.outer / rows_.count);
         const uint64_t blocks = whole ? f.outer : (end - first) * (f.outer / rows_.count);
-        uint64_t extent[3] = {1, 1, 1};
-        if (f.inner == 1) {
-            constexpr uint64_t block = 4; // outputs per thread of sm_ndimage_fir_rows
+        const uint32_t variant = stage_variant(stage);
+        gpu::Grid grid;
+        if (variant == 5u || variant == 6u) {
             p.width = p.length;
             p.first = static_cast<uint32_t>(first_block);
             p.end = static_cast<uint32_t>(first_block + blocks);
-            extent[0] = (f.length + block - 1) / block;
-            extent[1] = blocks;
-        } else {
-            constexpr uint64_t block = 8; // of sm_ndimage_fir_columns
+            grid.threads[0] = 32;
+            grid.threads[1] = 8;
+            grid.threads[2] = 1;
+            grid.groups[0] = (f.length + 127) / 128;
+            grid.groups[1] = (blocks + 7) / 8;
+            grid.groups[2] = 1;
+        } else if (variant == 3u || variant == 4u) {
             const bool along = rows_.along(f);
             p.width = p.stride;
             p.first = along ? static_cast<uint32_t>(first) : 0u;
             p.end = along ? static_cast<uint32_t>(end) : p.length;
             p.first_z = along ? 0u : static_cast<uint32_t>(first_block);
-            extent[0] = f.inner;
-            extent[1] = (p.end - p.first + block - 1) / block;
-            extent[2] = along ? 1 : blocks;
+            grid.threads[0] = 32;
+            grid.threads[1] = 8;
+            grid.threads[2] = 1;
+            grid.groups[0] = (f.inner + 31) / 32;
+            grid.groups[1] = (p.end - p.first + 31) / 32;
+            grid.groups[2] = along ? 1 : blocks;
+        } else {
+            uint64_t extent[3] = {1, 1, 1};
+            if (f.inner == 1) {
+                const bool two_src = stage.form == SM_FIR_FORM_MERGE || stage.form == SM_FIR_FORM_NORM || stage.form == SM_FIR_FORM_SQUARES;
+                const uint64_t block = two_src ? 4 : 8;
+                p.width = p.length;
+                p.first = static_cast<uint32_t>(first_block);
+                p.end = static_cast<uint32_t>(first_block + blocks);
+                extent[0] = (f.length + block - 1) / block;
+                extent[1] = blocks;
+            } else {
+                constexpr uint64_t block = 8;
+                const bool along = rows_.along(f);
+                p.width = p.stride;
+                p.first = along ? static_cast<uint32_t>(first) : 0u;
+                p.end = along ? static_cast<uint32_t>(end) : p.length;
+                p.first_z = along ? 0u : static_cast<uint32_t>(first_block);
+                extent[0] = f.inner;
+                extent[1] = (p.end - p.first + block - 1) / block;
+                extent[2] = along ? 1 : blocks;
+            }
+            grid = grid_for(extent, p.source_stride != p.stride);
         }
         const int slots[4] = {stage.a, stage.b, stage.d, stage.e};
         gpu::Binding bindings[5];
@@ -268,39 +479,98 @@ private:
             bindings[i] = gpu::bind(buffer, context_);
         }
         bindings[4] = gpu::bind(weights_.get(), context_);
-        batch.dispatch(pipeline(stage, wide_ && stage.d == result_slot), &p, sizeof(p), bindings, 5, grid_for(extent, p.source_stride != p.stride));
+        const uint32_t st = stage.a == source_slot ? src_type_ : SM_FIR_TYPE_F32;
+        const uint32_t dt = stage.d == result_slot ? dst_type_ : SM_FIR_TYPE_F32;
+        batch.dispatch(pipeline(stage, st, dt), &p, sizeof(p), bindings, 5, grid);
+    }
+
+    void encode_2d(gpu::Batch& batch, Fuse2D mode, const Stage& s0, const Stage& s1, uint64_t first, uint64_t end) {
+        const Pass &fy = *s0.f, &fx = *s1.f;
+        const bool along = rows_.along(fy);
+        const bool whole = first == 0 && end == rows_.count;
+        const uint64_t first_block = whole ? 0 : first * (fy.outer / rows_.count);
+        const uint64_t blocks = whole ? fy.outer : (end - first) * (fy.outer / rows_.count);
+
+        SMNdimageFir2DParams p{};
+        p.width = static_cast<uint32_t>(fx.length);
+        p.height = static_cast<uint32_t>(fy.length);
+        p.source_stride = s0.a == source_slot && along ? static_cast<uint32_t>(source_row_) : p.width;
+        p.first_y = along ? static_cast<uint32_t>(first) : 0u;
+        p.end_y = along ? static_cast<uint32_t>(end) : p.height;
+        p.first_z = along ? 0u : static_cast<uint32_t>(first_block);
+        p.taps_y = static_cast<uint32_t>(fy.size);
+        p.before_y = static_cast<uint32_t>(fy.before);
+        p.mode_y = fy.mode;
+        p.taps_x = static_cast<uint32_t>(fx.size);
+        p.before_x = static_cast<uint32_t>(fx.before);
+        p.mode_x = fx.mode;
+        const bool swapped = mode == Fuse2D::Dual && s1.a == s0.e && s1.b == s0.d;
+        const Pass *fy0 = swapped ? s0.g : s0.f, *fy1 = swapped ? s0.f : (s0.g ? s0.g : s0.f);
+        p.weights_y[0] = weights_of(fy0);
+        p.weights_y[1] = weights_of(fy1);
+        p.weights_x[0] = weights_of(s1.f);
+        p.weights_x[1] = weights_of(s1.g ? s1.g : s1.f);
+        p.cval_y = static_cast<float>(fy.cval);
+        p.cval_x = static_cast<float>(fx.cval);
+        p.cval_x2 = static_cast<float>(s1.g ? s1.g->cval : fx.cval);
+
+        const auto resolve = [&](int slot, uint32_t& skip_out) -> const sm_buffer* {
+            if (slot == source_slot) return external_ ? external_ : source_.get();
+            if (slot >= first_temporary) {
+                const Temporary& temporary = temporaries_[static_cast<size_t>(slot - first_temporary)];
+                if (!temporary.whole) skip_out = static_cast<uint32_t>(first * rows_.elements);
+                return temporary.buffer.get();
+            }
+            return result_.get();
+        };
+        const sm_buffer* buf_a = resolve(s0.a, p.skip_a);
+        const sm_buffer* buf_d = resolve(s1.d, p.skip_d);
+        const gpu::Binding bindings[3] = {gpu::bind(buf_a, context_), gpu::bind(buf_d, context_), gpu::bind(weights_.get(), context_)};
+        const uint32_t st = s0.a == source_slot ? src_type_ : SM_FIR_TYPE_F32;
+        const uint32_t dt = s1.d == result_slot ? dst_type_ : SM_FIR_TYPE_F32;
+        const uint64_t tile_w = mode == Fuse2D::Add ? 32 : 128;
+        const uint64_t tile_h = mode == Fuse2D::Add ? 64 : mode == Fuse2D::One ? 16 : 8;
+        gpu::Grid grid;
+        grid.threads[0] = 32;
+        grid.threads[1] = 8;
+        grid.threads[2] = 1;
+        grid.groups[0] = (p.width + tile_w - 1) / tile_w;
+        grid.groups[1] = (p.end_y - p.first_y + tile_h - 1) / tile_h;
+        grid.groups[2] = along ? 1 : blocks;
+        batch.dispatch(pipeline_2d(mode, s0, s1, st, dt), &p, sizeof(p), bindings, 3, grid);
     }
 
     sm_context* context_;
     const Rows& rows_;
     const Program& program_;
-    const bool wide_;
+    const uint32_t src_type_, dst_type_;
+    const uint64_t src_elem_bytes_, dst_elem_bytes_;
+    const bool raw_src_;
+    bool stream_source_ = false;
     const uint64_t limit_;
     const sm_buffer* const external_;
-    uint64_t source_row_ = 0; // elements between the rows of the source
-    uint64_t behind_ = 0, before_ = 0, mirrored_ = 0; // rows that the ones along the edges of a band need
-    uint64_t done_ = 0, prepared_ = 0; // rows through all the stages, and through those before the pivot
+    uint64_t source_row_ = 0;
+    uint64_t behind_ = 0, before_ = 0, mirrored_ = 0;
+    uint64_t done_ = 0, prepared_ = 0;
     uint64_t band_rows_ = 0;
     BufferPtr weights_, source_, result_;
-    float* source_data_ = nullptr;   // both taken before the first commit:
-    uint8_t* result_data_ = nullptr; // from then on asking for them waits for the GPU
+    uint8_t* source_data_ = nullptr;
+    uint8_t* result_data_ = nullptr;
     struct Temporary {
         BufferPtr buffer;
-        bool whole = false; // holds all the rows loaded, not a band
+        bool whole = false;
     };
     std::array<Temporary, max_temporaries> temporaries_;
     std::vector<std::pair<const Pass*, uint32_t>> offsets_;
-    std::vector<std::unique_ptr<gpu::Batch>> batches_; // after the buffers they bind
+    std::vector<std::unique_ptr<gpu::Batch>> batches_;
 };
 
-// Copies the runner's input, the lanes sharing it chunk by chunk, and sends
-// off each band of rows as soon as its input is complete.
 class Loader {
 public:
-    static constexpr uint64_t chunk = uint64_t{1} << 17; // elements
+    static constexpr uint64_t chunk = uint64_t{1} << 17;
 
-    Loader(Runner& runner, const Rows& rows, const std::vector<uint64_t>& ends)
-        : runner_(runner), row_(rows.elements), wrapped_((rows.count - runner.wraps()) * rows.elements),
+    Loader(Runner& runner, const Rows& rows, const uint8_t* raw_input, const std::vector<uint64_t>& ends)
+        : runner_(runner), raw_input_(raw_input), row_(rows.elements), wrapped_((rows.count - runner.wraps()) * rows.elements),
           bands_(ends.size()), left_(ends.size()) {
         uint64_t first = 0;
         if (runner.wraps()) add(0, wrapped_, rows.count * rows.elements);
@@ -315,7 +585,7 @@ public:
             const uint64_t index = next_.fetch_add(1, std::memory_order_relaxed);
             if (index >= chunks_.size()) return;
             const Chunk& c = chunks_[index];
-            runner_.load(reader, c.first, c.end);
+            runner_.load(reader, raw_input_, c.first, c.end);
             if (left_[c.band].fetch_sub(1, std::memory_order_acq_rel) != 1) continue;
             std::lock_guard lock(mutex_);
             size_t complete = sent_;
@@ -339,6 +609,7 @@ private:
     }
 
     Runner& runner_;
+    const uint8_t* raw_input_;
     const uint64_t row_, wrapped_;
     std::vector<Chunk> chunks_;
     std::vector<uint64_t> bands_;
@@ -348,22 +619,12 @@ private:
     size_t sent_ = 0;
 };
 
-// How to divide a call's rows. The cores can filter as well as copy, and copying
-// a row for the GPU costs them a third to a half of filtering it. The GPU's
-// share arrives late, by the time its command takes to start and to report
-// back; so the cores work off their own rows meanwhile, and a call that is over
-// before the GPU could answer is theirs alone.
-//
-// Costs are in picoseconds per element, fitted to calls on an M1 Ultra (16
-// performance cores, 64 GPU cores).
 struct Balance {
-    static constexpr double lead_ns = 545e3;   // what the GPU loses over the cores on starting and reporting
-    static constexpr double start_ns = 80e3;   // of it, what the GPU is busy with whatever it filters
-    static constexpr double round_trip_ns = 350e3; // the same if its input is there from the start
-    static constexpr double margin_ns = 170e3; // a division has to gain more than this
+    static constexpr double lead_ns = 545e3;
+    static constexpr double start_ns = 80e3;
+    static constexpr double round_trip_ns = 350e3;
+    static constexpr double margin_ns = 150e3;
 
-    // The GPU's clock follows its load, and other machines have other GPUs:
-    // the observed ratio of its time to the nominal one, over the last calls.
     static std::atomic<float>& pace() {
         static std::atomic<float> value{1.3f};
         return value;
@@ -375,7 +636,6 @@ struct Balance {
         pace().store(before + (now - before) * 0.25f, std::memory_order_relaxed);
     }
     static double gpu_cost(const Program& program) {
-        // Moving the samples takes as long as nine taps.
         const auto of = [](const Pass* filter) { return 12.0 + 0.95 * std::max(9.0, static_cast<double>(filter->size)); };
         double cost = 0.0;
         for (const Stage& stage : program.stages) {
@@ -384,41 +644,40 @@ struct Balance {
         }
         return cost;
     }
-    // The part of the elements that is best left to the GPU, 0 to 1, and what the call then takes.
-    //
-    // Fitted to the shares that were best for filters of 3 to 81 taps on 1024^2 to
-    // 4096^2 elements, where the two get in each other's way at the memory: a GPU that
-    // works beside the cores is slower than one alone, most of all with few taps.
     struct Division { double part, nanoseconds; };
     static Division divide(double elements, double load, double lanes, const Program& program) {
         double gpu = 0.0;
-        for (const Stage& stage : program.stages)
+        for (size_t i = 0; i < program.stages.size();) {
+            const Fuse2D f2d = i >= program.pivot ? can_fuse_2d(program, i) : Fuse2D::None;
+            if (f2d != Fuse2D::None) {
+                const double tsum = static_cast<double>(program.stages[i].f->size + program.stages[i + 1].f->size);
+                gpu += f2d == Fuse2D::Add ? 28.0 : f2d == Fuse2D::Dual ? (34.0 + 0.70 * tsum) : (24.0 + 0.50 * tsum);
+                i += 2;
+                continue;
+            }
+            const Stage& stage = program.stages[i++];
+            const bool rows_tg = program.stages.size() >= 2 && stage.f->inner == 1 && stage.f->size <= 129 && stage.f->length >= 64;
+            const double per = program.stages.size() >= 3 ? 20.0 : rows_tg ? 24.0 : stage.g ? 25.0 : 34.0;
+            const double slope = rows_tg ? 0.24 : 0.36;
             for (const Pass* filter : {stage.f, stage.g})
-                if (filter) gpu += 46.0 + 0.46 * std::max(9.0, static_cast<double>(filter->size));
-        // Its clock rises with its share, so a leisurely pace is no reason to give it
-        // less. Only a GPU that is slower than that gets less.
+                if (filter) gpu += per + slope * std::max(9.0, static_cast<double>(filter->size));
+        }
         gpu *= std::max(1.0, static_cast<double>(pace().load(std::memory_order_relaxed)) / 1.6);
-        // Cores that others keep busy leave more to it.
         const double crowding = parallel::Crowding::factor();
-        lanes *= 1.1 * crowding;
+        lanes *= 1.05 * crowding;
         load *= crowding;
-        const double n = elements * 1e-3; // cost to nanoseconds
+        const double n = elements * 1e-3;
         const double part = std::clamp((lanes - lead_ns / n) / (gpu + lanes - load), 0.0, 1.0);
         const double alone = n * lanes, divided = std::max(lead_ns + n * gpu * part, n * (load * part + lanes * (1.0 - part)));
         return divided + margin_ns < alone ? Division{part, divided} : Division{0.0, alone};
     }
-    // What the GPU alone takes with an input it reads where it lies. Rows that need
-    // not wait for the cores go through at more than twice the pace.
     static double in_place(double elements, uint32_t dtype, double gpu) {
-        const double typed = dtype == SM_FLOAT32 ? 0.0 : dtype == SM_FLOAT64 ? 60.0 : 28.0;
+        const double typed = dtype == SM_FLOAT32 ? 0.0 : dtype == SM_FLOAT64 ? 60.0 : 4.0;
         gpu *= 0.35 * static_cast<double>(pace().load(std::memory_order_relaxed));
         return round_trip_ns + elements * 1e-3 * (8.0 + gpu + typed);
     }
 };
 
-// Lanes for work that takes one of them `serial_ns`. Waking a lane pays off
-// from about 40 us of work. All the cores at once are only worth it for long
-// calls: any other thread that needs one then holds up the whole call.
 unsigned lanes_for(double serial_ns) {
     const unsigned cores = parallel::hardware_lanes();
     const unsigned most = serial_ns < 6e6 && cores >= 8 ? cores - cores / 8 : cores;
@@ -433,26 +692,37 @@ struct Call {
     std::string& refusal;
     uint32_t out_dtype;
     bool dense_safe;
-    uint32_t* engine; // set: the performance cores may compute, not only copy
+    uint32_t* engine;
 };
 
-// All on the GPU, reading the input where it lies.
-BufferPtr run_resident(const Call& call, const Program& program, const Rows& rows) {
+BufferPtr run_resident(const Call& call, const Program& program, const Rows& rows, bool use_raw, bool direct_dst,
+                       const BufferPtr& owned) {
     sm_context* const context = call.context;
     GpuOperationScope operation(context, true);
     gpu::doorbell();
-    const gpu::Input input(context, call.input, call.shape, /*raw_bool=*/true);
-    Runner runner(context, rows, program, call.out_dtype, rows.count, /*share=*/true, input.get());
-    // Double precision is narrowed band by band, and each filtered while it is
-    // still in the GPU's caches.
     const uint64_t elements = call.shape.elements;
+    if (use_raw) {
+        Runner runner(context, rows, program, call.input.dtype, call.out_dtype, /*raw_src=*/true, direct_dst,
+                      rows.count, /*share=*/true, owned.get());
+        runner.allocate_temporaries(rows.count);
+        BufferPtr cast;
+        gpu::Batch batch(context);
+        runner.advance(batch, runner.loads());
+        if (!direct_dst)
+            cast = gpu::encode_store(context, batch, runner.result_buffer(), call.out_dtype, elements, call.dense_safe);
+        batch.commit_and_wait();
+        operation.complete();
+        return cast ? std::move(cast) : runner.take_result();
+    }
+    const gpu::Input input(context, call.input, call.shape, /*raw_bool=*/true);
+    Runner runner(context, rows, program, call.input.dtype, call.out_dtype, /*raw_src=*/false, direct_dst,
+                  rows.count, /*share=*/true, input.get());
     const bool banded = call.input.dtype != SM_FLOAT32 && !runner.wraps() && elements >= (uint64_t{1} << 22);
     const uint64_t bands = banded ? std::min<uint64_t>(8, rows.count / (2 * row_step) + 1) : 1;
     runner.allocate_temporaries(bands > 1 ? rows.count / bands + 2 * row_step : rows.count);
     BufferPtr cast;
     gpu::Batch batch(context);
     for (uint64_t band = 0, begin = 0; band < bands; ++band) {
-        // Whole rows, and what conversion can begin at.
         uint64_t end = rows.count * (band + 1) / bands;
         if (band + 1 < bands) end = end / gpu::Input::range_step * gpu::Input::range_step;
         if (end <= begin) continue;
@@ -460,7 +730,7 @@ BufferPtr run_resident(const Call& call, const Program& program, const Rows& row
         runner.advance(batch, end == rows.count ? runner.loads() : end);
         begin = end;
     }
-    if (!array::is_float(call.out_dtype))
+    if (!direct_dst)
         cast = gpu::encode_store(context, batch, runner.result_buffer(), call.out_dtype, elements, call.dense_safe);
     call.refusal = input.run(batch, call.check);
     if (!call.refusal.empty()) return BufferPtr{};
@@ -471,25 +741,30 @@ BufferPtr run_resident(const Call& call, const Program& program, const Rows& row
 BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
     trace_mark("enter");
     sm_context* const context = call.context;
-    const bool typed = array::is_float(call.out_dtype);
     const uint64_t elements = call.shape.elements;
     const bool separable = Runner::separable(program, rows);
+    const uint32_t raw_src_code = fir_src_type_of(call.input.dtype);
+    const bool use_raw = raw_src_code != SM_FIR_TYPES && raw_src_code != SM_FIR_TYPE_F32 &&
+                         call.check(small_int_report(call.input.dtype)).empty();
+    const bool direct_dst = fir_dst_type_of(call.out_dtype, call.dense_safe) != SM_FIR_TYPES;
 
-    // Volumes are the GPU's alone: along three axes the cores are too slow to be of help.
+    // Co-execute CPU + GPU on both 2-D images and 3-D volumes (stages <= 3)!
     std::unique_ptr<LaneFilter> filter;
-    uint64_t limit = rows.count; // rows for the GPU
-    if (call.engine && program.stages.size() < 3) filter = LaneFilter::make(program, call.input, call.out_dtype, call.dense_safe);
-    const double load_cost = call.input.dtype == SM_FLOAT64 ? 48.0 : 31.0; // copying for the GPU
+    uint64_t limit = rows.count;
+    if (call.engine && program.stages.size() <= 3)
+        filter = LaneFilter::make(program, call.input, call.out_dtype, call.dense_safe);
+    const bool big_3d = program.stages.size() >= 3 && elements >= (uint64_t{1} << 26);
+    const double load_cost = call.input.dtype == SM_FLOAT64 ? (big_3d ? 50.0 : 32.0) : use_raw ? 6.0 : (big_3d ? 24.0 : 18.0);
     const unsigned lanes = lanes_for(static_cast<double>(elements) * 16e-3 * (filter ? filter->cost() : load_cost));
     const double slower = 16.0 / static_cast<double>(lanes);
     Balance::Division division{1.0, 0.0};
     if (filter)
         division = Balance::divide(static_cast<double>(elements), load_cost * slower, filter->cost() * slower, program);
-    // An earlier result is in the GPU's reach already.
     if (separable && !Runner::wants_gap(program, rows) &&
-        (!filter || Balance::in_place(static_cast<double>(elements), call.input.dtype, Balance::gpu_cost(program)) < division.nanoseconds) &&
-        find_owned(context, call.input.data, elements * array::dtype_size(call.input.dtype)))
-        return run_resident(call, program, rows);
+        (!filter || Balance::in_place(static_cast<double>(elements), call.input.dtype, Balance::gpu_cost(program)) < division.nanoseconds)) {
+        if (BufferPtr owned = find_owned(context, call.input.data, elements * array::dtype_size(call.input.dtype)))
+            return run_resident(call, program, rows, use_raw, direct_dst, owned);
+    }
     if (filter) {
         if (division.part < 1.0) {
             const auto blocks = static_cast<uint64_t>(division.part * static_cast<double>(rows.count) / block_rows + 0.5);
@@ -501,6 +776,7 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
 
     std::vector<SingleReader> readers(lanes, SingleReader(call.input));
     const auto accept = [&] {
+        if (use_raw) return true;
         array::ConvertReport report;
         for (const SingleReader& reader : readers) reader.merge_into(report);
         call.refusal = call.check(report);
@@ -518,12 +794,9 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
 
     GpuOperationScope operation(context, true);
     gpu::doorbell();
-    Runner runner(context, rows, program, call.out_dtype, limit, typed);
-    // The kernels store no integers: the cores cast the GPU's rows afterwards.
-    BufferPtr cast = typed ? BufferPtr{} : array::allocate(context, elements * array::dtype_size(call.out_dtype));
-    uint8_t* const result = typed ? runner.result() : mutable_data(cast.get());
-    // Bands keep the GPU busy from early on, but each costs it a pause. The first
-    // one is a little shorter when the cores load fewer rows than there are.
+    Runner runner(context, rows, program, call.input.dtype, call.out_dtype, use_raw, direct_dst, limit, direct_dst);
+    BufferPtr cast = direct_dst ? BufferPtr{} : array::allocate(context, elements * array::dtype_size(call.out_dtype));
+    uint8_t* const result = direct_dst ? runner.result() : mutable_data(cast.get());
     const double nominal_ns = Balance::gpu_cost(program) * static_cast<double>(limit * rows.elements) * 1e-3;
     std::vector<uint64_t> ends;
     if (separable && limit * rows.elements >= (uint64_t{1} << 20)) {
@@ -539,7 +812,7 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
     ends.push_back(runner.loads());
     for (uint64_t end : ends) widest = std::max(widest, end - previous), previous = end;
     runner.allocate_temporaries(ends.size() > 1 ? widest + row_step : limit);
-    Loader loader(runner, rows, ends);
+    Loader loader(runner, rows, static_cast<const uint8_t*>(call.input.data), ends);
     if (filter) filter->start(context, result, lanes);
     trace_mark("ready");
     parallel::run_sharing_lanes(lanes, [&](unsigned lane) {
@@ -547,8 +820,6 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
         if (filter) filter->work(lane, readers[lane]);
     });
     trace_mark("loaded");
-    // The values decide last whether single precision can carry this call. By
-    // then the GPU is at work on it: a refused result is dropped.
     if (!accept()) {
         runner.drop();
         return BufferPtr{};
@@ -557,7 +828,7 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
     Balance::observe(nominal_ns, static_cast<double>(busy));
     trace_mark("waited");
     operation.complete();
-    if (typed) return runner.take_result();
+    if (direct_dst) return runner.take_result();
     const BufferPtr floats = runner.take_result();
     const float* const from = reinterpret_cast<const float*>(read(floats.get(), context).data);
     const uint64_t size = array::dtype_size(call.out_dtype);

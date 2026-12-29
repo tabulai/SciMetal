@@ -17,8 +17,12 @@
 //
 // A window is no longer than the line (host-checked).
 //
-// Function constants: 0 SM_NDIMAGE_SYMMETRY_* of the first filter, 1 of the
-// second, 2 SM_FIR_FORM_*, 3 true to store IEEE double bit patterns.
+// Function constants:
+//   0 SM_NDIMAGE_SYMMETRY_* of the first filter
+//   1 SM_NDIMAGE_SYMMETRY_* of the second filter
+//   2 SM_FIR_FORM_*
+//   3 SM_FIR_TYPE_* of the destination buffer
+//   4 SM_FIR_TYPE_* of the primary source buffer `a`
 // Bindings: 1 source, 2 second source, 3 destination, 4 second destination,
 // 5 weights. Unused slots repeat a used one.
 #define SM_FIR_FORM_ONE 0u     // d = F(a)
@@ -30,6 +34,16 @@
 #define SM_FIR_FORM_ROOT 6u    // d = sqrt(F(a)^2 + b)
 #define SM_FIR_FORMS 7u
 // Two filters have the same length and origin and are even or odd.
+
+#define SM_FIR_TYPE_F32 0u
+#define SM_FIR_TYPE_F64 1u
+#define SM_FIR_TYPE_U8  2u
+#define SM_FIR_TYPE_I8  3u
+#define SM_FIR_TYPE_U16 4u
+#define SM_FIR_TYPE_I16 5u
+#define SM_FIR_TYPE_U32 6u
+#define SM_FIR_TYPE_I32 7u
+#define SM_FIR_TYPES    8u
 
 // Weights a kernel may load but not use, before and after each filter's own.
 // The first one after them is not a weight but what the sums start from: 0.0 or -0.0.
@@ -56,6 +70,48 @@ struct SMNdimageFirParams {
 
 #ifndef __METAL_VERSION__
 static_assert(sizeof(SMNdimageFirParams) == 72, "SMNdimageFirParams layout changed: update fir_kernels.h and fir.metal together");
+#endif
+
+// Parameters for fused single-pass 2-D GPU kernels (sm_ndimage_fir_2d*).
+// Fuses a vertical pass (`y`) and a horizontal pass (`x`) through threadgroup
+// memory, eliminating the intermediate DRAM round-trip.
+// Function constants:
+//   0 SM_NDIMAGE_SYMMETRY_* of vertical filter 1 (down)
+//   1 SM_NDIMAGE_SYMMETRY_* of vertical filter 2 (down2, for dual)
+//   2 SM_FIR_FORM_* (ONE, ADD, MERGE, NORM)
+//   3 SM_FIR_TYPE_* of destination buffer
+//   4 SM_FIR_TYPE_* of source buffer
+//   5 SM_NDIMAGE_SYMMETRY_* of horizontal filter 1 (across)
+//   6 SM_NDIMAGE_SYMMETRY_* of horizontal filter 2 (across2, for dual)
+// Bindings: 1 source, 2 destination, 3 weights.
+#define SM_FIR_2D_MAX_TAPS 33u
+#define SM_FIR_2D_ADD_MAX_TAPS 9u
+
+struct SMNdimageFir2DParams {
+    sm_u32 width;         // columns (across length)
+    sm_u32 height;        // rows (down length)
+    sm_u32 source_stride; // elements between consecutive rows of source
+    sm_u32 first_y;       // first output row
+    sm_u32 end_y;         // end output row
+    sm_u32 first_z;       // first outer plane
+    sm_u32 taps_y;
+    sm_u32 before_y;
+    sm_u32 mode_y;
+    sm_u32 taps_x;
+    sm_u32 before_x;
+    sm_u32 mode_x;
+    sm_u32 weights_y[2];  // offsets into weights buffer (down, down2)
+    sm_u32 weights_x[2];  // offsets into weights buffer (across, across2)
+    sm_u32 skip_a;        // elements before source buffer start
+    sm_u32 skip_d;        // elements before destination buffer start
+    float cval_y;
+    float cval_x;
+    float cval_x2;
+    sm_u32 pad;
+};
+
+#ifndef __METAL_VERSION__
+static_assert(sizeof(SMNdimageFir2DParams) == 88, "SMNdimageFir2DParams layout changed: update fir_kernels.h and fir.metal together");
 #endif
 
 #endif // SM_NDIMAGE_FIR_KERNELS_H

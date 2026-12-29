@@ -15,7 +15,7 @@ constexpr uint32_t max_threads = 256;
 // Compiling a kernel for one window size takes 60-100 ms the first time a
 // machine sees it (the system caches the result), and saves 0.1-1 ms per 4096 x
 // 4096 image. So a size gets its own kernel once it has been used this often.
-constexpr uint32_t uses_before_own_kernel = 4;
+constexpr uint32_t uses_before_own_kernel = 2;
 
 bool wants_own_kernel(uint64_t rows, uint64_t columns) {
     static std::atomic<uint32_t> uses[SM_BLOCK_MAX][SM_BLOCK_MAX];
