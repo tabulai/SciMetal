@@ -19,7 +19,7 @@ std::atomic<uint32_t> next_ticket{1};
 
 Binding bind_flag(const sm_buffer* flags, sm_context* context, uint32_t index) {
     Binding binding = bind(flags, context);
-    binding.offset = device_view(flags, context).offset + index * flag_stride;
+    binding.offset += index * flag_stride;
     return binding;
 }
 
@@ -30,12 +30,17 @@ inline void system_barrier() noexcept { __builtin_arm_dmb(0xF); }
 
 bool rendezvous_available() noexcept {
     static const bool available = []() noexcept {
-        // Opt-in: coherent(system) and the system scope work on the GPUs tried,
-        // but Apple documents neither.
+        // Default-on on Apple Silicon Metal 3+ unless explicitly disabled via
+        // SCIMETAL_GPU_SYNC=wait|off|0 or Metal validation layers are active.
         const char* mode = std::getenv("SCIMETAL_GPU_SYNC");
-        if (!mode || std::strcmp(mode, "gate") != 0) return false;
-        const char* validation = std::getenv("MTL_SHADER_VALIDATION");
-        if (validation && *validation && std::strcmp(validation, "0") != 0) return false;
+        if (mode && *mode &&
+            (std::strcmp(mode, "wait") == 0 || std::strcmp(mode, "off") == 0 || std::strcmp(mode, "0") == 0))
+            return false;
+        auto env_on = [](const char* name) {
+            const char* v = std::getenv(name);
+            return v && *v && std::strcmp(v, "0") != 0;
+        };
+        if (env_on("MTL_SHADER_VALIDATION") || env_on("MTL_DEBUG_LAYER")) return false;
         try {
             return shared_device()->device->supportsFamily(MTL::GPUFamilyMetal3);
         } catch (...) {

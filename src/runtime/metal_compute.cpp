@@ -6,13 +6,16 @@
 #include <dispatch/dispatch.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <time.h>
 #include <unordered_map>
 
@@ -29,19 +32,58 @@ std::string describe(NS::Error* error) {
     return bytes ? bytes : "no Metal error description";
 }
 
+struct StringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+    size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
+    size_t operator()(const char* s) const noexcept { return std::hash<std::string_view>{}(s); }
+};
+
+constexpr size_t fast_flag_slots = 32;
+constexpr uint64_t fast_flag_stride = 128;
+
+bool validation_active() noexcept {
+    static const bool active = []() noexcept {
+        auto env_on = [](const char* name) {
+            const char* v = std::getenv(name);
+            return v && *v && std::strcmp(v, "0") != 0;
+        };
+        return env_on("MTL_DEBUG_LAYER") || env_on("MTL_SHADER_VALIDATION");
+    }();
+    return active;
+}
+
+bool fast_flag_sync_enabled(MTL::Device* device) noexcept {
+    static const bool env_allowed = []() noexcept {
+        if (validation_active()) return false;
+        const char* mode = std::getenv("SCIMETAL_GPU_SYNC");
+        if (mode && *mode &&
+            (std::strcmp(mode, "wait") == 0 || std::strcmp(mode, "off") == 0 || std::strcmp(mode, "0") == 0))
+            return false;
+        return true;
+    }();
+    return env_allowed && device && device->supportsFamily(MTL::GPUFamilyMetal3);
+}
+
 struct Runtime {
     std::shared_ptr<DeviceOwner> device;
     MTL::CommandQueue* queue = nullptr;
     MTL::Library* library = nullptr;
     MTL::SharedEvent* event = nullptr;
+    MTL::Buffer* flag_buffer = nullptr;
+    uint8_t* flag_host = nullptr;
+    bool fast_flag_enabled = false;
+    std::atomic<uint32_t> next_flag_slot{0};
+    std::atomic<uint32_t> next_flag_ticket{1};
     std::atomic<uint64_t> next_ticket{1};
     std::mutex mutex;
     std::mutex submit_mutex;
-    std::unordered_map<std::string, MTL::ComputePipelineState*> pipelines;
+    std::unordered_map<std::string, MTL::ComputePipelineState*, StringHash, std::equal_to<>> pipelines;
 
     ~Runtime() {
         if (::getpid() != metal_process) return; // never enter inherited Metal state
         for (auto& entry : pipelines) entry.second->release();
+        if (flag_buffer) flag_buffer->release();
         if (event) event->release();
         if (library) library->release();
         if (queue) queue->release();
@@ -67,15 +109,79 @@ Runtime& runtime() {
         result->library = result->device->device->newLibrary(data, &error);
         dispatch_release(data);
         if (!result->library) throw Error(SM_EBACKEND, "embedded Metal library failed to load: " + describe(error));
+        if (fast_flag_sync_enabled(result->device->device)) {
+            result->flag_buffer = result->device->device->newBuffer(
+                static_cast<NS::UInteger>(fast_flag_slots * fast_flag_stride), MTL::ResourceStorageModeShared);
+            if (result->flag_buffer) {
+                result->flag_host = static_cast<uint8_t*>(result->flag_buffer->contents());
+                std::memset(result->flag_host, 0, fast_flag_slots * fast_flag_stride);
+                result->fast_flag_enabled = true;
+            }
+        }
         return result.release();
     }();
     return *instance;
 }
 
+struct TlsPipelineSlot {
+    pid_t pid = 0;
+    uint64_t hash = 0;
+    size_t len = 0;
+    const char* name = nullptr;
+    MTL::ComputePipelineState* pso = nullptr;
+};
+constexpr size_t tls_pipeline_slots = 64;
+thread_local std::array<TlsPipelineSlot, tls_pipeline_slots> tls_pipelines{};
+
+inline uint64_t fnv1a_cstr(const char* s, size_t& out_len) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    size_t n = 0;
+    for (; s[n] != '\0'; ++n) {
+        h ^= static_cast<unsigned char>(s[n]);
+        h *= 1099511628211ULL;
+    }
+    out_len = n;
+    return h;
+}
+
 MTL::ComputePipelineState* pipeline(const char* kernel, const Specialization* specialization = nullptr) {
+    if (!specialization) {
+        size_t len = 0;
+        const uint64_t hash = fnv1a_cstr(kernel, len);
+        auto& slot = tls_pipelines[hash & (tls_pipeline_slots - 1)];
+        const pid_t pid = ::getpid();
+        if (slot.pid == pid && slot.hash == hash && slot.len == len && slot.name &&
+            std::memcmp(slot.name, kernel, len) == 0) {
+            return slot.pso;
+        }
+        auto& state = runtime();
+        {
+            std::lock_guard lock(state.mutex);
+            const auto found = state.pipelines.find(std::string_view(kernel, len));
+            if (found != state.pipelines.end()) {
+                slot = {pid, hash, len, found->first.c_str(), found->second};
+                return found->second;
+            }
+        }
+        AutoreleasePool pool;
+        MTL::Function* function = state.library->newFunction(NS::String::string(kernel, NS::UTF8StringEncoding));
+        if (!function) throw Error(SM_EBACKEND, std::string("Metal kernel is missing: ") + kernel);
+        NS::Error* error = nullptr;
+        PipelinePtr<MTL::ComputePipelineState> result(state.device->device->newComputePipelineState(function, &error));
+        function->release();
+        if (!result)
+            throw Error(SM_EBACKEND, std::string("Metal pipeline creation failed for ") + kernel + ": " + describe(error));
+        MTL::ComputePipelineState* pso = cache_pipeline(state.pipelines, state.mutex, kernel, std::move(result));
+        {
+            std::lock_guard lock(state.mutex);
+            const auto found = state.pipelines.find(std::string_view(kernel, len));
+            if (found != state.pipelines.end()) slot = {pid, hash, len, found->first.c_str(), pso};
+        }
+        return pso;
+    }
     auto& state = runtime();
     // Specializations are distinct pipelines: cache them under kernel#key.
-    const std::string cache_key = specialization ? std::string(kernel) + "#" + specialization->key : std::string(kernel);
+    const std::string cache_key = std::string(kernel) + "#" + specialization->key;
     const char* name = cache_key.c_str();
     {
         std::lock_guard lock(state.mutex);
@@ -83,24 +189,18 @@ MTL::ComputePipelineState* pipeline(const char* kernel, const Specialization* sp
         if (found != state.pipelines.end()) return found->second;
     }
     AutoreleasePool pool;
-    MTL::Function* function = nullptr;
     NS::Error* error = nullptr;
-    if (specialization) {
-        MTL::FunctionConstantValues* values = MTL::FunctionConstantValues::alloc()->init();
-        if (!values) throw Error(SM_EOOM, "Metal function-constant allocation failed");
-        for (const Constant& constant : specialization->constants) {
-            static constexpr MTL::DataType types[] = {MTL::DataTypeBool, MTL::DataTypeInt, MTL::DataTypeUInt,
-                                                      MTL::DataTypeFloat};
-            values->setConstantValue(&constant.value, types[constant.type], constant.index);
-        }
-        function = state.library->newFunction(NS::String::string(kernel, NS::UTF8StringEncoding), values, &error);
-        values->release();
-        if (!function)
-            throw Error(SM_EBACKEND, std::string("Metal kernel specialization failed for ") + name + ": " + describe(error));
-    } else {
-        function = state.library->newFunction(NS::String::string(kernel, NS::UTF8StringEncoding));
+    MTL::FunctionConstantValues* values = MTL::FunctionConstantValues::alloc()->init();
+    if (!values) throw Error(SM_EOOM, "Metal function-constant allocation failed");
+    for (const Constant& constant : specialization->constants) {
+        static constexpr MTL::DataType types[] = {MTL::DataTypeBool, MTL::DataTypeInt, MTL::DataTypeUInt,
+                                                  MTL::DataTypeFloat};
+        values->setConstantValue(&constant.value, types[constant.type], constant.index);
     }
-    if (!function) throw Error(SM_EBACKEND, std::string("Metal kernel is missing: ") + name);
+    MTL::Function* function = state.library->newFunction(NS::String::string(kernel, NS::UTF8StringEncoding), values, &error);
+    values->release();
+    if (!function)
+        throw Error(SM_EBACKEND, std::string("Metal kernel specialization failed for ") + name + ": " + describe(error));
     error = nullptr;
     PipelinePtr<MTL::ComputePipelineState> result(state.device->device->newComputePipelineState(function, &error));
     function->release();
@@ -265,10 +365,9 @@ void Batch::dispatch(MTL::ComputePipelineState* state, const void* params, size_
     if (grid.threads_per_group() > state->maxTotalThreadsPerThreadgroup())
         throw Error(SM_ENOTSUP, "this Metal device's threadgroup capacity is too small for the kernel");
     const size_t param_offset = param_storage_.size();
-    param_storage_.resize(param_offset + bytes);
-    std::memcpy(param_storage_.data() + param_offset, params, bytes);
+    param_storage_.append(static_cast<const uint8_t*>(params), bytes);
     const size_t binding_offset = binding_storage_.size();
-    binding_storage_.insert(binding_storage_.end(), buffers, buffers + count);
+    binding_storage_.append(buffers, count);
     commands_.push_back({state, param_offset, bytes, binding_offset, count, grid, false, 0, 0});
     ++dispatches_;
 }
@@ -319,8 +418,7 @@ void Batch::dispatch_indexed(MTL::ComputePipelineState* state,
     }
     for (size_t i = 0; i < bytes_count; ++i) {
         const size_t offset = param_storage_.size();
-        param_storage_.resize(offset + bytes[i].size);
-        std::memcpy(param_storage_.data() + offset, bytes[i].data, bytes[i].size);
+        param_storage_.append(static_cast<const uint8_t*>(bytes[i].data), bytes[i].size);
         slot_storage_.push_back({bytes[i].index, true, offset, bytes[i].size});
     }
     commands_.push_back(command);
@@ -354,8 +452,9 @@ void Batch::encode_use(MTL::ComputeCommandEncoder* encoder, const std::vector<MT
     resources.erase(std::unique(resources.begin(), resources.end()), resources.end());
     encoder->useResources(resources.data(), resources.size(), usage);
 }
-PreparedGpuBatch Batch::encode_batch(const sm_buffer* const* outputs, size_t output_count) {
-    std::vector<const sm_buffer*> bound;
+PreparedGpuBatch Batch::encode_batch(const sm_buffer* const* outputs, size_t output_count, bool for_async,
+                                     MTL::Buffer* signal_buf, uint64_t signal_offset, uint32_t signal_ticket) {
+    SmallVec<const sm_buffer*, 64> bound;
     bound.reserve(binding_storage_.size() + explicit_buffers_.size() + output_count);
     for (const auto& b : binding_storage_) {
         if (b.handle) bound.push_back(b.handle);
@@ -366,19 +465,25 @@ PreparedGpuBatch Batch::encode_batch(const sm_buffer* const* outputs, size_t out
     for (size_t i = 0; i < output_count; ++i) {
         if (outputs[i]) bound.push_back(outputs[i]);
     }
-    std::sort(bound.begin(), bound.end());
-    bound.erase(std::unique(bound.begin(), bound.end()), bound.end());
-
-    std::vector<void*> indirect;
+    SmallVec<void*, 16> indirect;
     for (const auto& u : uses_) {
         for (auto* b : u.buffers) {
             if (b) indirect.push_back(b);
         }
     }
-    std::sort(indirect.begin(), indirect.end());
-    indirect.erase(std::unique(indirect.begin(), indirect.end()), indirect.end());
+    size_t bound_count = bound.size();
+    size_t indirect_count = indirect.size();
+    if (for_async || indirect_count > 0) {
+        std::sort(bound.begin(), bound.end());
+        bound_count = static_cast<size_t>(std::unique(bound.begin(), bound.end()) - bound.begin());
+        if (indirect_count > 1) {
+            std::sort(indirect.begin(), indirect.end());
+            indirect_count = static_cast<size_t>(std::unique(indirect.begin(), indirect.end()) - indirect.begin());
+        }
+    }
 
-    PreparedGpuBatch prepared = prepare_gpu_batch(context_, bound, indirect);
+    PreparedGpuBatch prepared = prepare_gpu_batch(context_, bound.data(), bound_count,
+                                                  indirect.data(), indirect_count, for_async);
     BatchRollbackGuard rollback{&prepared};
     for (const auto& wait : prepared.waits)
         command_->encodeWait(static_cast<MTL::Event*>(wait.event), wait.value);
@@ -405,8 +510,12 @@ PreparedGpuBatch Batch::encode_batch(const sm_buffer* const* outputs, size_t out
     if (!encoder) throw Error(SM_EBACKEND, "Metal compute encoder creation failed");
     EncoderGuard<MTL::ComputeCommandEncoder> enc_guard{encoder};
     for (const auto& u : uses_) encode_use(encoder, u.buffers, u.usage);
+    MTL::ComputePipelineState* last_state = nullptr;
     for (const auto& cmd : commands_) {
-        encoder->setComputePipelineState(cmd.state);
+        if (cmd.state != last_state) {
+            encoder->setComputePipelineState(cmd.state);
+            last_state = cmd.state;
+        }
         if (cmd.indexed) {
             for (size_t i = 0; i < cmd.slot_count; ++i) {
                 const Slot& slot = slot_storage_[cmd.slot_offset + i];
@@ -427,6 +536,14 @@ PreparedGpuBatch Batch::encode_batch(const sm_buffer* const* outputs, size_t out
             MTL::Size(cmd.grid.groups[0], cmd.grid.groups[1], cmd.grid.groups[2]),
             MTL::Size(cmd.grid.threads[0], cmd.grid.threads[1], cmd.grid.threads[2]));
     }
+    if (signal_buf && signal_ticket) {
+        static MTL::ComputePipelineState* const sig_pso = pipeline("sm_gate_signal");
+        const SMGateParams sig_params{signal_ticket, 0};
+        encoder->setComputePipelineState(sig_pso);
+        encoder->setBytes(&sig_params, sizeof(sig_params), 0);
+        encoder->setBuffer(signal_buf, static_cast<NS::UInteger>(signal_offset), 1);
+        encoder->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
+    }
     encoder->endEncoding();
     enc_guard.enc = nullptr;
     rollback.prepared = nullptr;
@@ -440,12 +557,16 @@ constexpr uint64_t gpu_awake_ns = 1'000'000;
 
 void ring(uint64_t unless_active_within) noexcept {
     try {
+        if (::getpid() != metal_process) return;
         const uint64_t last = gpu_last_active_ns.load(std::memory_order_relaxed);
         if (last && uptime_ns() - last < unless_active_within) return;
         auto& state = runtime();
-        MTL::ComputePipelineState* nop = pipeline("sm_doorbell");
+        static MTL::ComputePipelineState* const nop = pipeline("sm_doorbell");
+        std::unique_lock submit_lock(state.submit_mutex, std::try_to_lock);
+        if (!submit_lock.owns_lock()) return; // real GPU work is already submitting
+        const uint64_t recheck = gpu_last_active_ns.load(std::memory_order_relaxed);
+        if (recheck && uptime_ns() - recheck < unless_active_within) return;
         AutoreleasePool pool;
-        std::lock_guard submit_lock(state.submit_mutex);
         MTL::CommandBuffer* command = state.queue->commandBufferWithUnretainedReferences();
         MTL::ComputeCommandEncoder* encoder = command ? command->computeCommandEncoder() : nullptr;
         if (!encoder) return;
@@ -463,12 +584,24 @@ void ring(uint64_t unless_active_within) noexcept {
 constexpr uint64_t linger_tick_ns = 800'000;
 std::atomic<uint64_t> linger_ns{[] {
     const char* value = std::getenv("SCIMETAL_GPU_LINGER_MS");
-    const double ms = value ? std::atof(value) : 0.0;
-    return ms > 0.0 ? static_cast<uint64_t>(std::min(ms, 10'000.0) * 1e6) : uint64_t{0};
+    if (value) {
+        const double ms = std::atof(value);
+        return ms > 0.0 ? static_cast<uint64_t>(std::min(ms, 10'000.0) * 1e6) : uint64_t{0};
+    }
+    return validation_active() ? uint64_t{0} : uint64_t{1'000'000'000ULL};
 }()};
 std::atomic<uint64_t> linger_until_ns{0};
 std::atomic<bool> lingering{false};
+std::atomic<bool> linger_exiting{false};
+struct LingerShutdown {
+    ~LingerShutdown() noexcept {
+        linger_exiting.store(true, std::memory_order_release);
+        linger_ns.store(0, std::memory_order_relaxed);
+        linger_until_ns.store(0, std::memory_order_relaxed);
+    }
+} linger_shutdown_guard;
 void start_lingering() noexcept {
+    if (linger_exiting.load(std::memory_order_acquire)) return;
     const uint64_t span = linger_ns.load(std::memory_order_relaxed);
     if (!span) return;
     linger_until_ns.store(uptime_ns() + span, std::memory_order_relaxed);
@@ -478,7 +611,9 @@ void start_lingering() noexcept {
     if (!timer) { lingering.store(false); return; }
     dispatch_set_context(timer, timer);
     dispatch_source_set_event_handler_f(timer, [](void* context) {
-        if (uptime_ns() < linger_until_ns.load(std::memory_order_relaxed)) return ring(linger_tick_ns / 2);
+        if (!linger_exiting.load(std::memory_order_acquire) &&
+            uptime_ns() < linger_until_ns.load(std::memory_order_relaxed))
+            return ring(linger_tick_ns / 2);
         auto* source = static_cast<dispatch_source_t>(context);
         lingering.store(false);
         dispatch_source_cancel(source);
@@ -507,7 +642,8 @@ void warm_up() noexcept {
             try {
                 runtime();
                 doorbell();
-                for (const char* kernel : {"sm_io_peaks_f32", "sm_io_narrow", "sm_io_store_8"}) pipeline(kernel);
+                for (const char* kernel : {"sm_gate_signal", "sm_io_peaks_f32", "sm_io_narrow", "sm_io_store_8"})
+                    pipeline(kernel);
             } catch (...) {}
         });
     });
@@ -525,12 +661,26 @@ void Batch::commit(Timing* timing) {
     if (committed_) throw Error(SM_ESTATE, "GPU batch committed twice");
     auto& state = runtime();
     const uint64_t entered = timing ? uptime_ns() : 0;
+    const bool use_fast_flag = !retained_ && !trace_enabled() && !commands_.empty() && state.fast_flag_enabled;
+    MTL::Buffer* sig_buf = nullptr;
+    uint64_t sig_offset = 0;
+    uint32_t sig_ticket = 0;
+    if (use_fast_flag) {
+        const uint32_t slot = state.next_flag_slot.fetch_add(1, std::memory_order_relaxed) & (fast_flag_slots - 1);
+        sig_ticket = state.next_flag_ticket.fetch_add(1, std::memory_order_relaxed);
+        if (!sig_ticket) sig_ticket = state.next_flag_ticket.fetch_add(1, std::memory_order_relaxed);
+        sig_buf = state.flag_buffer;
+        sig_offset = uint64_t{slot} * fast_flag_stride;
+        auto_flag_ = reinterpret_cast<const volatile uint32_t*>(state.flag_host + sig_offset);
+        auto_ticket_ = sig_ticket;
+    }
     AutoreleasePool pool;
     std::lock_guard submit_lock(state.submit_mutex);
-    command_ = retained_ ? state.queue->commandBuffer() : state.queue->commandBufferWithUnretainedReferences();
+    command_ = (retained_ || use_fast_flag) ? state.queue->commandBuffer()
+                                            : state.queue->commandBufferWithUnretainedReferences();
     if (!command_) throw Error(SM_EBACKEND, "Metal command buffer creation failed");
     command_->retain();
-    prepared_ = encode_batch(nullptr, 0);
+    prepared_ = encode_batch(nullptr, 0, false, sig_buf, sig_offset, sig_ticket);
     committed_ = true;
     submitted_ns_ = uptime_ns();
     command_->commit();
@@ -540,10 +690,51 @@ void Batch::commit(Timing* timing) {
 void Batch::wait(Timing* timing) {
     if (!committed_) throw Error(SM_ESTATE, "GPU batch waited for before commit");
     if (waited_) return;
+    // Callers that request Timing (e.g., adaptive CPU/GPU splitters and profilers)
+    // rely on exact hardware GPUEndTime - GPUStartTime from waitUntilCompleted().
+    if (!timing && auto_flag_ && auto_ticket_) {
+        constexpr uint64_t poll_ns = 4'000'000;
+        const uint64_t entered = uptime_ns();
+        bool signaled = (*auto_flag_ == auto_ticket_);
+        for (uint32_t spins = 0; !signaled; ++spins) {
+            for (int pause = 0; pause < 8; ++pause) __builtin_arm_yield();
+            if (*auto_flag_ == auto_ticket_) {
+                signaled = true;
+                break;
+            }
+            if ((spins & 1023u) == 1023u &&
+                (uptime_ns() - entered > poll_ns || command_->status() >= MTL::CommandBufferStatusCompleted)) {
+                break;
+            }
+        }
+        if (signaled && !trace_enabled()) {
+            waited_ = true;
+#if defined(__aarch64__)
+            __builtin_arm_dmb(0xF);
+#endif
+            const uint64_t waited = uptime_ns();
+            gpu_last_active_ns.store(waited, std::memory_order_relaxed);
+            start_lingering();
+            record_host_wait(context_, waited - submitted_ns_);
+            uint64_t gpu_ns = 0;
+            if (command_->status() == MTL::CommandBufferStatusCompleted) {
+                const double seconds = command_->GPUEndTime() - command_->GPUStartTime();
+                if (seconds > 0) gpu_ns = static_cast<uint64_t>(seconds * 1e9);
+            } else {
+                gpu_ns = waited > submitted_ns_ ? waited - submitted_ns_ : 0;
+            }
+            record_gpu(context_, 0, 1, dispatches_, gpu_ns);
+            complete_sync_gpu_batch(context_, prepared_);
+            return;
+        }
+    }
     waited_ = true;
     AutoreleasePool wait_pool;
     command_->waitUntilCompleted();
     const uint64_t waited = uptime_ns();
+#if defined(__aarch64__)
+    __builtin_arm_dmb(0xF);
+#endif
     gpu_last_active_ns.store(waited, std::memory_order_relaxed);
     start_lingering();
     record_host_wait(context_, waited - submitted_ns_);
@@ -585,7 +776,11 @@ void Batch::wait_flag(const volatile uint32_t* flag, uint32_t value, Timing* tim
     if (trace_enabled()) return wait(timing); // the trace reports the GPU's own times
     waited_ = true;
     const uint64_t waited = uptime_ns();
+#if defined(__aarch64__)
+    __builtin_arm_dmb(0xF);
+#endif
     gpu_last_active_ns.store(waited, std::memory_order_relaxed);
+    start_lingering();
     record_host_wait(context_, waited - submitted_ns_);
     // The GPU's times are not known yet; the time since commit bounds them.
     const uint64_t gpu_ns = waited - submitted_ns_;
@@ -616,7 +811,7 @@ void Batch::commit_async_impl(const sm_buffer* const* outputs, size_t count) {
         command_ = state.queue->commandBuffer();
         if (!command_) throw Error(SM_EBACKEND, "Metal command buffer creation failed");
         command_->retain();
-        PreparedGpuBatch prepared = encode_batch(outputs, count);
+        PreparedGpuBatch prepared = encode_batch(outputs, count, true);
         BatchRollbackGuard rollback{&prepared};
         command_->encodeSignalEvent(state.event, ticket);
         auto pins = borrowed_pins_for_async(prepared, outputs, count);

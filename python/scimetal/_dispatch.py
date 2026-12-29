@@ -52,13 +52,45 @@ def _caller_stacklevel() -> int:
     return 2
 
 
+_warned_filters = None
+_warned_version = -1
+_warned_once_len = -1
+_warned_impl = None
+_warned_showwarning = None
+
+
+def _precision_warning_suppressed_after_emit() -> bool:
+    for action, msg, cat, mod, lineno in warnings.filters:
+        if issubclass(PrecisionWarning, cat):
+            if msg is None and mod is None and lineno == 0:
+                return action in ("once", "ignore")
+            return False
+    return False
+
+
 def warn_precision_once(input_dtype, compute_dtype: str) -> None:
     """Emit PrecisionWarning once when a float64/complex128 input runs in float32/complex64."""
-    if input_dtype is None or compute_dtype not in ("float32", "complex64"):
+    global _warned_filters, _warned_version, _warned_once_len, _warned_impl, _warned_showwarning
+    if input_dtype is None or (compute_dtype != "float32" and compute_dtype != "complex64"):
         return
-    if (input_dtype if type(input_dtype) is np.dtype else np.dtype(input_dtype)).char not in "dD":
+    dt = input_dtype if type(input_dtype) is np.dtype else np.dtype(input_dtype)
+    if dt.char not in "dD":
+        return
+    cur_filters = warnings.filters
+    cur_ver = getattr(warnings, "_filters_version", -2)
+    cur_impl = getattr(warnings, "_showwarnmsg_impl", None)
+    cur_show = warnings.showwarning
+    if (cur_filters is _warned_filters and cur_ver == _warned_version
+            and cur_impl is _warned_impl and cur_show is _warned_showwarning
+            and len(warnings.onceregistry) >= _warned_once_len):
         return
     warnings.warn(_PRECISION_WARNING_MESSAGE, PrecisionWarning, stacklevel=_caller_stacklevel())
+    if _precision_warning_suppressed_after_emit():
+        _warned_filters = warnings.filters
+        _warned_version = getattr(warnings, "_filters_version", -2)
+        _warned_once_len = len(warnings.onceregistry)
+        _warned_impl = getattr(warnings, "_showwarnmsg_impl", None)
+        _warned_showwarning = warnings.showwarning
 
 
 class NotAccelerated(Exception):

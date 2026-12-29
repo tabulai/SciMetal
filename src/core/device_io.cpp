@@ -14,7 +14,7 @@ namespace {
 constexpr uint64_t scan_scalars_per_lane = uint64_t{1} << 16;
 constexpr double float32_overflow_threshold = 0x1.ffffffp127;
 
-struct Peaks { double finite = 0.0, magnitude = 0.0; bool nonfinite = false; };
+struct alignas(128) Peaks { double finite = 0.0, magnitude = 0.0; bool nonfinite = false; };
 
 template <class T> Peaks scan_exact(const T* data, uint64_t count) {
     Peaks peaks;
@@ -138,8 +138,7 @@ Input::Input(sm_context* context, const sm_array& array, const array::Shape& sha
         direct_ = true;
     }
     if (direct_ && !array::is_int_or_bool(array.dtype)) {
-        peaks_ = array::allocate(context, sizeof(SMIoPeaks));
-        std::memset(mutable_data(peaks_.get()), 0, sizeof(SMIoPeaks));
+        peaks_ = allocate_scratch(context, sizeof(SMIoPeaks), Fill::zero);
     }
     if (!single_) single_ = array::load_single(context, array, shape, &report_, raw_bool);
 }

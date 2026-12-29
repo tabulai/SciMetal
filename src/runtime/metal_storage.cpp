@@ -9,6 +9,7 @@
 #include <chrono>
 #include <limits>
 #include <memory>
+#include <time.h>
 #include <utility>
 #include <dispatch/dispatch.h>
 #include <unistd.h>
@@ -122,6 +123,8 @@ void discard_cached_metal(RawAllocation& raw) {
 
 void prepare_cached_metal(RawAllocation& raw) {
     require_original_process();
+    const uint64_t cached_at = raw.cached_at_ns;
+    raw.cached_at_ns = 0;
     if (raw.capacity < cached_metal_sample_min_capacity) return;
     if (!metal_event_complete(raw.in_flight_event, raw.in_flight_value)) return;
     if (raw.in_flight_sync) {
@@ -132,7 +135,11 @@ void prepare_cached_metal(RawAllocation& raw) {
     raw.in_flight_value = 0;
     if (!raw.owner || raw.owner.use_count() != 1 || !raw.metal || !raw.host || !raw.device_id)
         throw Error(SM_ESTATE, "cache checkout requires exclusive owned Metal storage");
-    const auto queried_page = sysconf(_SC_PAGESIZE);
+    if (cached_at != 0) {
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now >= cached_at && now - cached_at < 50'000'000ULL) return;
+    }
+    static const long queried_page = sysconf(_SC_PAGESIZE);
     if (queried_page < 64 || (queried_page & (queried_page - 1))) return;
     const auto page = static_cast<uint64_t>(queried_page);
     std::array<uint64_t, cached_metal_sample_count> offsets{};
@@ -185,7 +192,7 @@ RawAllocation allocate_metal(uint64_t capacity) {
     if (owner->buffer->allocatedSize() > capacity)
         throw Error(SM_EBACKEND, "Metal allocatedSize exceeds the reserved capacity");
 
-    return {owner, host, owner->buffer, owner->device->registry_id, capacity, nullptr, 0, nullptr};
+    return {owner, host, owner->buffer, owner->device->registry_id, capacity, nullptr, 0, nullptr, 0};
 }
 
 void map_for_gpu(void* metal) {
@@ -244,6 +251,6 @@ RawAllocation wrap_metal_pages(const void* base, uint64_t capacity, std::shared_
     if (!owner->buffer || owner->buffer->contents() != base || owner->buffer->length() != capacity ||
         owner->buffer->storageMode() != MTL::StorageModeShared || owner->buffer->allocatedSize() > capacity)
         throw Error(SM_ENOTSUP, "Metal could not wrap these immutable pages without copying");
-    return {owner, owner->buffer->contents(), owner->buffer, owner->device->registry_id, capacity, nullptr, 0, nullptr};
+    return {owner, owner->buffer->contents(), owner->buffer, owner->device->registry_id, capacity, nullptr, 0, nullptr, 0};
 }
 } // namespace sm::detail

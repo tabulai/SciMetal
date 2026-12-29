@@ -6,7 +6,10 @@
 #include "metal_device.hpp"
 #include "sm/detail/storage.hpp"
 
+#include <algorithm>
+#include <cstring>
 #include <initializer_list>
+#include <new>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -234,20 +237,77 @@ private:
         std::vector<MTL::Buffer*> buffers;
         MTL::ResourceUsage usage = MTL::ResourceUsageRead;
     };
+    template<class T, size_t InlineN>
+    class SmallVec {
+        static_assert(std::is_trivially_copyable_v<T>);
+    public:
+        SmallVec() noexcept : data_(inline_ptr()), size_(0), cap_(InlineN) {}
+        ~SmallVec() noexcept {
+            if (data_ != inline_ptr()) ::operator delete(data_, std::align_val_t{alignof(T)});
+        }
+        SmallVec(const SmallVec&) = delete;
+        SmallVec& operator=(const SmallVec&) = delete;
+
+        T* data() noexcept { return data_; }
+        const T* data() const noexcept { return data_; }
+        size_t size() const noexcept { return size_; }
+        bool empty() const noexcept { return size_ == 0; }
+        T* begin() noexcept { return data_; }
+        T* end() noexcept { return data_ + size_; }
+        const T* begin() const noexcept { return data_; }
+        const T* end() const noexcept { return data_ + size_; }
+        T& operator[](size_t i) noexcept { return data_[i]; }
+        const T& operator[](size_t i) const noexcept { return data_[i]; }
+
+        void reserve(size_t needed) {
+            if (needed <= cap_) return;
+            const size_t next = std::max(cap_ * 2, needed);
+            T* fresh = static_cast<T*>(::operator new(next * sizeof(T), std::align_val_t{alignof(T)}));
+            if (size_) std::memcpy(fresh, data_, size_ * sizeof(T));
+            if (data_ != inline_ptr()) ::operator delete(data_, std::align_val_t{alignof(T)});
+            data_ = fresh;
+            cap_ = next;
+        }
+        void push_back(const T& v) {
+            if (size_ == cap_) reserve(size_ + 1);
+            data_[size_++] = v;
+        }
+        void append(const T* src, size_t n) {
+            if (!n) return;
+            if (size_ + n > cap_) reserve(size_ + n);
+            std::memcpy(data_ + size_, src, n * sizeof(T));
+            size_ += n;
+        }
+        void resize(size_t n) {
+            if (n > cap_) reserve(n);
+            size_ = n;
+        }
+    private:
+        T* inline_ptr() noexcept { return reinterpret_cast<T*>(inline_); }
+        alignas(T) unsigned char inline_[InlineN * sizeof(T)];
+        T* data_;
+        size_t size_;
+        size_t cap_;
+    };
+
     void encode_use(MTL::ComputeCommandEncoder* encoder, const std::vector<MTL::Buffer*>& buffers,
                     MTL::ResourceUsage usage);
-    PreparedGpuBatch encode_batch(const sm_buffer* const* outputs, size_t output_count);
+    PreparedGpuBatch encode_batch(const sm_buffer* const* outputs, size_t output_count, bool for_async,
+                                  MTL::Buffer* signal_buf = nullptr, uint64_t signal_offset = 0,
+                                  uint32_t signal_ticket = 0);
     void commit_async_impl(const sm_buffer* const* outputs, size_t count);
 
     sm_context* context_;
     MTL::CommandBuffer* command_ = nullptr;
-    std::vector<uint8_t> param_storage_;
-    std::vector<Binding> binding_storage_;
-    std::vector<Slot> slot_storage_;
-    std::vector<RecordedDispatch> commands_;
+    const volatile uint32_t* auto_flag_ = nullptr;
+    uint32_t auto_ticket_ = 0;
+    SmallVec<uint8_t, 512> param_storage_;
+    SmallVec<Binding, 32> binding_storage_;
+    SmallVec<Slot, 32> slot_storage_;
+    SmallVec<RecordedDispatch, 16> commands_;
     std::vector<RecordedUse> uses_;
-    std::vector<BlitFill> explicit_fills_;
-    std::vector<const sm_buffer*> explicit_buffers_;
+    SmallVec<BlitFill, 4> explicit_fills_;
+    SmallVec<const sm_buffer*, 16> explicit_buffers_;
     uint64_t dispatches_ = 0;
     bool committed_ = false;
 };

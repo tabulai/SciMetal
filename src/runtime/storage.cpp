@@ -1,4 +1,5 @@
 #include "sm/detail/storage.hpp"
+#include "sm/detail/parallel.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,11 +14,15 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <time.h>
 #include <unordered_map>
 #include <vector>
 #include <dispatch/dispatch.h>
 #include <malloc/malloc.h>
 #include <unistd.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace {
 using sm::detail::AsyncSync;
@@ -30,6 +35,59 @@ constexpr uint64_t arena_max_slice_bytes = 32u << 10;
 constexpr uint64_t arena_max_logical = arena_max_slice_bytes - 64;
 constexpr uint64_t arena_min_headroom_bytes = 4u << 20;
 constexpr uint64_t overfit_min_capacity = 1u << 20;
+constexpr uint64_t parallel_zero_threshold = uint64_t{512} << 10;
+
+inline long host_page_size() noexcept {
+    static const long page_size = sysconf(_SC_PAGESIZE);
+    return page_size;
+}
+
+inline uint64_t uptime_ns() noexcept {
+#ifdef __APPLE__
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+}
+
+inline void zero_bytes_slice(uint8_t* dst, uint64_t bytes, bool stream) noexcept {
+#if defined(__ARM_NEON)
+    if (stream && bytes >= 64) {
+        uint64_t i = 0;
+        const uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 31u;
+        if (mis) {
+            const uint64_t head = 32u - mis;
+            std::memset(dst, 0, static_cast<size_t>(head));
+            i = head;
+        }
+        const uint64x2_t z = vdupq_n_u64(0);
+        for (; i + 64 <= bytes; i += 64) {
+            __asm__ volatile("stnp %q1, %q2, [%0]\n\tstnp %q1, %q2, [%0, #32]"
+                             :
+                             : "r"(dst + i), "w"(z), "w"(z)
+                             : "memory");
+        }
+        if (i < bytes) std::memset(dst + i, 0, static_cast<size_t>(bytes - i));
+        return;
+    }
+#else
+    (void)stream;
+#endif
+    std::memset(dst, 0, static_cast<size_t>(bytes));
+}
+
+inline void zero_bytes(uint8_t* dst, uint64_t bytes) noexcept {
+    if (!bytes) return;
+    if (bytes < parallel_zero_threshold) {
+        std::memset(dst, 0, static_cast<size_t>(bytes));
+        return;
+    }
+    constexpr uint64_t grain = uint64_t{64} << 10;
+    sm::detail::parallel::parallel_ranges(bytes, grain, 64, [&](unsigned, uint64_t begin, uint64_t end) {
+        zero_bytes_slice(dst + begin, end - begin, true);
+    });
+}
 
 struct Key {
     uint32_t kind;
@@ -71,6 +129,7 @@ struct ArenaSlab {
     uint64_t prior_value = 0;
     bool in_active_list = false;
     bool in_idle_cache = false;
+    std::atomic<bool> has_in_flight{false};
     std::list<CacheEntry>::iterator cache_it;
 };
 uint64_t CacheEntry::capacity() const noexcept {
@@ -91,6 +150,7 @@ struct State {
     std::unordered_map<Key, Entry, KeyHash> allocations;
     std::unordered_multimap<void*, Allocation*> live_metal;
     std::map<uintptr_t, Allocation*> owned_hosts; // whole owned Metal allocations by their first host byte
+    std::atomic<uint64_t> owned_hosts_count{0};
     // Idle owned Metal storage, least recently cached first, indexed by
     // capacity. It stays charged as cached bytes until reused or evicted.
     std::list<CacheEntry> cache;
@@ -238,6 +298,8 @@ struct Allocation {
 
     mutable std::mutex sync_mutex;
     std::atomic<bool> host_ready{true};
+    std::atomic<bool> has_sync_state{false};
+    std::atomic<bool> has_in_flight{false};
     PendingFill pending_fill{};
     void* prior_event = nullptr;
     uint64_t prior_value = 0;
@@ -261,7 +323,10 @@ struct Allocation {
             erase_live_metal(*state, metal, this);
             if ((owned || adopted) && metal && !arena_slab) {
                 const auto entry = state->owned_hosts.find(reinterpret_cast<uintptr_t>(host));
-                if (entry != state->owned_hosts.end() && entry->second == this) state->owned_hosts.erase(entry);
+                if (entry != state->owned_hosts.end() && entry->second == this) {
+                    state->owned_hosts.erase(entry);
+                    state->owned_hosts_count.fetch_sub(1, std::memory_order_release);
+                }
             }
             if (arena_slab) {
                 if (--arena_slab->active_slices == 0) {
@@ -301,6 +366,7 @@ struct Allocation {
                 try {
                     CacheEntry item{};
                     item.raw = std::move(raw);
+                    item.raw.cached_at_ns = uptime_ns();
                     state->cache.push_back(std::move(item));
                     try {
                         state->cache_index.emplace(capacity, std::prev(state->cache.end()));
@@ -396,12 +462,12 @@ void check_buffer_context(const sm_buffer* buffer, sm_context* expected) {
 // bytes zero-filled (test-only poisoning is not counted).
 uint64_t initialize(uint8_t* host, uint64_t logical, uint64_t capacity, sm::detail::Fill fill, bool poison) {
     if (fill == sm::detail::Fill::zero || fill == sm::detail::Fill::device_zero) {
-        std::memset(host, 0, static_cast<size_t>(capacity));
+        zero_bytes(host, capacity);
         return capacity;
     }
     if (poison && logical) std::memset(host, 0xa5, static_cast<size_t>(logical));
     if (fill == sm::detail::Fill::scratch) return 0;
-    std::memset(host + logical, 0, static_cast<size_t>(capacity - logical));
+    zero_bytes(host + logical, capacity - logical);
     return capacity - logical;
 }
 
@@ -448,6 +514,7 @@ void ensure_host_ready(Allocation& allocation, sm_context* waiter) {
         allocation.state->host_fill_bytes.fetch_add(zeroed, std::memory_order_relaxed);
         allocation.pending_fill.active = false;
     }
+    allocation.has_sync_state.store(false, std::memory_order_release);
     allocation.host_ready.store(true, std::memory_order_release);
 }
 
@@ -528,6 +595,7 @@ std::shared_ptr<Allocation> admitted_source(sm_context* context, const sm_buffer
                 existing->producer_event = source.completion_event;
                 existing->producer_value = source.completion_value;
                 if (exported_sync) existing->producer_sync = std::move(exported_sync);
+                existing->has_sync_state.store(true, std::memory_order_release);
                 existing->host_ready.store(false, std::memory_order_release);
             }
         }
@@ -548,6 +616,7 @@ std::shared_ptr<Allocation> admitted_source(sm_context* context, const sm_buffer
             candidate->producer_event = source.completion_event;
             candidate->producer_value = source.completion_value;
             if (exported_sync) candidate->producer_sync = std::move(exported_sync);
+            candidate->has_sync_state.store(true, std::memory_order_release);
             candidate->host_ready.store(false, std::memory_order_release);
         }
     }
@@ -577,6 +646,7 @@ std::shared_ptr<Allocation> admitted_source(sm_context* context, const sm_buffer
             result->producer_event = source.completion_event;
             result->producer_value = source.completion_value;
             if (exported_sync) result->producer_sync = std::move(exported_sync);
+            result->has_sync_state.store(true, std::memory_order_release);
             result->host_ready.store(false, std::memory_order_release);
         }
     }
@@ -594,7 +664,7 @@ struct Reservation::Impl {
 namespace {
 void dispose_reservation(Reservation::Impl* reservation) noexcept {
     if (!reservation || reservation->pid != getpid()) return;
-    {
+    if (reservation->remaining != 0) {
         std::lock_guard lock(reservation->state->mutex);
         reservation->state->pending -= reservation->remaining;
     }
@@ -621,7 +691,7 @@ uint64_t padded_capacity(uint64_t logical, sm_context* context) {
     if (context) {
         check_context(context);
         if (context->state->kind == SM_BUFFER_METAL) {
-            const long page_size = sysconf(_SC_PAGESIZE);
+            const long page_size = host_page_size();
             if (page_size < 64 || (page_size & (page_size - 1)))
                 throw Error(SM_EBACKEND, "unsupported host page size for Metal admission");
             alignment = static_cast<uint64_t>(page_size);
@@ -694,6 +764,7 @@ void prepare_spares(const std::shared_ptr<State>& state, uint64_t capacity) {
             if (item.raw.metal && state.open && task->generation == state.spare_generation.load() &&
                 task->capacity <= state.cache_limit - state.cached) {
                 try {
+                    item.raw.cached_at_ns = uptime_ns();
                     state.cache.push_back(std::move(item));
                     try {
                         state.cache_index.emplace(task->capacity, std::prev(state.cache.end()));
@@ -759,8 +830,10 @@ void register_native(State& state, const std::shared_ptr<Allocation>& allocation
     }
     state.allocations.insert_or_assign(allocation->key, Entry{allocation, allocation->generation});
     insert_live_metal(state, allocation->metal, allocation.get());
-    if ((allocation->owned || allocation->adopted) && allocation->metal && !allocation->arena_slab)
-        state.owned_hosts.insert_or_assign(reinterpret_cast<uintptr_t>(allocation->host), allocation.get());
+    if ((allocation->owned || allocation->adopted) && allocation->metal && !allocation->arena_slab) {
+        if (state.owned_hosts.insert_or_assign(reinterpret_cast<uintptr_t>(allocation->host), allocation.get()).second)
+            state.owned_hosts_count.fetch_add(1, std::memory_order_release);
+    }
 }
 
 void setup_allocation_fill(State& state, sm_context* context, Allocation& allocation, uint64_t offset,
@@ -779,24 +852,31 @@ void setup_allocation_fill(State& state, sm_context* context, Allocation& alloca
         allocation.pending_fill.offset = offset;
         allocation.pending_fill.logical = logical;
         allocation.pending_fill.capacity = fill_capacity;
+        allocation.has_sync_state.store(true, std::memory_order_release);
         allocation.host_ready.store(false, std::memory_order_release);
         return;
     }
-    if (!allocation.arena_slab) wait_raw_in_flight(allocation.raw, context);
+    if (!allocation.arena_slab) {
+        wait_raw_in_flight(allocation.raw, context);
+        allocation.has_in_flight.store(false, std::memory_order_release);
+    }
     state.host_fill_bytes.fetch_add(
         initialize(static_cast<uint8_t*>(allocation.host) + offset, logical, fill_capacity, fill, state.poison),
         std::memory_order_relaxed);
 }
 } // namespace
 
-BufferPtr allocate_reserved(sm_context* context, Reservation& reservation, uint64_t logical, Fill fill) {
+namespace {
+BufferPtr allocate_owned_impl(sm_context* context, Reservation::Impl* reservation, uint64_t logical, Fill fill) {
     check_context(context);
-    if (!reservation.impl_ || reservation.impl_->pid != getpid())
-        throw Error(SM_ESTATE, "missing or inherited reservation");
-    if (reservation.impl_->state != context->state)
-        throw Error(SM_EINVAL, "reservation belongs to another context");
+    if (reservation) {
+        if (reservation->pid != getpid())
+            throw Error(SM_ESTATE, "missing or inherited reservation");
+        if (reservation->state != context->state)
+            throw Error(SM_EINVAL, "reservation belongs to another context");
+    }
     const uint64_t capacity = padded_capacity(logical, context);
-    if (capacity > reservation.impl_->remaining)
+    if (reservation && capacity > reservation->remaining)
         throw Error(SM_EINVAL, "allocation exceeds reservation");
     auto& state = *context->state;
     Held held{context->state}; // declared first: storage is freed before its bytes are released
@@ -806,49 +886,80 @@ BufferPtr allocate_reserved(sm_context* context, Reservation& reservation, uint6
     allocation->owned_logical_bytes = logical;
     allocation->logical_capacity = capacity;
     allocation->capacity = capacity;
-    if (state.kind == SM_BUFFER_METAL) {
-        // Reuse the most recently cached buffer of this capacity, or for >= 1 MiB
-        // allocations fall back to a bounded over-fit cached buffer up to 1.5x.
-        std::unique_lock lock(state.mutex);
-        const bool large = capacity >= spare_min_capacity;
-        auto range = state.cache_index.equal_range(capacity);
-        if (large && range.first == range.second && state.demand.contains(capacity) && state.demand[capacity].preparing) {
-            // One is nearly ready: starting over would take longer than the rest of it.
-            state.spare_ready.wait_for(lock, std::chrono::milliseconds(200), [&] {
-                return state.cache_index.contains(capacity) || !state.demand[capacity].preparing;
-            });
-            range = state.cache_index.equal_range(capacity);
-        }
-        if (range.first == range.second && capacity >= overfit_min_capacity) {
-            const uint64_t max_overfit = capacity + (capacity >> 1);
-            const auto lower = state.cache_index.lower_bound(capacity);
-            if (lower != state.cache_index.end() && lower->first <= max_overfit)
-                range = state.cache_index.equal_range(lower->first);
-        }
-        if (range.first != range.second) {
-            const auto entry = std::prev(range.second);
-            const uint64_t matched = entry->first;
-            const bool spare = entry->second->spare;
-            allocation->raw = std::move(entry->second->raw);
-            allocation->capacity = matched;
-            state.cache.erase(entry->second);
-            state.cache_index.erase(entry);
-            state.cached -= matched;
-            state.pending += matched;
-            held.bytes = matched;
-            if (spare) {
-                --state.demand[matched].spares;
-                if (matched == capacity) prepare_spares(context->state, matched);
+    bool reused = false;
+    {
+        // Combined single-lock admission (when unreserved) and Metal cache checkout.
+        const bool need_lock = (reservation == nullptr) || (state.kind == SM_BUFFER_METAL);
+        if (need_lock) {
+            std::unique_lock lock(state.mutex);
+            if (!reservation) {
+                state.yield_spares(lock, capacity);
+                state.admit(capacity);
             }
-        } else if (large) {
-            Demand& demand = state.demand[capacity];
-            const uint64_t now = steady_ns();
-            demand.misses = now - demand.last_miss_ns < 2'000'000'000 ? demand.misses + 1 : 1;
-            demand.last_miss_ns = now;
-            if (demand.misses >= 2) prepare_spares(context->state, capacity);
+            if (state.kind == SM_BUFFER_METAL) {
+                // Reuse the most recently cached buffer of this capacity, or for >= 1 MiB
+                // allocations fall back to a bounded over-fit cached buffer up to 1.5x.
+                const bool large = capacity >= spare_min_capacity;
+                auto range = state.cache_index.equal_range(capacity);
+                bool waited_for_spare = false;
+                if (large && range.first == range.second && state.demand.contains(capacity) &&
+                    state.demand[capacity].preparing) {
+                    // One is nearly ready: starting over would take longer than the rest of it.
+                    state.spare_ready.wait_for(lock, std::chrono::milliseconds(200), [&] {
+                        return state.cache_index.contains(capacity) || !state.demand[capacity].preparing;
+                    });
+                    range = state.cache_index.equal_range(capacity);
+                    waited_for_spare = true;
+                }
+                if (range.first == range.second && capacity >= overfit_min_capacity) {
+                    const uint64_t max_overfit = capacity + (capacity >> 1);
+                    const auto lower = state.cache_index.lower_bound(capacity);
+                    if (lower != state.cache_index.end() && lower->first <= max_overfit)
+                        range = state.cache_index.equal_range(lower->first);
+                }
+                if (range.first != range.second) {
+                    const auto entry = std::prev(range.second);
+                    const uint64_t matched = entry->first;
+                    const bool spare = entry->second->spare;
+                    allocation->raw = std::move(entry->second->raw);
+                    allocation->capacity = matched;
+                    state.cache.erase(entry->second);
+                    state.cache_index.erase(entry);
+                    state.cached -= matched;
+                    state.pending += matched;
+                    held.bytes = matched;
+                    reused = true;
+                    if (allocation->raw.in_flight_event && allocation->raw.in_flight_value)
+                        allocation->has_in_flight.store(true, std::memory_order_release);
+                    if (spare) {
+                        --state.demand[matched].spares;
+                        if (matched == capacity) prepare_spares(context->state, matched);
+                    }
+                } else {
+                    if (!reservation) {
+                        if (waited_for_spare) {
+                            state.yield_spares(lock, capacity);
+                            state.admit(capacity);
+                        }
+                        state.pending += capacity;
+                        held.bytes = capacity;
+                        state.mark_peak();
+                    }
+                    if (large) {
+                        Demand& demand = state.demand[capacity];
+                        const uint64_t now = steady_ns();
+                        demand.misses = now - demand.last_miss_ns < 2'000'000'000 ? demand.misses + 1 : 1;
+                        demand.last_miss_ns = now;
+                        if (demand.misses >= 2) prepare_spares(context->state, capacity);
+                    }
+                }
+            } else if (!reservation) {
+                state.pending += capacity;
+                held.bytes = capacity;
+                state.mark_peak();
+            }
         }
     }
-    const bool reused = held.bytes != 0;
     if (!reused) allocation->raw = native_allocation(state, capacity);
     const uint64_t physical = allocation->capacity;
     // Checkout has exclusive storage and has released state.mutex. Any failure
@@ -857,8 +968,13 @@ BufferPtr allocate_reserved(sm_context* context, Reservation& reservation, uint6
     if (reused) {
         const bool defer = state.kind == SM_BUFFER_METAL &&
                            (fill == Fill::device_zero || fill == Fill::device_unfilled);
-        if (!defer) wait_raw_in_flight(allocation->raw, context);
+        if (!defer) {
+            wait_raw_in_flight(allocation->raw, context);
+            allocation->has_in_flight.store(false, std::memory_order_release);
+        }
         prepare_cached_metal(allocation->raw);
+        if (!allocation->raw.in_flight_event || !allocation->raw.in_flight_value)
+            allocation->has_in_flight.store(false, std::memory_order_release);
     }
     if (!allocation->raw.owner || !allocation->raw.host || allocation->raw.capacity != physical ||
         (reinterpret_cast<uintptr_t>(allocation->raw.host) & 63u) ||
@@ -872,17 +988,31 @@ BufferPtr allocate_reserved(sm_context* context, Reservation& reservation, uint6
     {
         std::lock_guard lock(state.mutex);
         register_native(state, allocation, allocation->raw.device_id);
-        // A reused buffer consumes the reservation without new storage.
-        state.pending -= capacity + held.bytes;
+        if (reservation) {
+            // A reused buffer consumes the reservation without new storage.
+            state.pending -= capacity + held.bytes;
+            reservation->remaining -= capacity;
+        } else {
+            state.pending -= held.bytes;
+        }
         held.bytes = 0;
         state.owned += physical;
         ++state.count;
-        reservation.impl_->remaining -= capacity;
         allocation->charged = true;
         state.observe_owned_storage();
     }
     (reused ? state.cached_reuses : state.native_allocations).fetch_add(1, std::memory_order_relaxed);
     return buffer;
+}
+} // namespace
+
+BufferPtr allocate_reserved(sm_context* context, Reservation& reservation, uint64_t logical, Fill fill) {
+    if (!reservation.impl_) throw Error(SM_ESTATE, "missing or inherited reservation");
+    return allocate_owned_impl(context, reservation.impl_, logical, fill);
+}
+
+BufferPtr allocate_owned(sm_context* context, uint64_t logical, Fill fill) {
+    return allocate_owned_impl(context, nullptr, logical, fill);
 }
 
 BufferPtr allocate_scratch(sm_context* context, uint64_t logical, Fill fill) {
@@ -891,8 +1021,7 @@ BufferPtr allocate_scratch(sm_context* context, uint64_t logical, Fill fill) {
     const uint64_t padded = checked_add(logical, 64);
     const uint64_t slice_bytes = checked_add(padded, arena_slice_alignment - 1) & ~(arena_slice_alignment - 1);
     if (state.kind != SM_BUFFER_METAL || logical > arena_max_logical || slice_bytes > arena_slab_bytes) {
-        auto reservation = reserve(context, padded_capacity(logical, context));
-        return allocate_reserved(context, reservation, logical, fill);
+        return allocate_owned(context, logical, fill);
     }
 
     auto allocation = std::make_shared<Allocation>();
@@ -936,8 +1065,7 @@ BufferPtr allocate_scratch(sm_context* context, uint64_t logical, Fill fill) {
         std::unique_lock lock(state.mutex);
         if (state.cache_limit < arena_slab_bytes) {
             lock.unlock();
-            auto reservation = reserve(context, padded_capacity(logical, context));
-            return allocate_reserved(context, reservation, logical, fill);
+            return allocate_owned(context, logical, fill);
         }
         auto claim_slab_prior = [&](ArenaSlab& slab) {
             if (!slab.prior_event || !slab.prior_value) return;
@@ -985,6 +1113,7 @@ BufferPtr allocate_scratch(sm_context* context, uint64_t logical, Fill fill) {
                 chosen->raw.in_flight_event = nullptr;
                 chosen->raw.in_flight_value = 0;
                 chosen->raw.in_flight_sync.reset();
+                chosen->has_in_flight.store(false, std::memory_order_release);
                 chosen->prior_event = nullptr;
                 chosen->prior_value = 0;
                 chosen->bump = 0;
@@ -999,6 +1128,7 @@ BufferPtr allocate_scratch(sm_context* context, uint64_t logical, Fill fill) {
                 chosen->raw.in_flight_event = nullptr;
                 chosen->raw.in_flight_value = 0;
                 chosen->raw.in_flight_sync.reset();
+                chosen->has_in_flight.store(false, std::memory_order_release);
                 chosen->bump = 0;
             } else {
                 // Keep prior_event published on the slab until wait_raw_in_flight
@@ -1012,6 +1142,7 @@ BufferPtr allocate_scratch(sm_context* context, uint64_t logical, Fill fill) {
                 waited_prior_value = chosen->prior_value;
                 chosen->raw.in_flight_event = nullptr;
                 chosen->raw.in_flight_value = 0;
+                chosen->has_in_flight.store(false, std::memory_order_release);
                 chosen->bump = 0;
             }
             slice_offset = chosen->bump;
@@ -1029,8 +1160,7 @@ BufferPtr allocate_scratch(sm_context* context, uint64_t logical, Fill fill) {
             const uint64_t non_cached = state.total() - state.cached;
             if (state.limit - non_cached < arena_min_headroom_bytes) {
                 lock.unlock();
-                auto reservation = reserve(context, padded_capacity(logical, context));
-                return allocate_reserved(context, reservation, logical, fill);
+                return allocate_owned(context, logical, fill);
             }
             state.admit(arena_slab_bytes);
             state.pending += arena_slab_bytes;
@@ -1075,6 +1205,7 @@ BufferPtr allocate_scratch(sm_context* context, uint64_t logical, Fill fill) {
     if (slice_prior_event && slice_prior_value) {
         allocation->prior_event = slice_prior_event;
         allocation->prior_value = slice_prior_value;
+        allocation->has_sync_state.store(true, std::memory_order_release);
     }
     setup_allocation_fill(state, context, *allocation, slice_offset, logical, slice_bytes, fill);
     BufferPtr buffer(new sm_buffer(allocation, slice_offset, logical));
@@ -1107,7 +1238,7 @@ BufferPtr wrap_immutable(sm_context* context, const void* bytes, uint64_t length
                          uint64_t owner_size, std::shared_ptr<void> producer, bool adopt) {
     if (storage_kind(context) != SM_BUFFER_METAL || !bytes || !length || !owner_base || !producer)
         throw Error(SM_ENOTSUP, "no-copy import requires Metal and an immutable buffer owner");
-    const auto page_size = sysconf(_SC_PAGESIZE);
+    const auto page_size = host_page_size();
     if (page_size < 64 || (page_size & (page_size - 1)))
         throw Error(SM_EBACKEND, "unsupported host page size for Metal import");
     const auto mask = static_cast<uint64_t>(page_size - 1);
@@ -1159,6 +1290,7 @@ BufferPtr find_owned(sm_context* context, const void* data, uint64_t bytes) {
     const auto first = reinterpret_cast<uintptr_t>(data);
     if (!data || !bytes || first % 16) return {};
     auto& state = *context->state;
+    if (state.owned_hosts_count.load(std::memory_order_acquire) == 0) return {};
     std::shared_ptr<Allocation> found;
     uint64_t offset = 0;
     {
@@ -1232,6 +1364,7 @@ void rollback_gpu_batch(const PreparedGpuBatch& prepared) noexcept {
         auto& alloc = *static_cast<Allocation*>(opaque.get());
         std::lock_guard sync_lock(alloc.sync_mutex);
         alloc.pending_fill.active = true;
+        alloc.has_sync_state.store(true, std::memory_order_release);
         alloc.host_ready.store(false, std::memory_order_release);
     }
     for (const auto& prior : prepared.cleared_priors) {
@@ -1240,25 +1373,43 @@ void rollback_gpu_batch(const PreparedGpuBatch& prepared) noexcept {
         if (!alloc.prior_event && !metal_event_complete(prior.event, prior.value)) {
             alloc.prior_event = prior.event;
             alloc.prior_value = prior.value;
+            alloc.has_sync_state.store(true, std::memory_order_release);
             alloc.host_ready.store(false, std::memory_order_release);
         }
     }
 }
 
-PreparedGpuBatch prepare_gpu_batch(sm_context* context, const std::vector<const sm_buffer*>& bound_buffers,
-                                   const std::vector<void*>& indirect_metal_buffers) {
+PreparedGpuBatch prepare_gpu_batch(sm_context* context, const sm_buffer* const* bound_buffers, size_t bound_count,
+                                   void* const* indirect_metal_buffers, size_t indirect_count, bool for_async) {
     check_context(context);
     PreparedGpuBatch result;
-    if (bound_buffers.empty() && indirect_metal_buffers.empty()) return result;
+    if (!bound_count && !indirect_count) return result;
+    if (!for_async && !indirect_count) {
+        bool any_async = false;
+        for (size_t i = 0; i < bound_count; ++i) {
+            const sm_buffer* buf = bound_buffers[i];
+            if (!buf || !buf->allocation) continue;
+            const Allocation& a = *buf->allocation;
+            if (a.has_sync_state.load(std::memory_order_acquire) ||
+                a.has_in_flight.load(std::memory_order_acquire) ||
+                (a.arena_slab && a.arena_slab->has_in_flight.load(std::memory_order_acquire))) {
+                any_async = true;
+                break;
+            }
+        }
+        if (!any_async) return result;
+    }
     auto& state = *context->state;
     std::vector<std::shared_ptr<Allocation>> matched;
-    matched.reserve(bound_buffers.size() + indirect_metal_buffers.size());
-    for (const sm_buffer* buf : bound_buffers) {
+    matched.reserve(bound_count + indirect_count);
+    for (size_t i = 0; i < bound_count; ++i) {
+        const sm_buffer* buf = bound_buffers[i];
         if (buf && buf->allocation) matched.push_back(buf->allocation);
     }
-    if (!indirect_metal_buffers.empty()) {
+    if (indirect_count) {
         std::lock_guard lock(state.mutex);
-        for (void* metal : indirect_metal_buffers) {
+        for (size_t i = 0; i < indirect_count; ++i) {
+            void* metal = indirect_metal_buffers[i];
             const auto range = state.live_metal.equal_range(metal);
             for (auto it = range.first; it != range.second; ++it) {
                 if (it->second->arena_slab) continue;
@@ -1274,35 +1425,44 @@ PreparedGpuBatch prepare_gpu_batch(sm_context* context, const std::vector<const 
     result.touched.reserve(matched.size());
     try {
         for (auto& alloc : matched) {
-            std::lock_guard sync_lock(alloc->sync_mutex);
-            if (alloc->producer_event && alloc->producer_value &&
-                !metal_event_complete(alloc->producer_event, alloc->producer_value)) {
-                result.waits.push_back({alloc->producer_event, alloc->producer_value});
-            }
-            if (alloc->prior_event && alloc->prior_value) {
-                void* ev = alloc->prior_event;
-                const uint64_t val = alloc->prior_value;
-                if (!metal_event_complete(ev, val)) {
-                    result.waits.push_back({ev, val});
-                    result.cleared_priors.push_back({alloc, ev, val});
+            if (alloc->has_sync_state.load(std::memory_order_acquire)) {
+                std::lock_guard sync_lock(alloc->sync_mutex);
+                if (alloc->producer_event && alloc->producer_value &&
+                    !metal_event_complete(alloc->producer_event, alloc->producer_value)) {
+                    result.waits.push_back({alloc->producer_event, alloc->producer_value});
                 }
-                alloc->prior_event = nullptr;
-                alloc->prior_value = 0;
-            }
-            if (alloc->pending_fill.active) {
-                const auto& pf = alloc->pending_fill;
-                if (pf.zero_logical) {
-                    if (pf.capacity) result.fills.push_back({alloc->metal, pf.offset, pf.capacity, 0x00});
-                } else {
-                    if (pf.poison_logical && pf.logical)
-                        result.fills.push_back({alloc->metal, pf.offset, pf.logical, 0xa5});
-                    if (pf.capacity > pf.logical)
-                        result.fills.push_back({alloc->metal, pf.offset + pf.logical, pf.capacity - pf.logical, 0x00});
+                if (alloc->prior_event && alloc->prior_value) {
+                    void* ev = alloc->prior_event;
+                    const uint64_t val = alloc->prior_value;
+                    if (!metal_event_complete(ev, val)) {
+                        result.waits.push_back({ev, val});
+                        result.cleared_priors.push_back({alloc, ev, val});
+                    }
+                    alloc->prior_event = nullptr;
+                    alloc->prior_value = 0;
                 }
-                result.claimed.push_back(alloc);
-                alloc->pending_fill.active = false;
+                if (alloc->pending_fill.active) {
+                    const auto& pf = alloc->pending_fill;
+                    if (pf.zero_logical) {
+                        if (pf.capacity) result.fills.push_back({alloc->metal, pf.offset, pf.capacity, 0x00});
+                    } else {
+                        if (pf.poison_logical && pf.logical)
+                            result.fills.push_back({alloc->metal, pf.offset, pf.logical, 0xa5});
+                        if (pf.capacity > pf.logical)
+                            result.fills.push_back({alloc->metal, pf.offset + pf.logical, pf.capacity - pf.logical, 0x00});
+                    }
+                    result.claimed.push_back(alloc);
+                    alloc->pending_fill.active = false;
+                }
+                if (!alloc->pending_fill.active && !alloc->prior_event &&
+                    (!alloc->producer_event || !alloc->producer_value)) {
+                    alloc->has_sync_state.store(false, std::memory_order_release);
+                }
             }
-            result.touched.push_back(alloc);
+            if (for_async || alloc->has_in_flight.load(std::memory_order_acquire) ||
+                (alloc->arena_slab && alloc->arena_slab->has_in_flight.load(std::memory_order_acquire))) {
+                result.touched.push_back(alloc);
+            }
         }
     } catch (...) {
         rollback_gpu_batch(result);
@@ -1324,6 +1484,12 @@ PreparedGpuBatch prepare_gpu_batch(sm_context* context, const std::vector<const 
     return result;
 }
 
+PreparedGpuBatch prepare_gpu_batch(sm_context* context, const std::vector<const sm_buffer*>& bound_buffers,
+                                   const std::vector<void*>& indirect_metal_buffers, bool for_async) {
+    return prepare_gpu_batch(context, bound_buffers.data(), bound_buffers.size(),
+                             indirect_metal_buffers.data(), indirect_metal_buffers.size(), for_async);
+}
+
 void complete_sync_gpu_batch(sm_context* context, const PreparedGpuBatch& prepared) noexcept {
     for (const auto& opaque : prepared.claimed) {
         auto& alloc = *static_cast<Allocation*>(opaque.get());
@@ -1333,6 +1499,7 @@ void complete_sync_gpu_batch(sm_context* context, const PreparedGpuBatch& prepar
             alloc.producer_event = nullptr;
             alloc.producer_value = 0;
             alloc.producer_sync.reset();
+            if (!alloc.prior_event) alloc.has_sync_state.store(false, std::memory_order_release);
             alloc.host_ready.store(true, std::memory_order_release);
         }
     }
@@ -1347,12 +1514,14 @@ void complete_sync_gpu_batch(sm_context* context, const PreparedGpuBatch& prepar
                                              alloc.arena_slab->raw.in_flight_value)) {
                         alloc.arena_slab->raw.in_flight_event = nullptr;
                         alloc.arena_slab->raw.in_flight_value = 0;
+                        alloc.arena_slab->has_in_flight.store(false, std::memory_order_release);
                         if (alloc.arena_slab->raw.in_flight_sync)
                             cleared_syncs.push_back(std::move(alloc.arena_slab->raw.in_flight_sync));
                     }
                 } else if (metal_event_complete(alloc.raw.in_flight_event, alloc.raw.in_flight_value)) {
                     alloc.raw.in_flight_event = nullptr;
                     alloc.raw.in_flight_value = 0;
+                    alloc.has_in_flight.store(false, std::memory_order_release);
                     if (alloc.raw.in_flight_sync)
                         cleared_syncs.push_back(std::move(alloc.raw.in_flight_sync));
                 }
@@ -1404,6 +1573,7 @@ void attach_async_gpu_batch(sm_context* context, const PreparedGpuBatch& prepare
                         alloc.arena_slab->raw.in_flight_event = event;
                         alloc.arena_slab->raw.in_flight_value = ticket;
                         alloc.arena_slab->raw.in_flight_sync = sync;
+                        alloc.arena_slab->has_in_flight.store(true, std::memory_order_release);
                     }
                 } else if (alloc.owned) {
                     if (!alloc.raw.in_flight_event || ticket >= alloc.raw.in_flight_value) {
@@ -1412,6 +1582,7 @@ void attach_async_gpu_batch(sm_context* context, const PreparedGpuBatch& prepare
                         alloc.raw.in_flight_event = event;
                         alloc.raw.in_flight_value = ticket;
                         alloc.raw.in_flight_sync = sync;
+                        alloc.has_in_flight.store(true, std::memory_order_release);
                     }
                 }
             }
@@ -1423,6 +1594,7 @@ void attach_async_gpu_batch(sm_context* context, const PreparedGpuBatch& prepare
             alloc.producer_event = event;
             alloc.producer_value = ticket;
             alloc.producer_sync = sync;
+            alloc.has_sync_state.store(true, std::memory_order_release);
             alloc.host_ready.store(false, std::memory_order_release);
         }
     };
@@ -1647,16 +1819,14 @@ const char* sm_status_message(sm_status status) {
 sm_status sm_buffer_zeros(sm_context* context, uint64_t bytes, sm_buffer** out) {
     return sm::detail::api(context, [&] {
         if (!out) throw Error(SM_EINVAL, "null output");
-        auto reservation = sm::detail::reserve(context, sm::detail::padded_capacity(bytes, context));
-        auto buffer = sm::detail::allocate_reserved(context, reservation, bytes);
+        auto buffer = sm::detail::allocate_owned(context, bytes, sm::detail::Fill::zero);
         *out = buffer.release();
     });
 }
 sm_status sm_buffer_copy_from_host(sm_context* context, const void* source, uint64_t bytes, sm_buffer** out) {
     return sm::detail::api(context, [&] {
         if (!out || (!source && bytes)) throw Error(SM_EINVAL, "null source or output");
-        auto reservation = sm::detail::reserve(context, sm::detail::padded_capacity(bytes, context));
-        auto buffer = sm::detail::allocate_reserved(context, reservation, bytes, sm::detail::Fill::unfilled);
+        auto buffer = sm::detail::allocate_owned(context, bytes, sm::detail::Fill::unfilled);
         if (bytes) std::memcpy(sm::detail::mutable_data(buffer.get()), source, static_cast<size_t>(bytes));
         *out = buffer.release();
     });
@@ -1715,9 +1885,7 @@ sm_status sm_buffer_import(sm_context* context, const sm_buffer_view* source, sm
             result.borrowed_bytes = descriptor.capacity;
         } else {
             ensure_host_ready(*input, context);
-            auto reservation = sm::detail::reserve(context, sm::detail::padded_capacity(descriptor.byte_length, context));
-            auto buffer = sm::detail::allocate_reserved(context, reservation, descriptor.byte_length,
-                                                        sm::detail::Fill::unfilled);
+            auto buffer = sm::detail::allocate_owned(context, descriptor.byte_length, sm::detail::Fill::unfilled);
             if (descriptor.byte_length) {
                 const auto* data = static_cast<const uint8_t*>(input->host) + descriptor.byte_offset;
                 std::memcpy(sm::detail::mutable_data(buffer.get()), data, static_cast<size_t>(descriptor.byte_length));
@@ -1747,6 +1915,8 @@ sm_status sm_buffer_export(const sm_buffer* buffer, sm_buffer_view* out) {
                     completed_sync = std::move(allocation->producer_sync);
                     allocation->producer_event = nullptr;
                     allocation->producer_value = 0;
+                    if (!allocation->prior_event)
+                        allocation->has_sync_state.store(false, std::memory_order_release);
                     allocation->host_ready.store(true, std::memory_order_release);
                 } else {
                     producer_complete = false;

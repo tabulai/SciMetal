@@ -44,6 +44,8 @@ Reservation reserve(sm_context*, uint64_t bytes);
 // Metal storage may reuse an idle cached buffer of the same capacity (or up to
 // 1.5x capacity for allocations >= 1 MiB).
 BufferPtr allocate_reserved(sm_context*, Reservation&, uint64_t logical, Fill = Fill::zero);
+// Combined single-lock admission + cache checkout + allocation (no Reservation heap object).
+BufferPtr allocate_owned(sm_context*, uint64_t logical, Fill = Fill::zero);
 // Suballocates 256-byte-aligned scratch slices (up to 32 KiB) from persistent
 // 256 KiB shared Metal arena slabs when budget/cache headroom permits; otherwise
 // falls back to regular page-rounded allocation.
@@ -104,8 +106,12 @@ struct PreparedGpuBatch {
     std::vector<std::shared_ptr<void>> claimed;
     std::vector<ClaimedPrior> cleared_priors;
 };
+PreparedGpuBatch prepare_gpu_batch(sm_context*, const sm_buffer* const* bound_buffers, size_t bound_count,
+                                   void* const* indirect_metal_buffers, size_t indirect_count,
+                                   bool for_async = true);
 PreparedGpuBatch prepare_gpu_batch(sm_context*, const std::vector<const sm_buffer*>& bound_buffers,
-                                   const std::vector<void*>& indirect_metal_buffers);
+                                   const std::vector<void*>& indirect_metal_buffers,
+                                   bool for_async = true);
 void rollback_gpu_batch(const PreparedGpuBatch&) noexcept;
 void complete_sync_gpu_batch(sm_context*, const PreparedGpuBatch&) noexcept;
 std::vector<std::shared_ptr<void>> borrowed_pins_for_async(const PreparedGpuBatch&, const sm_buffer* const* outputs,

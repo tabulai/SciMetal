@@ -18,11 +18,19 @@
 namespace sm::detail::array {
 namespace {
 uint64_t scalars_per_element(uint32_t dtype) { return is_complex(dtype) ? 2 : 1; }
-// Lanes get at least this many scalars each: below it one core is faster than
-// waking the others.
-constexpr uint64_t min_scalars_per_lane = uint64_t{1} << 18;
+// Byte-based parallel grain: with warm P-core LanePool (~1-2 us dispatch),
+// spreading >= 64 KiB/lane across all 16 P-cores saturates unified memory bandwidth.
+constexpr uint64_t min_bytes_per_lane = uint64_t{64} << 10;
+// Output byte threshold above which non-temporal streaming stores (stnp) avoid
+// Read-For-Ownership traffic and keep CPU L2 clean for downstream GPU reads.
+constexpr uint64_t stream_store_threshold = uint64_t{512} << 10;
+constexpr uint64_t stream_load_threshold = uint64_t{2} << 20;
 
-struct alignas(64) LaneStats {
+inline uint64_t grain_for(uint64_t elem_bytes) noexcept {
+    return std::max<uint64_t>(1024, min_bytes_per_lane / std::max<uint64_t>(elem_bytes, 1));
+}
+
+struct alignas(128) LaneStats {
     double max_finite = 0.0;
     double max_magnitude = 0.0;
     bool has_nonfinite = false;
@@ -39,13 +47,146 @@ constexpr uint64_t float32_exact_uint_limit = uint64_t{1} << 24;
 template<class T>
 void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint64_t count,
                          ConvertReport* report, LaneStats& stats) {
+    uint64_t i = 0;
+#if defined(__ARM_NEON)
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        uint8x16_t vmax = vdupq_n_u8(0);
+        for (; i + 16 <= count; i += 16) {
+            const uint8x16_t v = vld1q_u8(in + i);
+            if (report) vmax = vmaxq_u8(vmax, v);
+            const uint16x8_t lo16 = vmovl_u8(vget_low_u8(v));
+            const uint16x8_t hi16 = vmovl_u8(vget_high_u8(v));
+            vst1q_f32(out + i, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))));
+            vst1q_f32(out + i + 4, vcvtq_f32_u32(vmovl_high_u16(lo16)));
+            vst1q_f32(out + i + 8, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))));
+            vst1q_f32(out + i + 12, vcvtq_f32_u32(vmovl_high_u16(hi16)));
+        }
+        uint32_t max_u = report ? static_cast<uint32_t>(vmaxvq_u8(vmax)) : 0u;
+        for (; i < count; ++i) {
+            const uint8_t x = in[i];
+            out[i] = static_cast<float>(x);
+            if (report && x > max_u) max_u = x;
+        }
+        if (report) stats.max_finite = stats.max_magnitude = static_cast<double>(max_u);
+        return;
+    } else if constexpr (std::is_same_v<T, int8_t>) {
+        uint8x16_t vmax = vdupq_n_u8(0);
+        for (; i + 16 <= count; i += 16) {
+            const int8x16_t v = vld1q_s8(in + i);
+            if (report) vmax = vmaxq_u8(vmax, vreinterpretq_u8_s8(vabsq_s8(v)));
+            const int16x8_t lo16 = vmovl_s8(vget_low_s8(v));
+            const int16x8_t hi16 = vmovl_s8(vget_high_s8(v));
+            vst1q_f32(out + i, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))));
+            vst1q_f32(out + i + 4, vcvtq_f32_s32(vmovl_high_s16(lo16)));
+            vst1q_f32(out + i + 8, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))));
+            vst1q_f32(out + i + 12, vcvtq_f32_s32(vmovl_high_s16(hi16)));
+        }
+        uint32_t max_u = report ? static_cast<uint32_t>(vmaxvq_u8(vmax)) : 0u;
+        for (; i < count; ++i) {
+            const int8_t x = in[i];
+            out[i] = static_cast<float>(x);
+            if (report) {
+                const uint32_t mag = x < 0 ? (0u - static_cast<uint32_t>(static_cast<int32_t>(x)))
+                                           : static_cast<uint32_t>(static_cast<int32_t>(x));
+                if (mag > max_u) max_u = mag;
+            }
+        }
+        if (report) stats.max_finite = stats.max_magnitude = static_cast<double>(max_u);
+        return;
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+        uint16x8_t vmax = vdupq_n_u16(0);
+        for (; i + 8 <= count; i += 8) {
+            const uint16x8_t v = vld1q_u16(in + i);
+            if (report) vmax = vmaxq_u16(vmax, v);
+            vst1q_f32(out + i, vcvtq_f32_u32(vmovl_u16(vget_low_u16(v))));
+            vst1q_f32(out + i + 4, vcvtq_f32_u32(vmovl_high_u16(v)));
+        }
+        uint32_t max_u = report ? static_cast<uint32_t>(vmaxvq_u16(vmax)) : 0u;
+        for (; i < count; ++i) {
+            const uint16_t x = in[i];
+            out[i] = static_cast<float>(x);
+            if (report && x > max_u) max_u = x;
+        }
+        if (report) stats.max_finite = stats.max_magnitude = static_cast<double>(max_u);
+        return;
+    } else if constexpr (std::is_same_v<T, int16_t>) {
+        uint16x8_t vmax = vdupq_n_u16(0);
+        for (; i + 8 <= count; i += 8) {
+            const int16x8_t v = vld1q_s16(in + i);
+            if (report) vmax = vmaxq_u16(vmax, vreinterpretq_u16_s16(vabsq_s16(v)));
+            vst1q_f32(out + i, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v))));
+            vst1q_f32(out + i + 4, vcvtq_f32_s32(vmovl_high_s16(v)));
+        }
+        uint32_t max_u = report ? static_cast<uint32_t>(vmaxvq_u16(vmax)) : 0u;
+        for (; i < count; ++i) {
+            const int16_t x = in[i];
+            out[i] = static_cast<float>(x);
+            if (report) {
+                const uint32_t mag = x < 0 ? (0u - static_cast<uint32_t>(static_cast<int32_t>(x)))
+                                           : static_cast<uint32_t>(static_cast<int32_t>(x));
+                if (mag > max_u) max_u = mag;
+            }
+        }
+        if (report) stats.max_finite = stats.max_magnitude = static_cast<double>(max_u);
+        return;
+    } else if constexpr (std::is_same_v<T, int32_t>) {
+        uint32x4_t vmax0 = vdupq_n_u32(0), vmax1 = vmax0;
+        for (; i + 8 <= count; i += 8) {
+            const int32x4_t v0 = vld1q_s32(in + i);
+            const int32x4_t v1 = vld1q_s32(in + i + 4);
+            vst1q_f32(out + i, vcvtq_f32_s32(v0));
+            vst1q_f32(out + i + 4, vcvtq_f32_s32(v1));
+            if (report) {
+                vmax0 = vmaxq_u32(vmax0, vreinterpretq_u32_s32(vabsq_s32(v0)));
+                vmax1 = vmaxq_u32(vmax1, vreinterpretq_u32_s32(vabsq_s32(v1)));
+            }
+        }
+        uint32_t max_u = report ? vmaxvq_u32(vmaxq_u32(vmax0, vmax1)) : 0u;
+        for (; i < count; ++i) {
+            const int32_t x = in[i];
+            out[i] = static_cast<float>(x);
+            if (report) {
+                const uint32_t mag = x < 0 ? (0u - static_cast<uint32_t>(x)) : static_cast<uint32_t>(x);
+                if (mag > max_u) max_u = mag;
+            }
+        }
+        if (report) {
+            stats.max_finite = stats.max_magnitude = static_cast<double>(max_u);
+            stats.inexact_int = max_u >= static_cast<uint32_t>(float32_exact_int_limit);
+        }
+        return;
+    } else if constexpr (std::is_same_v<T, uint32_t>) {
+        uint32x4_t vmax0 = vdupq_n_u32(0), vmax1 = vmax0;
+        for (; i + 8 <= count; i += 8) {
+            const uint32x4_t v0 = vld1q_u32(in + i);
+            const uint32x4_t v1 = vld1q_u32(in + i + 4);
+            vst1q_f32(out + i, vcvtq_f32_u32(v0));
+            vst1q_f32(out + i + 4, vcvtq_f32_u32(v1));
+            if (report) {
+                vmax0 = vmaxq_u32(vmax0, v0);
+                vmax1 = vmaxq_u32(vmax1, v1);
+            }
+        }
+        uint32_t max_u = report ? vmaxvq_u32(vmaxq_u32(vmax0, vmax1)) : 0u;
+        for (; i < count; ++i) {
+            const uint32_t x = in[i];
+            out[i] = static_cast<float>(x);
+            if (report && x > max_u) max_u = x;
+        }
+        if (report) {
+            stats.max_finite = stats.max_magnitude = static_cast<double>(max_u);
+            stats.inexact_int = max_u >= static_cast<uint32_t>(float32_exact_uint_limit);
+        }
+        return;
+    }
+#endif
     if (!report) {
-        for (uint64_t i = 0; i < count; ++i) out[i] = static_cast<float>(in[i]);
+        for (; i < count; ++i) out[i] = static_cast<float>(in[i]);
         return;
     }
     if constexpr (sizeof(T) <= 2) {
         uint32_t max_u = 0;
-        for (uint64_t i = 0; i < count; ++i) {
+        for (; i < count; ++i) {
             const T x = in[i];
             out[i] = static_cast<float>(x);
             uint32_t mag;
@@ -63,7 +204,7 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
     } else if constexpr (std::is_signed_v<T>) {
         double max_fin = 0.0;
         bool inexact = false;
-        for (uint64_t i = 0; i < count; ++i) {
+        for (; i < count; ++i) {
             const T x = in[i];
             out[i] = static_cast<float>(x);
             if (x >= static_cast<T>(float32_exact_int_limit) || x <= -static_cast<T>(float32_exact_int_limit)) {
@@ -79,7 +220,7 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
     } else {
         double max_fin = 0.0;
         bool inexact = false;
-        for (uint64_t i = 0; i < count; ++i) {
+        for (; i < count; ++i) {
             const T x = in[i];
             out[i] = static_cast<float>(x);
             if (x >= static_cast<T>(float32_exact_uint_limit)) {
@@ -95,54 +236,298 @@ void int_to_float32_lane(const T* __restrict__ in, float* __restrict__ out, uint
 }
 
 #if defined(__ARM_NEON)
-// The loops below for input without infinities, at half their arithmetic: that
-// is what bounds loading while few enough lanes share the memory. Copies (or
-// narrows) and finds the largest magnitude, which NaNs do not count towards;
-// false if that is infinite. |v - 0| is |v|, and turns a signaling NaN, which
-// would wipe out the peak, into a quiet one.
-inline void load_block(const float* in, float* out, float32x4_t& peak, float32x4_t& with_nan) {
-    const float32x4x2_t v = vld1q_f32_x2(in);
-    vst1q_f32_x2(out, v);
-    const float32x4_t zero = vdupq_n_f32(0.0f), a = vabdq_f32(v.val[0], zero), b = vabdq_f32(v.val[1], zero);
-    peak = vmaxnmq_f32(vmaxnmq_f32(peak, a), b);
-    with_nan = vmaxq_f32(vmaxq_f32(with_nan, a), b);
+inline void stnp_u8(void* p, uint8x16_t a, uint8x16_t b) noexcept {
+    __asm__("stnp %q1, %q2, [%0]" : : "r"(p), "w"(a), "w"(b) : "memory");
 }
-inline void load_block(const double* in, float* out, float64x2_t& peak, float64x2_t& with_nan) {
-    const float64x2x2_t v = vld1q_f64_x2(in);
-    vst1q_f32(out, vcvt_high_f32_f64(vcvt_f32_f64(v.val[0]), v.val[1]));
-    const float64x2_t zero = vdupq_n_f64(0.0), a = vabdq_f64(v.val[0], zero), b = vabdq_f64(v.val[1], zero);
-    peak = vmaxnmq_f64(vmaxnmq_f64(peak, a), b);
-    with_nan = vmaxq_f64(vmaxq_f64(with_nan, a), b);
+inline void stnp_f32(void* p, float32x4_t a, float32x4_t b) noexcept {
+    __asm__("stnp %q1, %q2, [%0]" : : "r"(p), "w"(a), "w"(b) : "memory");
 }
-inline float32x4_t zeros(float) { return vdupq_n_f32(0.0f); }
-inline float64x2_t zeros(double) { return vdupq_n_f64(0.0); }
-inline double largest(float32x4_t v) { return static_cast<double>(vmaxnmvq_f32(v)); }
-inline double largest(float64x2_t v) { return vmaxnmvq_f64(v); }
-inline bool any_nan(float32x4_t v) { return std::isnan(vmaxvq_f32(v)); }
-inline bool any_nan(float64x2_t v) { return std::isnan(vmaxvq_f64(v)); }
-template <typename T>
-bool load_measured(const T* __restrict__ in, float* __restrict__ out, uint64_t count, LaneStats& stats) {
-    constexpr uint64_t block = 32 / sizeof(T);
-    auto peak0 = zeros(T{}), peak1 = peak0, peak2 = peak0, peak3 = peak0;
-    auto nan0 = peak0, nan1 = peak0, nan2 = peak0, nan3 = peak0;
+inline void stnp_f64(void* p, float64x2_t a, float64x2_t b) noexcept {
+    __asm__("stnp %q1, %q2, [%0]" : : "r"(p), "w"(a), "w"(b) : "memory");
+}
+inline void ldnp_u8(const void* p, uint8x16_t& a, uint8x16_t& b) noexcept {
+    __asm__("ldnp %q0, %q1, [%2]" : "=w"(a), "=w"(b) : "r"(p), "m"(*static_cast<const uint8_t(*)[32]>(p)));
+}
+inline void ldnp_f32(const void* p, float32x4_t& a, float32x4_t& b) noexcept {
+    __asm__("ldnp %q0, %q1, [%2]" : "=w"(a), "=w"(b) : "r"(p), "m"(*static_cast<const uint8_t(*)[32]>(p)));
+}
+inline void ldnp_f64(const void* p, float64x2_t& a, float64x2_t& b) noexcept {
+    __asm__("ldnp %q0, %q1, [%2]" : "=w"(a), "=w"(b) : "r"(p), "m"(*static_cast<const uint8_t(*)[32]>(p)));
+}
+
+// Streaming 128-byte cache-line copy using stnp (and ldnp for huge inputs)
+// so writing into Metal shared buffers avoids RFO and skips dirtying CPU L2.
+inline void stream_copy_bytes(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, uint64_t bytes,
+                              bool stream_in) noexcept {
     uint64_t i = 0;
-    for (; i + 4 * block <= count; i += 4 * block) {
-        load_block(in + i, out + i, peak0, nan0);
-        load_block(in + i + block, out + i + block, peak1, nan1);
-        load_block(in + i + 2 * block, out + i + 2 * block, peak2, nan2);
-        load_block(in + i + 3 * block, out + i + 3 * block, peak3, nan3);
+    const uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 31u;
+    if (mis && bytes >= 64) {
+        const uint64_t head = 32u - mis;
+        std::memcpy(dst, src, head);
+        i = head;
     }
-    double peak = std::max({largest(peak0), largest(peak1), largest(peak2), largest(peak3)});
-    bool has_nan = any_nan(nan0) || any_nan(nan1) || any_nan(nan2) || any_nan(nan3);
-    for (; i < count; ++i) {
-        const double magnitude = std::fabs(static_cast<double>(in[i]));
-        out[i] = static_cast<float>(in[i]);
-        if (std::isnan(magnitude)) has_nan = true;
-        else if (!(magnitude <= peak)) peak = magnitude;
+    if (stream_in) {
+        for (; i + 128 <= bytes; i += 128) {
+            uint8x16_t v0, v1, v2, v3, v4, v5, v6, v7;
+            ldnp_u8(src + i, v0, v1);
+            ldnp_u8(src + i + 32, v2, v3);
+            ldnp_u8(src + i + 64, v4, v5);
+            ldnp_u8(src + i + 96, v6, v7);
+            stnp_u8(dst + i, v0, v1);
+            stnp_u8(dst + i + 32, v2, v3);
+            stnp_u8(dst + i + 64, v4, v5);
+            stnp_u8(dst + i + 96, v6, v7);
+        }
+    } else {
+        for (; i + 128 <= bytes; i += 128) {
+            const uint8x16x4_t a = vld1q_u8_x4(src + i);
+            const uint8x16x4_t b = vld1q_u8_x4(src + i + 64);
+            stnp_u8(dst + i, a.val[0], a.val[1]);
+            stnp_u8(dst + i + 32, a.val[2], a.val[3]);
+            stnp_u8(dst + i + 64, b.val[0], b.val[1]);
+            stnp_u8(dst + i + 96, b.val[2], b.val[3]);
+        }
     }
-    if (!(peak < INFINITY)) return false;
-    stats = {peak, peak, has_nan, false};
-    return true;
+    if (i < bytes) std::memcpy(dst + i, src + i, bytes - i);
+}
+
+// Fast block-wise copy/narrow + peak scan using vmaxq alone (half the FP ops
+// of tracking vmaxnmq + vmaxq). If a block's vmaxq is finite (< INFINITY, false
+// for both +-Inf and qNaN/sNaN), every element in that 4096-scalar block was
+// finite and vmaxq is its exact peak; otherwise exact scalar scan handles only
+// that block without re-writing output.
+inline void scan_nonfinite_block(const float* in, uint64_t count, double& max_fin, double& max_mag,
+                                 bool& has_nonfinite) noexcept {
+    for (uint64_t i = 0; i < count; ++i) {
+        const double ax = std::fabs(static_cast<double>(in[i]));
+        if (std::isfinite(ax)) {
+            if (ax > max_fin) max_fin = ax;
+            if (ax > max_mag) max_mag = ax;
+        } else {
+            has_nonfinite = true;
+            if (std::isinf(ax)) max_mag = INFINITY;
+        }
+    }
+}
+inline void scan_nonfinite_block(const double* in, uint64_t count, double& max_fin, double& max_mag,
+                                 bool& has_nonfinite) noexcept {
+    for (uint64_t i = 0; i < count; ++i) {
+        const double ax = std::fabs(in[i]);
+        if (std::isfinite(ax)) {
+            if (ax > max_fin) max_fin = ax;
+            if (ax > max_mag) max_mag = ax;
+        } else {
+            has_nonfinite = true;
+            if (std::isinf(ax)) max_mag = INFINITY;
+        }
+    }
+}
+
+void copy_f32_measured(const float* __restrict__ in, float* __restrict__ out, uint64_t count, LaneStats& stats,
+                       bool stream_out, bool stream_in) noexcept {
+    double max_fin = 0.0, max_mag = 0.0;
+    bool has_nonfinite = false;
+    uint64_t pos = 0;
+    if (stream_out) {
+        const uintptr_t mis = reinterpret_cast<uintptr_t>(out) & 31u;
+        if (mis && (mis % 4u) == 0 && count >= 16) {
+            const uint64_t head = (32u - mis) / 4u;
+            for (; pos < head; ++pos) out[pos] = in[pos];
+            scan_nonfinite_block(in, head, max_fin, max_mag, has_nonfinite);
+        }
+    }
+    constexpr uint64_t block = 4096;
+    while (pos + 32 <= count) {
+        const uint64_t end = std::min(count, pos + block);
+        const uint64_t vec_end = pos + ((end - pos) & ~uint64_t{31});
+        float32x4_t m0 = vdupq_n_f32(0.0f), m1 = m0, m2 = m0, m3 = m0;
+        for (uint64_t i = pos; i < vec_end; i += 32) {
+            float32x4_t v0, v1, v2, v3, v4, v5, v6, v7;
+            if (stream_in) {
+                ldnp_f32(in + i, v0, v1);
+                ldnp_f32(in + i + 8, v2, v3);
+                ldnp_f32(in + i + 16, v4, v5);
+                ldnp_f32(in + i + 24, v6, v7);
+            } else {
+                const float32x4x4_t a = vld1q_f32_x4(in + i);
+                const float32x4x4_t b = vld1q_f32_x4(in + i + 16);
+                v0 = a.val[0]; v1 = a.val[1]; v2 = a.val[2]; v3 = a.val[3];
+                v4 = b.val[0]; v5 = b.val[1]; v6 = b.val[2]; v7 = b.val[3];
+            }
+            if (stream_out) {
+                stnp_f32(out + i, v0, v1);
+                stnp_f32(out + i + 8, v2, v3);
+                stnp_f32(out + i + 16, v4, v5);
+                stnp_f32(out + i + 24, v6, v7);
+            } else {
+                const float32x4x4_t o0 = {{v0, v1, v2, v3}};
+                const float32x4x4_t o1 = {{v4, v5, v6, v7}};
+                vst1q_f32_x4(out + i, o0);
+                vst1q_f32_x4(out + i + 16, o1);
+            }
+            m0 = vmaxq_f32(m0, vmaxq_f32(vabsq_f32(v0), vabsq_f32(v4)));
+            m1 = vmaxq_f32(m1, vmaxq_f32(vabsq_f32(v1), vabsq_f32(v5)));
+            m2 = vmaxq_f32(m2, vmaxq_f32(vabsq_f32(v2), vabsq_f32(v6)));
+            m3 = vmaxq_f32(m3, vmaxq_f32(vabsq_f32(v3), vabsq_f32(v7)));
+        }
+        const float peak = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+        if (peak < INFINITY) {
+            const double dp = static_cast<double>(peak);
+            if (dp > max_fin) max_fin = dp;
+            if (dp > max_mag) max_mag = dp;
+        } else {
+            scan_nonfinite_block(in + pos, vec_end - pos, max_fin, max_mag, has_nonfinite);
+        }
+        pos = vec_end;
+    }
+    if (pos < count) {
+        for (uint64_t i = pos; i < count; ++i) out[i] = in[i];
+        scan_nonfinite_block(in + pos, count - pos, max_fin, max_mag, has_nonfinite);
+    }
+    stats = {max_fin, max_mag, has_nonfinite, false};
+}
+
+void narrow_f64_measured(const double* __restrict__ in, float* __restrict__ out, uint64_t count, LaneStats& stats,
+                         bool stream_out, bool stream_in) noexcept {
+    double max_fin = 0.0, max_mag = 0.0;
+    bool has_nonfinite = false;
+    uint64_t pos = 0;
+    if (stream_out) {
+        const uintptr_t mis = reinterpret_cast<uintptr_t>(out) & 31u;
+        if (mis && (mis % 4u) == 0 && count >= 16) {
+            const uint64_t head = (32u - mis) / 4u;
+            for (; pos < head; ++pos) out[pos] = static_cast<float>(in[pos]);
+            scan_nonfinite_block(in, head, max_fin, max_mag, has_nonfinite);
+        }
+    }
+    constexpr uint64_t block = 4096;
+    while (pos + 16 <= count) {
+        const uint64_t end = std::min(count, pos + block);
+        const uint64_t vec_end = pos + ((end - pos) & ~uint64_t{15});
+        float64x2_t m0 = vdupq_n_f64(0.0), m1 = m0, m2 = m0, m3 = m0;
+        for (uint64_t i = pos; i < vec_end; i += 16) {
+            float64x2_t d0, d1, d2, d3, d4, d5, d6, d7;
+            if (stream_in) {
+                ldnp_f64(in + i, d0, d1);
+                ldnp_f64(in + i + 4, d2, d3);
+                ldnp_f64(in + i + 8, d4, d5);
+                ldnp_f64(in + i + 12, d6, d7);
+            } else {
+                const float64x2x4_t a = vld1q_f64_x4(in + i);
+                const float64x2x4_t b = vld1q_f64_x4(in + i + 8);
+                d0 = a.val[0]; d1 = a.val[1]; d2 = a.val[2]; d3 = a.val[3];
+                d4 = b.val[0]; d5 = b.val[1]; d6 = b.val[2]; d7 = b.val[3];
+            }
+            const float32x4_t f0 = vcvt_high_f32_f64(vcvt_f32_f64(d0), d1);
+            const float32x4_t f1 = vcvt_high_f32_f64(vcvt_f32_f64(d2), d3);
+            const float32x4_t f2 = vcvt_high_f32_f64(vcvt_f32_f64(d4), d5);
+            const float32x4_t f3 = vcvt_high_f32_f64(vcvt_f32_f64(d6), d7);
+            if (stream_out) {
+                stnp_f32(out + i, f0, f1);
+                stnp_f32(out + i + 8, f2, f3);
+            } else {
+                const float32x4x4_t o0 = {{f0, f1, f2, f3}};
+                vst1q_f32_x4(out + i, o0);
+            }
+            m0 = vmaxq_f64(m0, vmaxq_f64(vabsq_f64(d0), vabsq_f64(d4)));
+            m1 = vmaxq_f64(m1, vmaxq_f64(vabsq_f64(d1), vabsq_f64(d5)));
+            m2 = vmaxq_f64(m2, vmaxq_f64(vabsq_f64(d2), vabsq_f64(d6)));
+            m3 = vmaxq_f64(m3, vmaxq_f64(vabsq_f64(d3), vabsq_f64(d7)));
+        }
+        const double peak = vmaxvq_f64(vmaxq_f64(vmaxq_f64(m0, m1), vmaxq_f64(m2, m3)));
+        if (peak < INFINITY) {
+            if (peak > max_fin) max_fin = peak;
+            if (peak > max_mag) max_mag = peak;
+        } else {
+            scan_nonfinite_block(in + pos, vec_end - pos, max_fin, max_mag, has_nonfinite);
+        }
+        pos = vec_end;
+    }
+    if (pos < count) {
+        for (uint64_t i = pos; i < count; ++i) out[i] = static_cast<float>(in[i]);
+        scan_nonfinite_block(in + pos, count - pos, max_fin, max_mag, has_nonfinite);
+    }
+    stats = {max_fin, max_mag, has_nonfinite, false};
+}
+
+void narrow_f64_plain(const double* __restrict__ in, float* __restrict__ out, uint64_t count, bool stream_out,
+                      bool stream_in) noexcept {
+    uint64_t i = 0;
+    if (stream_out) {
+        const uintptr_t mis = reinterpret_cast<uintptr_t>(out) & 31u;
+        if (mis && (mis % 4u) == 0 && count >= 16) {
+            const uint64_t head = (32u - mis) / 4u;
+            for (; i < head; ++i) out[i] = static_cast<float>(in[i]);
+        }
+    }
+    for (; i + 16 <= count; i += 16) {
+        float64x2_t d0, d1, d2, d3, d4, d5, d6, d7;
+        if (stream_in) {
+            ldnp_f64(in + i, d0, d1);
+            ldnp_f64(in + i + 4, d2, d3);
+            ldnp_f64(in + i + 8, d4, d5);
+            ldnp_f64(in + i + 12, d6, d7);
+        } else {
+            const float64x2x4_t a = vld1q_f64_x4(in + i);
+            const float64x2x4_t b = vld1q_f64_x4(in + i + 8);
+            d0 = a.val[0]; d1 = a.val[1]; d2 = a.val[2]; d3 = a.val[3];
+            d4 = b.val[0]; d5 = b.val[1]; d6 = b.val[2]; d7 = b.val[3];
+        }
+        const float32x4_t f0 = vcvt_high_f32_f64(vcvt_f32_f64(d0), d1);
+        const float32x4_t f1 = vcvt_high_f32_f64(vcvt_f32_f64(d2), d3);
+        const float32x4_t f2 = vcvt_high_f32_f64(vcvt_f32_f64(d4), d5);
+        const float32x4_t f3 = vcvt_high_f32_f64(vcvt_f32_f64(d6), d7);
+        if (stream_out) {
+            stnp_f32(out + i, f0, f1);
+            stnp_f32(out + i + 8, f2, f3);
+        } else {
+            const float32x4x4_t o0 = {{f0, f1, f2, f3}};
+            vst1q_f32_x4(out + i, o0);
+        }
+    }
+    for (; i < count; ++i) out[i] = static_cast<float>(in[i]);
+}
+
+void widen_f32_plain(const float* __restrict__ in, double* __restrict__ out, uint64_t count, bool stream_out,
+                     bool stream_in) noexcept {
+    uint64_t i = 0;
+    if (stream_out) {
+        const uintptr_t mis = reinterpret_cast<uintptr_t>(out) & 31u;
+        if (mis && (mis % 8u) == 0 && count >= 8) {
+            const uint64_t head = (32u - mis) / 8u;
+            for (; i < head; ++i) out[i] = static_cast<double>(in[i]);
+        }
+    }
+    for (; i + 16 <= count; i += 16) {
+        float32x4_t f0, f1, f2, f3;
+        if (stream_in) {
+            ldnp_f32(in + i, f0, f1);
+            ldnp_f32(in + i + 8, f2, f3);
+        } else {
+            const float32x4x4_t v = vld1q_f32_x4(in + i);
+            f0 = v.val[0]; f1 = v.val[1]; f2 = v.val[2]; f3 = v.val[3];
+        }
+        const float64x2_t d0 = vcvt_f64_f32(vget_low_f32(f0));
+        const float64x2_t d1 = vcvt_high_f64_f32(f0);
+        const float64x2_t d2 = vcvt_f64_f32(vget_low_f32(f1));
+        const float64x2_t d3 = vcvt_high_f64_f32(f1);
+        const float64x2_t d4 = vcvt_f64_f32(vget_low_f32(f2));
+        const float64x2_t d5 = vcvt_high_f64_f32(f2);
+        const float64x2_t d6 = vcvt_f64_f32(vget_low_f32(f3));
+        const float64x2_t d7 = vcvt_high_f64_f32(f3);
+        if (stream_out) {
+            stnp_f64(out + i, d0, d1);
+            stnp_f64(out + i + 4, d2, d3);
+            stnp_f64(out + i + 8, d4, d5);
+            stnp_f64(out + i + 12, d6, d7);
+        } else {
+            const float64x2x4_t o0 = {{d0, d1, d2, d3}};
+            const float64x2x4_t o1 = {{d4, d5, d6, d7}};
+            vst1q_f64_x4(out + i, o0);
+            vst1q_f64_x4(out + i + 8, o1);
+        }
+    }
+    for (; i < count; ++i) out[i] = static_cast<double>(in[i]);
 }
 #endif
 
@@ -157,36 +542,56 @@ bool narrow_integers(const Wide* __restrict__ in, Narrow* __restrict__ out, uint
     return lost == 0;
 }
 
+void convert_int_or_bool_to_float32_slice(const void* src, uint32_t src_dtype, float* __restrict__ out,
+                                          uint64_t begin, uint64_t count, ConvertReport* report, LaneStats& st) {
+    switch (src_dtype) {
+    case SM_BOOL: {
+        const uint8_t* __restrict__ in = static_cast<const uint8_t*>(src) + begin;
+        uint64_t i = 0;
+        uint8_t any = 0;
+#if defined(__ARM_NEON)
+        const uint8x16_t ones = vdupq_n_u8(1);
+        uint8x16_t vany = vdupq_n_u8(0);
+        for (; i + 16 <= count; i += 16) {
+            const uint8x16_t raw = vld1q_u8(in + i);
+            const uint8x16_t b = vandq_u8(vtstq_u8(raw, raw), ones);
+            vany = vorrq_u8(vany, b);
+            const uint16x8_t lo16 = vmovl_u8(vget_low_u8(b));
+            const uint16x8_t hi16 = vmovl_u8(vget_high_u8(b));
+            vst1q_f32(out + i, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))));
+            vst1q_f32(out + i + 4, vcvtq_f32_u32(vmovl_high_u16(lo16)));
+            vst1q_f32(out + i + 8, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))));
+            vst1q_f32(out + i + 12, vcvtq_f32_u32(vmovl_high_u16(hi16)));
+        }
+        any = vmaxvq_u8(vany);
+#endif
+        for (; i < count; ++i) {
+            const uint8_t v = in[i] ? uint8_t{1} : uint8_t{0};
+            any |= v;
+            out[i] = static_cast<float>(v);
+        }
+        st.max_finite = any ? 1.0 : 0.0;
+        st.max_magnitude = st.max_finite;
+        break;
+    }
+    case SM_INT8: int_to_float32_lane(static_cast<const int8_t*>(src) + begin, out, count, report, st); break;
+    case SM_INT16: int_to_float32_lane(static_cast<const int16_t*>(src) + begin, out, count, report, st); break;
+    case SM_INT32: int_to_float32_lane(static_cast<const int32_t*>(src) + begin, out, count, report, st); break;
+    case SM_INT64: int_to_float32_lane(static_cast<const int64_t*>(src) + begin, out, count, report, st); break;
+    case SM_UINT8: int_to_float32_lane(static_cast<const uint8_t*>(src) + begin, out, count, report, st); break;
+    case SM_UINT16: int_to_float32_lane(static_cast<const uint16_t*>(src) + begin, out, count, report, st); break;
+    case SM_UINT32: int_to_float32_lane(static_cast<const uint32_t*>(src) + begin, out, count, report, st); break;
+    case SM_UINT64: int_to_float32_lane(static_cast<const uint64_t*>(src) + begin, out, count, report, st); break;
+    default: break;
+    }
+}
+
 void convert_int_or_bool_to_float32(const void* src, uint32_t src_dtype, float* dst, uint64_t elements,
                                     ConvertReport* report) {
     LaneStats lane_stats[parallel::max_lanes] = {};
-    parallel::parallel_for(elements, min_scalars_per_lane, [&](unsigned lane, uint64_t begin, uint64_t end) {
-        const uint64_t count = end - begin;
-        float* __restrict__ out = dst + begin;
-        LaneStats& st = lane_stats[lane];
-        switch (src_dtype) {
-        case SM_BOOL: {
-            const uint8_t* __restrict__ in = static_cast<const uint8_t*>(src) + begin;
-            uint8_t any = 0;
-            for (uint64_t i = 0; i < count; ++i) {
-                const uint8_t v = in[i] ? uint8_t{1} : uint8_t{0};
-                any |= v;
-                out[i] = static_cast<float>(v);
-            }
-            st.max_finite = any ? 1.0 : 0.0;
-            st.max_magnitude = st.max_finite;
-            break;
-        }
-        case SM_INT8: int_to_float32_lane(static_cast<const int8_t*>(src) + begin, out, count, report, st); break;
-        case SM_INT16: int_to_float32_lane(static_cast<const int16_t*>(src) + begin, out, count, report, st); break;
-        case SM_INT32: int_to_float32_lane(static_cast<const int32_t*>(src) + begin, out, count, report, st); break;
-        case SM_INT64: int_to_float32_lane(static_cast<const int64_t*>(src) + begin, out, count, report, st); break;
-        case SM_UINT8: int_to_float32_lane(static_cast<const uint8_t*>(src) + begin, out, count, report, st); break;
-        case SM_UINT16: int_to_float32_lane(static_cast<const uint16_t*>(src) + begin, out, count, report, st); break;
-        case SM_UINT32: int_to_float32_lane(static_cast<const uint32_t*>(src) + begin, out, count, report, st); break;
-        case SM_UINT64: int_to_float32_lane(static_cast<const uint64_t*>(src) + begin, out, count, report, st); break;
-        default: break;
-        }
+    const uint64_t grain = grain_for(std::max<uint64_t>(dtype_size(src_dtype), sizeof(float)));
+    parallel::parallel_for(elements, grain, [&](unsigned lane, uint64_t begin, uint64_t end) {
+        convert_int_or_bool_to_float32_slice(src, src_dtype, dst + begin, begin, end - begin, report, lane_stats[lane]);
     });
     if (report) {
         for (unsigned lane = 0; lane < parallel::max_lanes; ++lane) {
@@ -482,18 +887,132 @@ void check_options(const sm_route_options* options) {
 }
 
 BufferPtr allocate(sm_context* context, uint64_t bytes) {
-    auto reservation = reserve(context, padded_capacity(bytes, context));
-    return allocate_reserved(context, reservation, bytes, Fill::unfilled);
+    return allocate_owned(context, bytes, Fill::unfilled);
 }
+
+namespace {
+// Single-lane conversion used directly by load_banded (avoiding nested
+// parallel_for) while preserving full streaming-store hints for large arrays.
+void convert_slice_single(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype, uint64_t count,
+                          ConvertReport* report, bool stream_out, bool stream_in) {
+    if (report) *report = ConvertReport{};
+    if (!count) return;
+    const uint64_t src_width = dtype_size(src_dtype);
+    if (src_dtype == dst_dtype) {
+        if (report && (src_dtype == SM_FLOAT32 || src_dtype == SM_COMPLEX64)) {
+            const uint64_t scalars = count * scalars_per_element(src_dtype);
+            LaneStats st{};
+#if defined(__ARM_NEON)
+            copy_f32_measured(static_cast<const float*>(src), static_cast<float*>(dst), scalars, st, stream_out,
+                              stream_in);
+#else
+            const float* in = static_cast<const float*>(src);
+            float* out = static_cast<float*>(dst);
+            for (uint64_t i = 0; i < scalars; ++i) {
+                const float x = in[i];
+                out[i] = x;
+                const double ax = std::fabs(static_cast<double>(x));
+                if (std::isfinite(ax)) {
+                    if (ax > st.max_finite) st.max_finite = ax;
+                    if (ax > st.max_magnitude) st.max_magnitude = ax;
+                } else {
+                    st.has_nonfinite = true;
+                    if (std::isinf(ax)) st.max_magnitude = INFINITY;
+                }
+            }
+#endif
+            report->max_finite = st.max_finite;
+            report->max_magnitude = st.max_magnitude;
+            report->has_nonfinite = st.has_nonfinite;
+            return;
+        }
+        const uint64_t bytes = count * src_width;
+#if defined(__ARM_NEON)
+        if (stream_out) {
+            stream_copy_bytes(static_cast<const uint8_t*>(src), static_cast<uint8_t*>(dst), bytes, stream_in);
+            return;
+        }
+#else
+        (void)stream_out;
+        (void)stream_in;
+#endif
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+    if (is_int_or_bool(src_dtype) && dst_dtype == SM_FLOAT32) {
+        LaneStats st{};
+        convert_int_or_bool_to_float32_slice(src, src_dtype, static_cast<float*>(dst), 0, count, report, st);
+        if (report) {
+            report->max_finite = st.max_finite;
+            report->max_magnitude = st.max_magnitude;
+            report->inexact_int = st.inexact_int;
+        }
+        return;
+    }
+    const bool from_double = is_double(src_dtype), to_double = is_double(dst_dtype);
+    if ((src_dtype == SM_FLOAT64 && dst_dtype == SM_FLOAT32) ||
+        (is_complex(src_dtype) && from_double && !to_double)) {
+        const uint64_t scalars = count * scalars_per_element(src_dtype);
+        const double* in = static_cast<const double*>(src);
+        float* out = static_cast<float*>(dst);
+        if (report) {
+            LaneStats st{};
+#if defined(__ARM_NEON)
+            narrow_f64_measured(in, out, scalars, st, stream_out, stream_in);
+#else
+            for (uint64_t i = 0; i < scalars; ++i) {
+                const double x = in[i];
+                out[i] = static_cast<float>(x);
+                const double ax = std::fabs(x);
+                if (std::isfinite(ax)) {
+                    if (ax > st.max_finite) st.max_finite = ax;
+                    if (ax > st.max_magnitude) st.max_magnitude = ax;
+                } else {
+                    st.has_nonfinite = true;
+                    if (std::isinf(ax)) st.max_magnitude = INFINITY;
+                }
+            }
+#endif
+            report->max_finite = st.max_finite;
+            report->max_magnitude = st.max_magnitude;
+            report->has_nonfinite = st.has_nonfinite;
+            report->overflowed = st.max_finite >= float32_overflow_threshold;
+            return;
+        }
+#if defined(__ARM_NEON)
+        narrow_f64_plain(in, out, scalars, stream_out, stream_in);
+#else
+        for (uint64_t i = 0; i < scalars; ++i) out[i] = static_cast<float>(in[i]);
+#endif
+        return;
+    }
+    if ((src_dtype == SM_INT64 && dst_dtype == SM_INT32) || (src_dtype == SM_UINT64 && dst_dtype == SM_UINT32)) {
+        const bool fits = src_dtype == SM_INT64
+            ? narrow_integers(static_cast<const int64_t*>(src), static_cast<int32_t*>(dst), count)
+            : narrow_integers(static_cast<const uint64_t*>(src), static_cast<uint32_t*>(dst), count);
+        if (report) report->inexact_int = !fits;
+        return;
+    }
+    convert(src, src_dtype, dst, dst_dtype, count, report);
+}
+} // namespace
 
 void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype, uint64_t elements,
              ConvertReport* report) {
     if (is_complex(src_dtype) != is_complex(dst_dtype))
         throw Error(SM_EINVAL, "real and complex arrays do not convert into each other");
     const uint64_t src_width = dtype_size(src_dtype);
-    (void)dtype_size(dst_dtype);
+    const uint64_t dst_width = dtype_size(dst_dtype);
     if (report) *report = ConvertReport{};
     if (!elements) return;
+
+    const uint64_t total_in_bytes = elements * src_width;
+    const uint64_t total_out_bytes = elements * dst_width;
+    const bool stream_out = total_out_bytes >= stream_store_threshold;
+    const bool stream_in = total_in_bytes >= stream_load_threshold;
+    (void)stream_out;
+    (void)stream_in;
+    const uint64_t max_width = std::max(src_width, dst_width);
 
     if (src_dtype == dst_dtype) {
         if (report && (src_dtype == SM_FLOAT32 || src_dtype == SM_COMPLEX64)) {
@@ -501,68 +1020,17 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
             if (sm_checked_mul(elements, scalars_per_element(src_dtype), &scalars) != SM_OK)
                 throw Error(SM_EOVERFLOW, "array scalar count overflows");
             LaneStats lane_stats[parallel::max_lanes] = {};
-            parallel::parallel_for(scalars, min_scalars_per_lane, [&](unsigned lane, uint64_t begin, uint64_t end) {
+            const uint64_t grain = grain_for(sizeof(float));
+            parallel::parallel_for(scalars, grain, [&](unsigned lane, uint64_t begin, uint64_t end) {
                 const uint64_t count = end - begin;
                 const float* __restrict__ in = static_cast<const float*>(src) + begin;
                 float* __restrict__ out = static_cast<float*>(dst) + begin;
 #if defined(__ARM_NEON)
-                if (load_measured(in, out, count, lane_stats[lane])) return;
-#endif
-                uint64_t i = 0;
-                double lane_max_fin = 0.0;
-                double lane_max_mag = 0.0;
+                copy_f32_measured(in, out, count, lane_stats[lane], stream_out, stream_in);
+#else
+                double lane_max_fin = 0.0, lane_max_mag = 0.0;
                 bool lane_nonfinite = false;
-#if defined(__ARM_NEON)
-                const uint32x4_t inf_bits = vdupq_n_u32(0x7f800000u);
-                uint32x4_t all_fin0 = vdupq_n_u32(~uint32_t{0});
-                uint32x4_t all_fin1 = vdupq_n_u32(~uint32_t{0});
-                float32x4_t max_fin0 = vdupq_n_f32(0.0f);
-                float32x4_t max_fin1 = vdupq_n_f32(0.0f);
-                float32x4_t max_mag0 = vdupq_n_f32(0.0f);
-                float32x4_t max_mag1 = vdupq_n_f32(0.0f);
-                for (; i + 16 <= count; i += 16) {
-                    const float32x4_t v0 = vld1q_f32(in + i);
-                    const float32x4_t v1 = vld1q_f32(in + i + 4);
-                    const float32x4_t v2 = vld1q_f32(in + i + 8);
-                    const float32x4_t v3 = vld1q_f32(in + i + 12);
-                    vst1q_f32(out + i, v0);
-                    vst1q_f32(out + i + 4, v1);
-                    vst1q_f32(out + i + 8, v2);
-                    vst1q_f32(out + i + 12, v3);
-
-                    const uint32x4_t u0 = vreinterpretq_u32_f32(vabsq_f32(v0));
-                    const uint32x4_t u1 = vreinterpretq_u32_f32(vabsq_f32(v1));
-                    const uint32x4_t u2 = vreinterpretq_u32_f32(vabsq_f32(v2));
-                    const uint32x4_t u3 = vreinterpretq_u32_f32(vabsq_f32(v3));
-
-                    const uint32x4_t fm0 = vcltq_u32(u0, inf_bits);
-                    const uint32x4_t fm1 = vcltq_u32(u1, inf_bits);
-                    const uint32x4_t fm2 = vcltq_u32(u2, inf_bits);
-                    const uint32x4_t fm3 = vcltq_u32(u3, inf_bits);
-
-                    all_fin0 = vandq_u32(all_fin0, vandq_u32(fm0, fm1));
-                    all_fin1 = vandq_u32(all_fin1, vandq_u32(fm2, fm3));
-
-                    max_fin0 = vmaxnmq_f32(max_fin0, vreinterpretq_f32_u32(vandq_u32(u0, fm0)));
-                    max_fin1 = vmaxnmq_f32(max_fin1, vreinterpretq_f32_u32(vandq_u32(u1, fm1)));
-                    max_fin0 = vmaxnmq_f32(max_fin0, vreinterpretq_f32_u32(vandq_u32(u2, fm2)));
-                    max_fin1 = vmaxnmq_f32(max_fin1, vreinterpretq_f32_u32(vandq_u32(u3, fm3)));
-
-                    const uint32x4_t mm0 = vcleq_u32(u0, inf_bits);
-                    const uint32x4_t mm1 = vcleq_u32(u1, inf_bits);
-                    const uint32x4_t mm2 = vcleq_u32(u2, inf_bits);
-                    const uint32x4_t mm3 = vcleq_u32(u3, inf_bits);
-
-                    max_mag0 = vmaxnmq_f32(max_mag0, vreinterpretq_f32_u32(vandq_u32(u0, mm0)));
-                    max_mag1 = vmaxnmq_f32(max_mag1, vreinterpretq_f32_u32(vandq_u32(u1, mm1)));
-                    max_mag0 = vmaxnmq_f32(max_mag0, vreinterpretq_f32_u32(vandq_u32(u2, mm2)));
-                    max_mag1 = vmaxnmq_f32(max_mag1, vreinterpretq_f32_u32(vandq_u32(u3, mm3)));
-                }
-                lane_max_fin = static_cast<double>(vmaxnmvq_f32(vmaxnmq_f32(max_fin0, max_fin1)));
-                lane_max_mag = static_cast<double>(vmaxnmvq_f32(vmaxnmq_f32(max_mag0, max_mag1)));
-                lane_nonfinite = vminvq_u32(vandq_u32(all_fin0, all_fin1)) != ~uint32_t{0};
-#endif
-                for (; i < count; ++i) {
+                for (uint64_t i = 0; i < count; ++i) {
                     const float x = in[i];
                     out[i] = x;
                     const double ax = std::fabs(static_cast<double>(x));
@@ -575,6 +1043,7 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
                     }
                 }
                 lane_stats[lane] = {lane_max_fin, lane_max_mag, lane_nonfinite, false};
+#endif
             });
             for (unsigned lane = 0; lane < parallel::max_lanes; ++lane) {
                 if (lane_stats[lane].max_finite > report->max_finite) report->max_finite = lane_stats[lane].max_finite;
@@ -584,10 +1053,18 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
             }
             return;
         }
-        parallel::parallel_for(elements, min_scalars_per_lane, [&](unsigned, uint64_t begin, uint64_t end) {
-            const uint64_t count = end - begin;
-            std::memcpy(static_cast<uint8_t*>(dst) + begin * src_width,
-                        static_cast<const uint8_t*>(src) + begin * src_width, count * src_width);
+        const uint64_t grain = grain_for(src_width);
+        parallel::parallel_for(elements, grain, [&](unsigned, uint64_t begin, uint64_t end) {
+            const uint64_t bytes = (end - begin) * src_width;
+            const auto* in = static_cast<const uint8_t*>(src) + begin * src_width;
+            auto* out = static_cast<uint8_t*>(dst) + begin * src_width;
+#if defined(__ARM_NEON)
+            if (stream_out) {
+                stream_copy_bytes(in, out, bytes, stream_in);
+                return;
+            }
+#endif
+            std::memcpy(out, in, bytes);
         });
         return;
     }
@@ -601,79 +1078,19 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
     if ((src_dtype == SM_FLOAT64 && dst_dtype == SM_FLOAT32) ||
         (is_complex(src_dtype) && from_double && !to_double)) {
         const uint64_t scalars = elements * scalars_per_element(src_dtype);
+        const uint64_t grain = grain_for(sizeof(double));
         if (report) {
             LaneStats lane_stats[parallel::max_lanes] = {};
-            parallel::parallel_for(scalars, min_scalars_per_lane, [&](unsigned lane, uint64_t begin, uint64_t end) {
+            parallel::parallel_for(scalars, grain, [&](unsigned lane, uint64_t begin, uint64_t end) {
                 const uint64_t count = end - begin;
                 const double* __restrict__ in = static_cast<const double*>(src) + begin;
                 float* __restrict__ out = static_cast<float*>(dst) + begin;
 #if defined(__ARM_NEON)
-                if (load_measured(in, out, count, lane_stats[lane])) return;
-#endif
-                uint64_t i = 0;
-                double lane_max_fin = 0.0;
-                double lane_max_mag = 0.0;
+                narrow_f64_measured(in, out, count, lane_stats[lane], stream_out, stream_in);
+#else
+                double lane_max_fin = 0.0, lane_max_mag = 0.0;
                 bool lane_nonfinite = false;
-#if defined(__ARM_NEON)
-                const uint64x2_t inf_bits = vdupq_n_u64(0x7ff0000000000000ULL);
-                uint64x2_t all_fin0 = vdupq_n_u64(~uint64_t{0});
-                uint64x2_t all_fin1 = vdupq_n_u64(~uint64_t{0});
-                float64x2_t max_fin0 = vdupq_n_f64(0.0);
-                float64x2_t max_fin1 = vdupq_n_f64(0.0);
-                float64x2_t max_mag0 = vdupq_n_f64(0.0);
-                float64x2_t max_mag1 = vdupq_n_f64(0.0);
-                for (; i + 8 <= count; i += 8) {
-                    const float64x2_t v0 = vld1q_f64(in + i);
-                    const float64x2_t v1 = vld1q_f64(in + i + 2);
-                    const float64x2_t v2 = vld1q_f64(in + i + 4);
-                    const float64x2_t v3 = vld1q_f64(in + i + 6);
-
-                    const float32x4_t f01 = vcvt_high_f32_f64(vcvt_f32_f64(v0), v1);
-                    const float32x4_t f23 = vcvt_high_f32_f64(vcvt_f32_f64(v2), v3);
-                    vst1q_f32(out + i, f01);
-                    vst1q_f32(out + i + 4, f23);
-
-                    const float64x2_t av0 = vabsq_f64(v0);
-                    const float64x2_t av1 = vabsq_f64(v1);
-                    const float64x2_t av2 = vabsq_f64(v2);
-                    const float64x2_t av3 = vabsq_f64(v3);
-
-                    const uint64x2_t u0 = vreinterpretq_u64_f64(av0);
-                    const uint64x2_t u1 = vreinterpretq_u64_f64(av1);
-                    const uint64x2_t u2 = vreinterpretq_u64_f64(av2);
-                    const uint64x2_t u3 = vreinterpretq_u64_f64(av3);
-
-                    const uint64x2_t fm0 = vcltq_u64(u0, inf_bits);
-                    const uint64x2_t fm1 = vcltq_u64(u1, inf_bits);
-                    const uint64x2_t fm2 = vcltq_u64(u2, inf_bits);
-                    const uint64x2_t fm3 = vcltq_u64(u3, inf_bits);
-
-                    all_fin0 = vandq_u64(all_fin0, vandq_u64(fm0, fm1));
-                    all_fin1 = vandq_u64(all_fin1, vandq_u64(fm2, fm3));
-
-                    max_fin0 = vmaxnmq_f64(max_fin0, vreinterpretq_f64_u64(vandq_u64(u0, fm0)));
-                    max_fin1 = vmaxnmq_f64(max_fin1, vreinterpretq_f64_u64(vandq_u64(u1, fm1)));
-                    max_fin0 = vmaxnmq_f64(max_fin0, vreinterpretq_f64_u64(vandq_u64(u2, fm2)));
-                    max_fin1 = vmaxnmq_f64(max_fin1, vreinterpretq_f64_u64(vandq_u64(u3, fm3)));
-
-                    const uint64x2_t mm0 = vcleq_u64(u0, inf_bits);
-                    const uint64x2_t mm1 = vcleq_u64(u1, inf_bits);
-                    const uint64x2_t mm2 = vcleq_u64(u2, inf_bits);
-                    const uint64x2_t mm3 = vcleq_u64(u3, inf_bits);
-
-                    max_mag0 = vmaxnmq_f64(max_mag0, vreinterpretq_f64_u64(vandq_u64(u0, mm0)));
-                    max_mag1 = vmaxnmq_f64(max_mag1, vreinterpretq_f64_u64(vandq_u64(u1, mm1)));
-                    max_mag0 = vmaxnmq_f64(max_mag0, vreinterpretq_f64_u64(vandq_u64(u2, mm2)));
-                    max_mag1 = vmaxnmq_f64(max_mag1, vreinterpretq_f64_u64(vandq_u64(u3, mm3)));
-                }
-                const float64x2_t max_fin_v = vmaxnmq_f64(max_fin0, max_fin1);
-                const float64x2_t max_mag_v = vmaxnmq_f64(max_mag0, max_mag1);
-                const uint64x2_t all_fin_v = vandq_u64(all_fin0, all_fin1);
-                lane_max_fin = std::max(vgetq_lane_f64(max_fin_v, 0), vgetq_lane_f64(max_fin_v, 1));
-                lane_max_mag = std::max(vgetq_lane_f64(max_mag_v, 0), vgetq_lane_f64(max_mag_v, 1));
-                lane_nonfinite = (vgetq_lane_u64(all_fin_v, 0) & vgetq_lane_u64(all_fin_v, 1)) != ~uint64_t{0};
-#endif
-                for (; i < count; ++i) {
+                for (uint64_t i = 0; i < count; ++i) {
                     const double x = in[i];
                     out[i] = static_cast<float>(x);
                     const double ax = std::fabs(x);
@@ -686,6 +1103,7 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
                     }
                 }
                 lane_stats[lane] = {lane_max_fin, lane_max_mag, lane_nonfinite, false};
+#endif
             });
             for (unsigned lane = 0; lane < parallel::max_lanes; ++lane) {
                 if (lane_stats[lane].max_finite > report->max_finite) report->max_finite = lane_stats[lane].max_finite;
@@ -696,11 +1114,15 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
             report->overflowed = report->max_finite >= float32_overflow_threshold;
             return;
         }
-        parallel::parallel_for(scalars, min_scalars_per_lane, [&](unsigned, uint64_t begin, uint64_t end) {
+        parallel::parallel_for(scalars, grain, [&](unsigned, uint64_t begin, uint64_t end) {
             const uint64_t count = end - begin;
             const double* __restrict__ in = static_cast<const double*>(src) + begin;
             float* __restrict__ out = static_cast<float*>(dst) + begin;
+#if defined(__ARM_NEON)
+            narrow_f64_plain(in, out, count, stream_out, stream_in);
+#else
             for (uint64_t i = 0; i < count; ++i) out[i] = static_cast<float>(in[i]);
+#endif
         });
         return;
     }
@@ -708,24 +1130,30 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
     if ((src_dtype == SM_FLOAT32 && dst_dtype == SM_FLOAT64) ||
         (is_complex(src_dtype) && !from_double && to_double)) {
         const uint64_t scalars = elements * scalars_per_element(src_dtype);
-        parallel::parallel_for(scalars, min_scalars_per_lane, [&](unsigned, uint64_t begin, uint64_t end) {
+        const uint64_t grain = grain_for(sizeof(double));
+        parallel::parallel_for(scalars, grain, [&](unsigned, uint64_t begin, uint64_t end) {
             const uint64_t count = end - begin;
             const float* __restrict__ in = static_cast<const float*>(src) + begin;
             double* __restrict__ out = static_cast<double*>(dst) + begin;
+#if defined(__ARM_NEON)
+            widen_f32_plain(in, out, count, stream_out, stream_in);
+#else
             for (uint64_t i = 0; i < count; ++i) out[i] = static_cast<double>(in[i]);
+#endif
         });
         return;
     }
 
+    const uint64_t grain = grain_for(max_width);
     if (is_int_or_bool(src_dtype) && dst_dtype == SM_FLOAT64) {
-        parallel::parallel_for(elements, min_scalars_per_lane, [&](unsigned, uint64_t begin, uint64_t end) {
+        parallel::parallel_for(elements, grain, [&](unsigned, uint64_t begin, uint64_t end) {
             int_or_bool_to_float64_slice(src, src_dtype, static_cast<double*>(dst) + begin, begin, end - begin);
         });
         return;
     }
 
     if (is_float(src_dtype) && is_int_or_bool(dst_dtype)) {
-        parallel::parallel_for(elements, min_scalars_per_lane, [&](unsigned, uint64_t begin, uint64_t end) {
+        parallel::parallel_for(elements, grain, [&](unsigned, uint64_t begin, uint64_t end) {
             if (src_dtype == SM_FLOAT32) {
                 float_to_int_or_bool_slice(static_cast<const float*>(src), dst, dst_dtype, begin, end - begin);
             } else {
@@ -737,7 +1165,7 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
 
     if ((src_dtype == SM_INT64 && dst_dtype == SM_INT32) || (src_dtype == SM_UINT64 && dst_dtype == SM_UINT32)) {
         std::atomic<bool> lost{false};
-        parallel::parallel_for(elements, min_scalars_per_lane, [&](unsigned, uint64_t begin, uint64_t end) {
+        parallel::parallel_for(elements, grain, [&](unsigned, uint64_t begin, uint64_t end) {
             const bool fits = src_dtype == SM_INT64
                 ? narrow_integers(static_cast<const int64_t*>(src) + begin, static_cast<int32_t*>(dst) + begin, end - begin)
                 : narrow_integers(static_cast<const uint64_t*>(src) + begin, static_cast<uint32_t*>(dst) + begin, end - begin);
@@ -748,7 +1176,7 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
     }
 
     // Remaining pair: int/bool -> int/bool via 64-bit integer chunks (exact for int64/uint64).
-    parallel::parallel_for(elements, min_scalars_per_lane, [&](unsigned, uint64_t begin, uint64_t end) {
+    parallel::parallel_for(elements, grain, [&](unsigned, uint64_t begin, uint64_t end) {
         constexpr uint64_t chunk_elems = 1024;
         uint64_t tmp[chunk_elems];
         for (uint64_t pos = begin; pos < end; pos += chunk_elems) {
@@ -761,23 +1189,106 @@ void convert(const void* src, uint32_t src_dtype, void* dst, uint32_t dst_dtype,
 
 void ndimage_cast_from_float(const float* src, uint32_t dst_dtype, void* dst, uint64_t elements, bool dense_safe) {
     if (!elements) return;
+    const uint64_t dst_width = dtype_size(dst_dtype);
+    const bool stream_out = elements * dst_width >= stream_store_threshold;
+    const bool stream_in = elements * sizeof(float) >= stream_load_threshold;
+    (void)stream_out;
+    (void)stream_in;
+    const uint64_t grain = grain_for(std::max<uint64_t>(sizeof(float), dst_width));
     if (dst_dtype == SM_FLOAT32) {
-        parallel::parallel_for(elements, min_scalars_per_lane, [&](unsigned, uint64_t begin, uint64_t end) {
-            std::memcpy(static_cast<float*>(dst) + begin, src + begin, (end - begin) * sizeof(float));
+        parallel::parallel_for(elements, grain, [&](unsigned, uint64_t begin, uint64_t end) {
+            const uint64_t bytes = (end - begin) * sizeof(float);
+#if defined(__ARM_NEON)
+            if (stream_out) {
+                stream_copy_bytes(reinterpret_cast<const uint8_t*>(src + begin),
+                                  reinterpret_cast<uint8_t*>(static_cast<float*>(dst) + begin), bytes, stream_in);
+                return;
+            }
+#endif
+            std::memcpy(static_cast<float*>(dst) + begin, src + begin, bytes);
         });
         return;
     }
-    parallel::parallel_for(elements, min_scalars_per_lane, [&](unsigned, uint64_t begin, uint64_t end) {
+    if (dst_dtype == SM_FLOAT64) {
+        parallel::parallel_for(elements, grain, [&](unsigned, uint64_t begin, uint64_t end) {
+#if defined(__ARM_NEON)
+            widen_f32_plain(src + begin, static_cast<double*>(dst) + begin, end - begin, stream_out, stream_in);
+#else
+            const uint64_t count = end - begin;
+            const float* __restrict__ in = src + begin;
+            double* __restrict__ out = static_cast<double*>(dst) + begin;
+            for (uint64_t i = 0; i < count; ++i) out[i] = static_cast<double>(in[i]);
+#endif
+        });
+        return;
+    }
+    parallel::parallel_for(elements, grain, [&](unsigned, uint64_t begin, uint64_t end) {
         const uint64_t count = end - begin;
         const float* __restrict__ in = src + begin;
         auto run = [&](auto* out) {
             using DstT = std::remove_pointer_t<decltype(out)>;
-            for (uint64_t i = 0; i < count; ++i) {
+            uint64_t i = 0;
+#if defined(__ARM_NEON)
+            if constexpr (sizeof(DstT) == 1) {
+                const int32x4_t floor_v = vdupq_n_s32(-INT32_MAX);
+                const bool clamp_neg = dense_safe && std::is_unsigned_v<DstT>;
+                for (; i + 16 <= count; i += 16) {
+                    int32x4_t a = vcvtq_s32_f32(vld1q_f32(in + i));
+                    int32x4_t b = vcvtq_s32_f32(vld1q_f32(in + i + 4));
+                    int32x4_t c = vcvtq_s32_f32(vld1q_f32(in + i + 8));
+                    int32x4_t d = vcvtq_s32_f32(vld1q_f32(in + i + 12));
+                    if (clamp_neg) {
+                        a = vmaxq_s32(a, floor_v);
+                        b = vmaxq_s32(b, floor_v);
+                        c = vmaxq_s32(c, floor_v);
+                        d = vmaxq_s32(d, floor_v);
+                    }
+                    const int16x8_t lo = vuzp1q_s16(vreinterpretq_s16_s32(a), vreinterpretq_s16_s32(b));
+                    const int16x8_t hi = vuzp1q_s16(vreinterpretq_s16_s32(c), vreinterpretq_s16_s32(d));
+                    vst1q_u8(reinterpret_cast<uint8_t*>(out + i),
+                             vuzp1q_u8(vreinterpretq_u8_s16(lo), vreinterpretq_u8_s16(hi)));
+                }
+            } else if constexpr (sizeof(DstT) == 2) {
+                const int32x4_t floor_v = vdupq_n_s32(-INT32_MAX);
+                const bool clamp_neg = dense_safe && std::is_unsigned_v<DstT>;
+                for (; i + 8 <= count; i += 8) {
+                    int32x4_t a = vcvtq_s32_f32(vld1q_f32(in + i));
+                    int32x4_t b = vcvtq_s32_f32(vld1q_f32(in + i + 4));
+                    if (clamp_neg) {
+                        a = vmaxq_s32(a, floor_v);
+                        b = vmaxq_s32(b, floor_v);
+                    }
+                    const int16x8_t v = vuzp1q_s16(vreinterpretq_s16_s32(a), vreinterpretq_s16_s32(b));
+                    vst1q_u16(reinterpret_cast<uint16_t*>(out + i), vreinterpretq_u16_s16(v));
+                }
+            } else if constexpr (std::is_same_v<DstT, int32_t>) {
+                for (; i + 8 <= count; i += 8) {
+                    vst1q_s32(out + i, vcvtq_s32_f32(vld1q_f32(in + i)));
+                    vst1q_s32(out + i + 4, vcvtq_s32_f32(vld1q_f32(in + i + 4)));
+                }
+            } else if constexpr (std::is_same_v<DstT, uint32_t>) {
+                if (dense_safe) {
+                    const float32x4_t neg_one = vdupq_n_f32(-1.0f);
+                    const uint32x4_t zero_u = vdupq_n_u32(0u);
+                    for (; i + 4 <= count; i += 4) {
+                        const float32x4_t x = vld1q_f32(in + i);
+                        const uint32x4_t plain = vcvtq_u32_f32(x);
+                        const uint32x4_t neg_val = vsubq_u32(zero_u, vcvtq_u32_f32(vnegq_f32(x)));
+                        vst1q_u32(out + i, vbslq_u32(vcleq_f32(x, neg_one), neg_val, plain));
+                    }
+                } else {
+                    for (; i + 8 <= count; i += 8) {
+                        vst1q_u32(out + i, vcvtq_u32_f32(vld1q_f32(in + i)));
+                        vst1q_u32(out + i + 4, vcvtq_u32_f32(vld1q_f32(in + i + 4)));
+                    }
+                }
+            }
+#endif
+            for (; i < count; ++i) {
                 out[i] = cast_double_ndimage<DstT>(static_cast<double>(in[i]), dense_safe);
             }
         };
         switch (dst_dtype) {
-        case SM_FLOAT64: run(static_cast<double*>(dst) + begin); break;
         case SM_BOOL:
         case SM_UINT8: run(static_cast<uint8_t*>(dst) + begin); break;
         case SM_UINT16: run(static_cast<uint16_t*>(dst) + begin); break;
@@ -817,10 +1328,11 @@ void load_banded(sm_context* context, const sm_array& array, const Shape& shape,
     uint8_t* target = mutable_data(buffer.get()); // before the first commit: afterwards it would wait for the GPU
     const auto* source = static_cast<const uint8_t*>(array.data);
     const uint64_t row = shape.elements / rows, src_width = dtype_size(src_dtype), dst_width = dtype_size(single);
+    const bool stream_out = bytes >= stream_store_threshold;
+    const bool stream_in = shape.elements * src_width >= stream_load_threshold;
     bands = static_cast<uint32_t>(std::clamp<uint64_t>(bands, 1, std::min<uint64_t>(rows, max_bands)));
     const auto band_begin = [&](uint64_t band) { return rows * band / bands; };
-    // Chunks small enough for convert() to stay on the calling lane.
-    const uint64_t chunk = std::max<uint64_t>(1, min_scalars_per_lane / scalars_per_element(src_dtype) / 2);
+    const uint64_t chunk = std::max<uint64_t>(4096, (uint64_t{192} << 10) / std::max(src_width, dst_width));
     std::array<uint64_t, max_bands + 1> first_chunk{};
     std::array<std::atomic<uint64_t>, max_bands> left{};
     for (uint32_t band = 0; band < bands; ++band) {
@@ -829,13 +1341,16 @@ void load_banded(sm_context* context, const sm_array& array, const Shape& shape,
         first_chunk[band + 1] = first_chunk[band] + chunks;
         left[band].store(chunks, std::memory_order_relaxed);
     }
-    std::array<ConvertReport, parallel::max_lanes> seen{};
+    struct alignas(128) AlignedReport {
+        ConvertReport r;
+    };
+    std::array<AlignedReport, parallel::max_lanes> seen{};
     std::atomic<uint64_t> next{0};
     std::mutex ready_mutex;
     uint32_t announced = 0;
     std::atomic<bool> failed{false};
-    parallel::run_lanes(parallel::choose_lanes(shape.elements * scalars_per_element(src_dtype), min_scalars_per_lane),
-                        [&](unsigned lane) {
+    const uint64_t grain = grain_for(std::max(src_width, dst_width));
+    parallel::run_lanes(parallel::choose_lanes(shape.elements, grain), [&](unsigned lane) {
         uint32_t band = 0;
         for (;;) {
             const uint64_t index = next.fetch_add(1, std::memory_order_relaxed);
@@ -844,9 +1359,9 @@ void load_banded(sm_context* context, const sm_array& array, const Shape& shape,
             const uint64_t begin = band_begin(band) * row + (index - first_chunk[band]) * chunk;
             const uint64_t end = std::min(begin + chunk, band_begin(band + 1) * row);
             ConvertReport part;
-            convert(source + begin * src_width, src_dtype, target + begin * dst_width, single, end - begin,
-                    report ? &part : nullptr);
-            ConvertReport& mine = seen[lane];
+            convert_slice_single(source + begin * src_width, src_dtype, target + begin * dst_width, single, end - begin,
+                                 report ? &part : nullptr, stream_out, stream_in);
+            ConvertReport& mine = seen[lane].r;
             mine.overflowed |= part.overflowed;
             mine.inexact_int |= part.inexact_int;
             mine.has_nonfinite |= part.has_nonfinite;
@@ -869,7 +1384,8 @@ void load_banded(sm_context* context, const sm_array& array, const Shape& shape,
     });
     if (report) {
         *report = ConvertReport{};
-        for (const ConvertReport& part : seen) {
+        for (const AlignedReport& entry : seen) {
+            const ConvertReport& part = entry.r;
             report->overflowed |= part.overflowed;
             report->inexact_int |= part.inexact_int;
             report->has_nonfinite |= part.has_nonfinite;

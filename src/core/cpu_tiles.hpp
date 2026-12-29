@@ -99,7 +99,8 @@ private:
     uint64_t piece_rows_ = 1, split_ = 1;    // pieces: rows, and parts of a row
     uint64_t groups_ = 0;                    // of piece_rows_ in a section, when all goes in pieces
     uint64_t pieces_ = 0;
-    std::atomic<uint64_t> next_row_{0}, next_piece_{0};
+    alignas(128) std::atomic<uint64_t> next_row_{0};
+    alignas(128) std::atomic<uint64_t> next_piece_{0};
 };
 
 } // namespace sm::detail::cpu

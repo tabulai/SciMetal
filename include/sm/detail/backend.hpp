@@ -26,6 +26,7 @@ struct RawAllocation {
     void* in_flight_event = nullptr;
     uint64_t in_flight_value = 0;
     std::shared_ptr<AsyncSync> in_flight_sync;
+    uint64_t cached_at_ns = 0;
 };
 // Called only after checked capacity and budget reservation. Never called for
 // CPU storage. A disabled build returns SM_ENOTSUP without driver initialization.

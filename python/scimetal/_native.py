@@ -54,6 +54,10 @@ _DTYPES = {np.dtype(np.float32): 1, np.dtype(np.float64): 2,
            np.dtype(np.int8): 6, np.dtype(np.int16): 7, np.dtype(np.int32): 8, np.dtype(np.int64): 9,
            np.dtype(np.uint8): 10, np.dtype(np.uint16): 11, np.dtype(np.uint32): 12, np.dtype(np.uint64): 13}
 _NUMPY_DTYPES = {code: dtype for dtype, code in _DTYPES.items()}
+_NUMPY_TYPESTRS = {code: dtype.str for code, dtype in _NUMPY_DTYPES.items()}
+_DTYPE_CHARS = {"f": 1, "d": 2, "F": 3, "D": 4, "?": 5,
+                "b": 6, "h": 7, "i": 8, "l": 9, "q": 9,
+                "B": 10, "H": 11, "I": 12, "L": 13, "Q": 13}
 _PRECISIONS = {"fast": 1, "refined": 2, "strict": 3}
 _EXECUTIONS = {"cpu": SM_EXECUTION_CPU, "gpu": SM_EXECUTION_GPU, "auto": SM_EXECUTION_AUTO}
 _ENGINES = {SM_EXECUTION_CPU: "cpu", SM_EXECUTION_GPU: "gpu"}
@@ -110,12 +114,18 @@ def _library_path() -> pathlib.Path:
 
 _lock = threading.Lock()
 _lib = None
+_sm_buffer_data = None
+_sm_buffer_release = None
+_sm_array_astype = None
+_has_metal_cached: bool | None = None
 _context_state: tuple[int, int] | None = None
+_context_handle: int = 0
+_fork_state = [False]
 
 
 def library() -> ctypes.CDLL:
     """The loaded native library, with prototypes declared."""
-    global _lib
+    global _lib, _sm_buffer_data, _sm_buffer_release, _sm_array_astype
     if _lib is None:
         with _lock:
             if _lib is None:
@@ -136,6 +146,9 @@ def library() -> ctypes.CDLL:
                                                 ctypes.POINTER(ArrayResult)]
                 lib.sm_array_capabilities.argtypes = []
                 lib.sm_array_capabilities.restype = ctypes.c_uint32
+                _sm_buffer_data = lib.sm_buffer_data
+                _sm_buffer_release = lib.sm_buffer_release
+                _sm_array_astype = lib.sm_array_astype
                 _lib = lib
     return _lib
 
@@ -145,7 +158,12 @@ SM_CAPABILITY_METAL = 1
 
 def has_metal() -> bool:
     """Whether the native library was built with Metal storage and the GPU engines."""
-    return bool(library().sm_array_capabilities() & SM_CAPABILITY_METAL)
+    global _has_metal_cached
+    cached = _has_metal_cached
+    if cached is None:
+        cached = bool(library().sm_array_capabilities() & SM_CAPABILITY_METAL)
+        _has_metal_cached = cached
+    return cached
 
 
 def decline_small(elements: int, break_even: int) -> None:
@@ -174,37 +192,37 @@ def context() -> int:
     A forked child cannot use the parent's Metal state, so there the call is
     handed back to SciPy.
     """
-    global _context_state
-    state = _context_state
-    if state is not None:
-        handle, pid = state
-        if pid != os.getpid():
-            raise NotAccelerated("the native context is unavailable after fork")
+    global _context_state, _context_handle
+    handle = _context_handle
+    if handle:
         return handle
+    if _fork_state[0]:
+        raise NotAccelerated("the native context is unavailable after fork")
     lib = library()
     with _lock:
-        state = _context_state
-        if state is not None:
-            handle, pid = state
-            if pid != os.getpid():
-                raise NotAccelerated("the native context is unavailable after fork")
+        handle = _context_handle
+        if handle:
             return handle
+        if _fork_state[0]:
+            raise NotAccelerated("the native context is unavailable after fork")
         # A build without Metal has CPU storage and the CPU engines only.
         storage = SM_BUFFER_METAL if has_metal() else SM_BUFFER_CPU
         options = ContextOptions(struct_size=ctypes.sizeof(ContextOptions),
                                  abi_version=SM_RUNTIME_ABI_VERSION, storage_kind=storage,
                                  memory_limit_bytes=_memory_limit())
-        handle = ctypes.c_void_p()
-        status = lib.sm_context_create(ctypes.byref(options), ctypes.byref(handle))
+        handle_p = ctypes.c_void_p()
+        status = lib.sm_context_create(ctypes.byref(options), ctypes.byref(handle_p))
         if status != SM_OK:
             raise NativeError(lib.sm_status_message(status).decode())
-        _context_state = (handle.value, os.getpid())
-        return handle.value
+        val = handle_p.value
+        _context_state = (val, os.getpid())
+        _context_handle = val
+        return val
 
 
 def owns_context() -> bool:
     """Whether this process has a native context of its own."""
-    return _context_state is not None and _context_state[1] == os.getpid()
+    return _context_handle != 0
 
 
 def check(status: int) -> None:
@@ -230,10 +248,8 @@ def check(status: int) -> None:
 
 def native_dtype(dtype) -> int | None:
     """The native dtype code for a NumPy dtype, or None when there is no native path."""
-    dt = np.dtype(dtype)
-    if dt.char in ("g", "G") or not dt.isnative:
-        return None
-    return _DTYPES.get(dt)
+    dt = dtype if type(dtype) is np.dtype else np.dtype(dtype)
+    return _DTYPE_CHARS.get(dt.char) if dt.isnative else None
 
 
 def as_native(array: np.ndarray) -> tuple[Array, np.ndarray]:
@@ -242,64 +258,81 @@ def as_native(array: np.ndarray) -> tuple[Array, np.ndarray]:
     Returns the descriptor and the (possibly copied) C-contiguous, aligned array
     that must stay alive for the duration of the call.
     """
-    if not isinstance(array, np.ndarray):
+    if type(array) is not np.ndarray and not isinstance(array, np.ndarray):
         raise NotAccelerated(f"expected a NumPy ndarray, got {type(array).__name__}")
-    code = native_dtype(array.dtype)
+    dt = array.dtype
+    code = _DTYPE_CHARS.get(dt.char) if dt.isnative else None
     if code is None:
-        raise NotAccelerated(f"no native path for dtype {array.dtype}")
-    if not 1 <= array.ndim <= SM_MAX_NDIM:
-        raise NotAccelerated(f"no native path for {array.ndim}-dimensional arrays")
+        raise NotAccelerated(f"no native path for dtype {dt}")
+    ndim = array.ndim
+    if not 1 <= ndim <= SM_MAX_NDIM:
+        raise NotAccelerated(f"no native path for {ndim}-dimensional arrays")
     flags = array.flags
     if flags.c_contiguous and flags.aligned:
         held = array
     else:
         held = np.require(array, requirements=("C", "A"))
-        if held.dtype != array.dtype or not 1 <= held.ndim <= SM_MAX_NDIM:
+        if held.dtype != dt or not 1 <= held.ndim <= SM_MAX_NDIM:
             raise NotAccelerated("array could not be normalized to native C-contiguous aligned storage")
+        ndim = held.ndim
     shape = held.shape
     data = held.__array_interface__["data"][0]
     if _adopt.ENABLED and held is array and held.nbytes >= _adopt.MIN_BYTES:
         _adopt.note(held, data)
-    descriptor = Array(_ARRAY_SIZE, SM_ARRAY_ABI_VERSION, data, code, len(shape), shape)
+    descriptor = Array(_ARRAY_SIZE, SM_ARRAY_ABI_VERSION, data, code, ndim, shape)
     return descriptor, held
 
 
 class _OwnedBuffer:
     """Keeps a native buffer alive for the NumPy arrays that view it."""
 
-    __slots__ = ("_handle", "_pid", "_getpid", "_release", "__array_interface__")
+    __slots__ = ("_handle", "_fork_state", "_release", "__array_interface__")
 
-    def __init__(self, handle, pointer, shape, dtype, release):
+    def __init__(self, handle, pointer, shape, typestr, release, fork_state=_fork_state):
         self._handle = handle
-        self._getpid = os.getpid
-        self._pid = self._getpid()
+        self._fork_state = fork_state
         self._release = release
         self.__array_interface__ = {"version": 3, "data": (pointer, False), "shape": shape,
-                                    "typestr": dtype.str}
+                                    "typestr": typestr}
 
     def __del__(self):
         # Inherited handles must not be touched in a forked child.
         handle = self._handle
-        if handle and self._pid == self._getpid():
+        if handle and not self._fork_state[0]:
             self._handle = None
             self._release(handle)
 
 
 def to_numpy(result: ArrayResult) -> np.ndarray:
     """A NumPy array viewing a native result without copying it."""
-    lib = library()
-    release = lib.sm_buffer_release
+    release = _sm_buffer_release
+    buffer_data = _sm_buffer_data
+    if release is None:
+        lib = library()
+        release = lib.sm_buffer_release
+        buffer_data = lib.sm_buffer_data
     handle = result.buffer
     try:
-        dtype = _NUMPY_DTYPES[result.dtype]
-        shape = tuple(result.shape[:result.ndim])
+        dtype_code = result.dtype
+        ndim = result.ndim
+        sh = result.shape
+        if ndim == 1:
+            shape = (sh[0],)
+        elif ndim == 2:
+            shape = (sh[0], sh[1])
+        elif ndim == 3:
+            shape = (sh[0], sh[1], sh[2])
+        else:
+            shape = tuple(sh[:ndim])
         pointer, size = ctypes.c_void_p(), ctypes.c_uint64()
-        check(lib.sm_buffer_data(handle, ctypes.byref(pointer), ctypes.byref(size)))
+        status = buffer_data(handle, ctypes.byref(pointer), ctypes.byref(size))
+        if status != SM_OK:
+            check(status)
         if size.value == 0:
             release(handle)
             handle = None
-            return np.empty(shape, dtype)
-        owner = _OwnedBuffer(handle, pointer.value, shape, dtype, release)
+            return np.empty(shape, _NUMPY_DTYPES[dtype_code])
+        owner = _OwnedBuffer(handle, pointer.value, shape, _NUMPY_TYPESTRS[dtype_code], release)
         handle = None
         return np.asarray(owner)
     except BaseException:
@@ -311,6 +344,7 @@ def to_numpy(result: ArrayResult) -> np.ndarray:
 _route_options: dict[tuple[str, str], bytes] = {}
 _ARRAY_SIZE = ctypes.sizeof(Array)
 _INFO_SIZE = ctypes.sizeof(RouteInfo)
+_EMPTY_ROUTE_INFO = bytes(RouteInfo(_INFO_SIZE, SM_ARRAY_ABI_VERSION))
 _DTYPE_NAMES = {code: dtype.name for code, dtype in _NUMPY_DTYPES.items()}
 
 
@@ -326,7 +360,7 @@ def route_options() -> RouteOptions:
 
 
 def new_route_info() -> RouteInfo:
-    return RouteInfo(_INFO_SIZE, SM_ARRAY_ABI_VERSION)
+    return RouteInfo.from_buffer_copy(_EMPTY_ROUTE_INFO)
 
 
 def record_route(function: str, info: RouteInfo, reason: str = "", input_dtype=None) -> None:
@@ -354,8 +388,14 @@ def astype(array: np.ndarray, dtype) -> np.ndarray:
 
 def _disown() -> None:
     """In a forked child: this process cannot use Metal, so every call goes to SciPy."""
-    global _context_state
+    global _context_state, _context_handle
+    _fork_state[0] = True
     _context_state = (0, -1)
+    _context_handle = 0
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_disown)
 
 
 _warm = False
@@ -380,7 +420,6 @@ def warm_up() -> None:
     except (OSError, AttributeError):
         return      # the first native call reports it
     atexit.register(lib.sm_warm_up_finish)
-    os.register_at_fork(after_in_child=_disown)
 
 
 if os.environ.get("SCIMETAL_WARM_UP", "0") == "1":
