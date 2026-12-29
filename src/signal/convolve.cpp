@@ -211,8 +211,8 @@ bool try_run_conv2d_gpu_hetero(sm_context* context, const dense_correlate::Stenc
 
     int64_t gpu_r0 = 0, gpu_r1 = out_h, gpu_in_rows = in_h;
     bool hetero = false;
-    int gpu_pct = is_f64 ? (nweights <= 16 ? 80 : nweights <= 25 ? 85 : static_cast<int>(std::min<int64_t>(95, 100 - 375 / nweights)))
-                         : (nweights <= 16 ? 82 : nweights <= 25 ? 85 : 94);
+    const int gpu_pct = is_f64 ? (nweights <= 25 ? 80 : static_cast<int>(std::min<int64_t>(95, 100 - 375 / nweights)))
+                               : (nweights <= 25 ? 82 : 94);
 #if defined(__aarch64__) && defined(__ARM_NEON)
     if (allow_hetero && !owned_f32 && gpu_pct > 0 && gpu_pct < 100) {
         const int64_t wrap_top = (spec.mode[0] == dense_correlate::Wrap && spec.start[0] < 0)
@@ -300,13 +300,14 @@ bool try_run_conv2d_gpu_hetero(sm_context* context, const dense_correlate::Stenc
                                    ? 3u
                                    : ((load_elems >= (uint64_t{1} << 21) && gpu_in_rows >= 256) ? 2u : 1u);
 
+        bool fir_fused = false;
         if (bands > 1) {
             constexpr uint32_t max_bands = 4;
             std::array<uint64_t, max_bands + 1> band_row{};
             if (bands == 3) {
                 band_row[0] = 0;
-                band_row[1] = static_cast<uint64_t>(gpu_in_rows) * 28 / 100;
-                band_row[2] = static_cast<uint64_t>(gpu_in_rows) * 64 / 100;
+                band_row[1] = static_cast<uint64_t>(gpu_in_rows) * 22 / 100;
+                band_row[2] = static_cast<uint64_t>(gpu_in_rows) * 76 / 100;
                 band_row[3] = static_cast<uint64_t>(gpu_in_rows);
             } else if (bands == 2) {
                 band_row[0] = 0;
@@ -327,6 +328,25 @@ bool try_run_conv2d_gpu_hetero(sm_context* context, const dense_correlate::Stenc
                 first_chunk[b + 1] = first_chunk[b] + chunks;
                 left[b].store(chunks, std::memory_order_relaxed);
             }
+            // Fuse trailing CPU FIR tiles into the SAME parallel::run_lanes dispatch so
+            // threads transition straight from staging to CPU FIR while the last staging
+            // thread commits Band 2 (zero inter-phase barrier or threadpool re-wake!).
+            Fir2DFastTileCtx fir_ctx{};
+            uint64_t fir_tiles = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            if (hetero && gpu_r1 < out_h) {
+                const Fir2D fir2d{in_h, in_w, out_h, out_w, kh, kw, spec.start[0], spec.start[1],
+                                  spec.mode[0], spec.cval_real, true};
+                fir2d_fast_tile_init(fir_ctx, fir2d, in_arr.data, base.weights, mutable_data(result.get()),
+                                     gpu_r1, out_h, is_f64);
+                fir_tiles = static_cast<uint64_t>(fir_ctx.total_tiles);
+                fir_fused = true;
+            }
+#endif
+            const uint64_t total_work = first_chunk[bands] + fir_tiles;
+            const int64_t ring_rows = kh + 2;
+            const int64_t ring_stride = ((fir_ctx.col_tile + kw + 15) & ~int64_t{15}) + 16;
+
             std::array<array::ConvertReport, parallel::max_lanes> seen{};
             std::atomic<uint64_t> next{0};
             std::mutex ready_mutex;
@@ -336,9 +356,19 @@ bool try_run_conv2d_gpu_hetero(sm_context* context, const dense_correlate::Stenc
 
             parallel::run_lanes(parallel::choose_lanes(load_elems, uint64_t{1} << 17), [&](unsigned lane) {
                 uint32_t band = 0;
+                alignas(64) float stack_ring[11 * 1072];
+                double fir_max = 0.0;
+                bool fir_nf = false;
                 for (;;) {
                     const uint64_t idx = next.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= first_chunk[bands] || failed.load(std::memory_order_relaxed)) return;
+                    if (idx >= total_work || failed.load(std::memory_order_relaxed)) break;
+                    if (idx >= first_chunk[bands]) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                        fir2d_fast_run_tile(fir_ctx, static_cast<int64_t>(idx - first_chunk[bands]),
+                                            stack_ring, ring_rows, ring_stride, fir_max, fir_nf);
+#endif
+                        continue;
+                    }
                     while (idx >= first_chunk[band + 1]) ++band;
                     const uint64_t r0 = band_row[band] + (idx - first_chunk[band]) * chunk_rows;
                     const uint64_t r1 = std::min(r0 + chunk_rows, band_row[band + 1]);
@@ -379,7 +409,14 @@ bool try_run_conv2d_gpu_hetero(sm_context* context, const dense_correlate::Stenc
                         throw;
                     }
                 }
+                if (is_f64 && fir_fused) {
+                    seen[lane].max_finite = std::max(seen[lane].max_finite, fir_max);
+                    seen[lane].max_magnitude = std::max(seen[lane].max_magnitude, fir_max);
+                    seen[lane].has_nonfinite |= fir_nf;
+                    if (fir_max >= float32_overflow_threshold) seen[lane].overflowed = true;
+                }
             });
+            if (fir_fused && fir_ctx.stream_out) std::atomic_thread_fence(std::memory_order_release);
             if (is_f64) {
                 for (const auto& s : seen) {
                     report.overflowed |= s.overflowed;
@@ -411,29 +448,29 @@ bool try_run_conv2d_gpu_hetero(sm_context* context, const dense_correlate::Stenc
             append_signal(*batches.back());
             batches.back()->commit();
         }
-    }
-
-    // While the GPU computes [gpu_r0, gpu_r1), all 16 performance cores compute
-    // the remaining rows directly from float64/float32 input -> result!
-    if (hetero) {
-        const Fir2D fir2d{in_h, in_w, out_h, out_w, kh, kw, spec.start[0], spec.start[1],
-                          spec.mode[0], spec.cval_real, true};
-        void* const out_ptr = mutable_data(result.get());
-        if (is_f64) {
-            if (gpu_r0 > 0)
-                run_fir2d_fast_f64_range(fir2d, static_cast<const double*>(in_arr.data), base.weights,
-                                         static_cast<double*>(out_ptr), 0, gpu_r0,
-                                         report.max_finite, report.has_nonfinite, report.overflowed);
-            run_fir2d_fast_f64_range(fir2d, static_cast<const double*>(in_arr.data), base.weights,
-                                     static_cast<double*>(out_ptr), gpu_r1, out_h,
-                                     report.max_finite, report.has_nonfinite, report.overflowed);
-            report.max_magnitude = std::max(report.max_magnitude, report.max_finite);
-        } else {
-            if (gpu_r0 > 0)
-                run_fir2d_fast_f32_range(fir2d, static_cast<const float*>(in_arr.data), base.weights,
-                                         static_cast<float*>(out_ptr), 0, gpu_r0);
-            run_fir2d_fast_f32_range(fir2d, static_cast<const float*>(in_arr.data), base.weights,
-                                     static_cast<float*>(out_ptr), gpu_r1, out_h);
+        // Any non-fused CPU FIR rows (wrap_top > 0 or bands == 1).
+        if (hetero && (gpu_r0 > 0 || !fir_fused)) {
+            const Fir2D fir2d{in_h, in_w, out_h, out_w, kh, kw, spec.start[0], spec.start[1],
+                              spec.mode[0], spec.cval_real, true};
+            void* const out_ptr = mutable_data(result.get());
+            if (is_f64) {
+                if (gpu_r0 > 0)
+                    run_fir2d_fast_f64_range(fir2d, static_cast<const double*>(in_arr.data), base.weights,
+                                             static_cast<double*>(out_ptr), 0, gpu_r0,
+                                             report.max_finite, report.has_nonfinite, report.overflowed);
+                if (!fir_fused)
+                    run_fir2d_fast_f64_range(fir2d, static_cast<const double*>(in_arr.data), base.weights,
+                                             static_cast<double*>(out_ptr), gpu_r1, out_h,
+                                             report.max_finite, report.has_nonfinite, report.overflowed);
+                report.max_magnitude = std::max(report.max_magnitude, report.max_finite);
+            } else {
+                if (gpu_r0 > 0)
+                    run_fir2d_fast_f32_range(fir2d, static_cast<const float*>(in_arr.data), base.weights,
+                                             static_cast<float*>(out_ptr), 0, gpu_r0);
+                if (!fir_fused)
+                    run_fir2d_fast_f32_range(fir2d, static_cast<const float*>(in_arr.data), base.weights,
+                                             static_cast<float*>(out_ptr), gpu_r1, out_h);
+            }
         }
     }
 

@@ -386,6 +386,138 @@ SM_INLINE void store_f32_4(float* __restrict dst, const float32x4_t (&s)[4], boo
 }
 
 template <class OutT>
+void run_fir2d_fast_tile_impl(const Fir2DFastTileCtx& ctx, int64_t tile, float* __restrict ring_ptr,
+                              int64_t ring_rows, int64_t ring_stride,
+                              double& scalar_peak, bool& lane_nf) noexcept {
+    constexpr bool is_f64 = std::is_same_v<OutT, double>;
+    const Fir2D& f = ctx.fir;
+    const int64_t kh = f.kh, kw = f.kw, wp_stride = ctx.wp_stride;
+    const float* __restrict wf = ctx.wf;
+    OutT* __restrict output = static_cast<OutT*>(ctx.output);
+    const bool stream = ctx.stream_out;
+    const bool stream_in = ctx.stream_in;
+
+    const float32x4_t zero32 = vdupq_n_f32(0.0f);
+    float64x2_t pk0 = vdupq_n_f64(0.0), pk1 = vdupq_n_f64(0.0);
+
+    auto slot_ptr = [&](int64_t in_y) SM_INLINE_LAMBDA -> float* {
+        int64_t idx = in_y % ring_rows;
+        if (idx < 0) idx += ring_rows;
+        return ring_ptr + idx * ring_stride;
+    };
+    auto fill_row = [&](int64_t in_y, int64_t c0, int64_t span) SM_INLINE_LAMBDA {
+        if constexpr (is_f64) {
+            fill_ring_row_f64_to_f32(f, static_cast<const double*>(ctx.input), in_y, c0, span, stream_in,
+                                     slot_ptr(in_y), pk0, pk1, scalar_peak, lane_nf);
+        } else {
+            fill_ring_row_exact<float>(f, static_cast<const float*>(ctx.input), in_y, c0, span, slot_ptr(in_y));
+        }
+    };
+
+    const int64_t rt = tile / ctx.n_ctiles, ct = tile % ctx.n_ctiles;
+    const int64_t y0 = ctx.row_begin + rt * ctx.row_tile, y1 = std::min(y0 + ctx.row_tile, ctx.row_end);
+    const int64_t c0 = ct * ctx.col_tile, c_len = std::min(ctx.col_tile, f.out_w - c0);
+    const int64_t c_vec = (c_len / 16) * 16;
+    const int64_t span = c_len + kw - 1;
+
+    for (int64_t j = 0; j < kh - 1; ++j) fill_row(y0 + f.start_y + j, c0, span);
+
+    int64_t y = y0;
+    for (; y + 1 < y1; y += 2) {
+        const int64_t r_base = y + f.start_y;
+        fill_row(r_base + kh - 1, c0, span);
+        fill_row(r_base + kh, c0, span);
+
+        OutT* __restrict dst0 = output + y * f.out_w + c0;
+        OutT* __restrict dst1 = output + (y + 1) * f.out_w + c0;
+
+        if (kh == 5 && kw == 5) {
+            const float* __restrict p0 = slot_ptr(r_base);
+            const float* __restrict p1 = slot_ptr(r_base + 1);
+            const float* __restrict p2 = slot_ptr(r_base + 2);
+            const float* __restrict p3 = slot_ptr(r_base + 3);
+            const float* __restrict p4 = slot_ptr(r_base + 4);
+            const float* __restrict p5 = slot_ptr(r_base + 5);
+            const float32x4_t w0 = vld1q_f32(wf + 0 * wp_stride), w1 = vld1q_f32(wf + 1 * wp_stride);
+            const float32x4_t w2 = vld1q_f32(wf + 2 * wp_stride), w3 = vld1q_f32(wf + 3 * wp_stride);
+            const float32x4_t w4 = vld1q_f32(wf + 4 * wp_stride);
+            const float w0_4 = wf[0 * wp_stride + 4], w1_4 = wf[1 * wp_stride + 4];
+            const float w2_4 = wf[2 * wp_stride + 4], w3_4 = wf[3 * wp_stride + 4], w4_4 = wf[4 * wp_stride + 4];
+            for (int64_t c = 0; c < c_vec; c += 16) {
+                float32x4_t s0[4] = {zero32, zero32, zero32, zero32};
+                float32x4_t s1[4] = {zero32, zero32, zero32, zero32};
+                fast_f32_row5_accum(p0 + c, w0, w0_4, s0);
+                fast_f32_row5_dual(p1 + c, w1, w1_4, w0, w0_4, s0, s1);
+                fast_f32_row5_dual(p2 + c, w2, w2_4, w1, w1_4, s0, s1);
+                fast_f32_row5_dual(p3 + c, w3, w3_4, w2, w2_4, s0, s1);
+                fast_f32_row5_dual(p4 + c, w4, w4_4, w3, w3_4, s0, s1);
+                fast_f32_row5_accum(p5 + c, w4, w4_4, s1);
+                if constexpr (is_f64) {
+                    store_f32_to_f64_4(dst0 + c, s0, stream);
+                    store_f32_to_f64_4(dst1 + c, s1, stream);
+                } else {
+                    store_f32_4(dst0 + c, s0, stream);
+                    store_f32_4(dst1 + c, s1, stream);
+                }
+            }
+        } else {
+            for (int64_t c = 0; c < c_vec; c += 16) {
+                float32x4_t s0[4] = {zero32, zero32, zero32, zero32};
+                float32x4_t s1[4] = {zero32, zero32, zero32, zero32};
+                fast_f32_row_gen_accum(slot_ptr(r_base) + c, wf, kw, s0);
+                for (int64_t j = 1; j < kh; ++j) {
+                    const float* rp = slot_ptr(r_base + j) + c;
+                    fast_f32_row_gen_accum(rp, wf + j * wp_stride, kw, s0);
+                    fast_f32_row_gen_accum(rp, wf + (j - 1) * wp_stride, kw, s1);
+                }
+                fast_f32_row_gen_accum(slot_ptr(r_base + kh) + c, wf + (kh - 1) * wp_stride, kw, s1);
+                if constexpr (is_f64) {
+                    store_f32_to_f64_4(dst0 + c, s0, stream);
+                    store_f32_to_f64_4(dst1 + c, s1, stream);
+                } else {
+                    store_f32_4(dst0 + c, s0, stream);
+                    store_f32_4(dst1 + c, s1, stream);
+                }
+            }
+        }
+        for (int64_t c = c_vec; c < c_len; ++c) {
+            float a0 = 0.0f, a1 = 0.0f;
+            for (int64_t j = 0; j < kh; ++j) {
+                const float* rp0 = slot_ptr(r_base + j) + c;
+                const float* rp1 = slot_ptr(r_base + 1 + j) + c;
+                const float* wj = wf + j * wp_stride;
+                for (int64_t k = 0; k < kw; ++k) {
+                    a0 = __builtin_fmaf(rp0[k], wj[k], a0);
+                    a1 = __builtin_fmaf(rp1[k], wj[k], a1);
+                }
+            }
+            dst0[c] = static_cast<OutT>(a0);
+            dst1[c] = static_cast<OutT>(a1);
+        }
+    }
+    if (y < y1) {
+        const int64_t r_base = y + f.start_y;
+        fill_row(r_base + kh - 1, c0, span);
+        OutT* __restrict dst = output + y * f.out_w + c0;
+        for (int64_t c = 0; c < c_len; ++c) {
+            float a = 0.0f;
+            for (int64_t j = 0; j < kh; ++j) {
+                const float* rp = slot_ptr(r_base + j) + c;
+                const float* wj = wf + j * wp_stride;
+                for (int64_t k = 0; k < kw; ++k) a = __builtin_fmaf(rp[k], wj[k], a);
+            }
+            dst[c] = static_cast<OutT>(a);
+        }
+    }
+    if constexpr (is_f64) {
+        const float64x2_t pm = vmaxq_f64(pk0, pk1);
+        const double l0 = vgetq_lane_f64(pm, 0), l1 = vgetq_lane_f64(pm, 1);
+        if (!std::isfinite(l0) || !std::isfinite(l1)) lane_nf = true;
+        else scalar_peak = std::max({scalar_peak, l0, l1});
+    }
+}
+
+template <class OutT>
 void run_fir2d_fast_ring_range(const Fir2D& f, const void* input_raw, const float* __restrict wf,
                                int64_t wp_stride, OutT* __restrict output,
                                int64_t row_begin, int64_t row_end,
@@ -398,9 +530,9 @@ void run_fir2d_fast_ring_range(const Fir2D& f, const void* input_raw, const floa
         return;
     }
     constexpr bool is_f64 = std::is_same_v<OutT, double>;
-    constexpr int64_t col_tile = 1024;
     const int64_t kh = f.kh, kw = f.kw;
     const int64_t total_rows = row_end - row_begin;
+    const int64_t col_tile = (total_rows <= 1024 && f.out_w >= 2048) ? 512 : 1024;
     const int64_t n_ctiles = (f.out_w + col_tile - 1) / col_tile;
     const int64_t row_tile = total_rows >= 512 ? 64 : std::max<int64_t>(16, (total_rows + 15) / 16);
     const int64_t ring_rows = kh + 2;
@@ -408,8 +540,24 @@ void run_fir2d_fast_ring_range(const Fir2D& f, const void* input_raw, const floa
     const bool stream = static_cast<uint64_t>(total_rows * f.out_w) * sizeof(OutT) >= (uint64_t{2} << 20);
     const bool stream_in = is_f64 && static_cast<uint64_t>(f.in_h * f.in_w) * sizeof(double) >= (uint64_t{4} << 20);
 
-    const int64_t n_rtiles = (total_rows + row_tile - 1) / row_tile;
-    const int64_t total_tiles = n_rtiles * n_ctiles;
+    Fir2DFastTileCtx ctx{};
+    ctx.fir = f;
+    ctx.input = input_raw;
+    ctx.output = output;
+    ctx.wp_stride = wp_stride;
+    if (kh * wp_stride <= 144) std::memcpy(ctx.wf, wf, static_cast<size_t>(kh * wp_stride) * sizeof(float));
+    ctx.row_begin = row_begin;
+    ctx.row_end = row_end;
+    ctx.row_tile = row_tile;
+    ctx.col_tile = col_tile;
+    ctx.n_rtiles = (total_rows + row_tile - 1) / row_tile;
+    ctx.n_ctiles = n_ctiles;
+    ctx.total_tiles = ctx.n_rtiles * n_ctiles;
+    ctx.is_f64 = is_f64;
+    ctx.stream_out = stream;
+    ctx.stream_in = stream_in;
+
+    const int64_t total_tiles = ctx.total_tiles;
     const uint64_t work = static_cast<uint64_t>(total_rows * f.out_w) * static_cast<uint64_t>(kh * kw);
     const unsigned lanes = static_cast<unsigned>(
         std::clamp<uint64_t>(work / (uint64_t{1} << 16), 1, parallel::hardware_lanes()));
@@ -429,75 +577,47 @@ void run_fir2d_fast_ring_range(const Fir2D& f, const void* input_raw, const floa
             heap_ring.resize(static_cast<size_t>(ring_rows * ring_stride));
             ring_ptr = heap_ring.data();
         }
-        const float32x4_t zero32 = vdupq_n_f32(0.0f);
-        float64x2_t pk0 = vdupq_n_f64(0.0), pk1 = vdupq_n_f64(0.0);
         double scalar_peak = 0.0;
         bool lane_nf = false;
 
-        auto slot_ptr = [&](int64_t in_y) SM_INLINE_LAMBDA -> float* {
-            int64_t idx = in_y % ring_rows;
-            if (idx < 0) idx += ring_rows;
-            return ring_ptr + idx * ring_stride;
-        };
-        auto fill_row = [&](int64_t in_y, int64_t c0, int64_t span) SM_INLINE_LAMBDA {
-            if constexpr (is_f64) {
-                fill_ring_row_f64_to_f32(f, static_cast<const double*>(input_raw), in_y, c0, span, stream_in,
-                                         slot_ptr(in_y), pk0, pk1, scalar_peak, lane_nf);
-            } else {
-                fill_ring_row_exact<float>(f, static_cast<const float*>(input_raw), in_y, c0, span, slot_ptr(in_y));
+        if (kh * wp_stride <= 144) {
+            for (;;) {
+                const int64_t tile = next.fetch_add(1, std::memory_order_relaxed);
+                if (tile >= total_tiles) break;
+                run_fir2d_fast_tile_impl<OutT>(ctx, tile, ring_ptr, ring_rows, ring_stride, scalar_peak, lane_nf);
             }
-        };
-
-        for (;;) {
-            const int64_t tile = next.fetch_add(1, std::memory_order_relaxed);
-            if (tile >= total_tiles) break;
-            const int64_t rt = tile / n_ctiles, ct = tile % n_ctiles;
-            const int64_t y0 = row_begin + rt * row_tile, y1 = std::min(y0 + row_tile, row_end);
-            const int64_t c0 = ct * col_tile, c_len = std::min(col_tile, f.out_w - c0);
-            const int64_t c_vec = (c_len / 16) * 16;
-            const int64_t span = c_len + kw - 1;
-
-            for (int64_t j = 0; j < kh - 1; ++j) fill_row(y0 + f.start_y + j, c0, span);
-
-            int64_t y = y0;
-            for (; y + 1 < y1; y += 2) {
-                const int64_t r_base = y + f.start_y;
-                fill_row(r_base + kh - 1, c0, span);
-                fill_row(r_base + kh, c0, span);
-
-                OutT* __restrict dst0 = output + y * f.out_w + c0;
-                OutT* __restrict dst1 = output + (y + 1) * f.out_w + c0;
-
-                if (kh == 5 && kw == 5) {
-                    const float* __restrict p0 = slot_ptr(r_base);
-                    const float* __restrict p1 = slot_ptr(r_base + 1);
-                    const float* __restrict p2 = slot_ptr(r_base + 2);
-                    const float* __restrict p3 = slot_ptr(r_base + 3);
-                    const float* __restrict p4 = slot_ptr(r_base + 4);
-                    const float* __restrict p5 = slot_ptr(r_base + 5);
-                    const float32x4_t w0 = vld1q_f32(wf + 0 * wp_stride), w1 = vld1q_f32(wf + 1 * wp_stride);
-                    const float32x4_t w2 = vld1q_f32(wf + 2 * wp_stride), w3 = vld1q_f32(wf + 3 * wp_stride);
-                    const float32x4_t w4 = vld1q_f32(wf + 4 * wp_stride);
-                    const float w0_4 = wf[0 * wp_stride + 4], w1_4 = wf[1 * wp_stride + 4];
-                    const float w2_4 = wf[2 * wp_stride + 4], w3_4 = wf[3 * wp_stride + 4], w4_4 = wf[4 * wp_stride + 4];
-                    for (int64_t c = 0; c < c_vec; c += 16) {
-                        float32x4_t s0[4] = {zero32, zero32, zero32, zero32};
-                        float32x4_t s1[4] = {zero32, zero32, zero32, zero32};
-                        fast_f32_row5_accum(p0 + c, w0, w0_4, s0);
-                        fast_f32_row5_dual(p1 + c, w1, w1_4, w0, w0_4, s0, s1);
-                        fast_f32_row5_dual(p2 + c, w2, w2_4, w1, w1_4, s0, s1);
-                        fast_f32_row5_dual(p3 + c, w3, w3_4, w2, w2_4, s0, s1);
-                        fast_f32_row5_dual(p4 + c, w4, w4_4, w3, w3_4, s0, s1);
-                        fast_f32_row5_accum(p5 + c, w4, w4_4, s1);
-                        if constexpr (is_f64) {
-                            store_f32_to_f64_4(dst0 + c, s0, stream);
-                            store_f32_to_f64_4(dst1 + c, s1, stream);
-                        } else {
-                            store_f32_4(dst0 + c, s0, stream);
-                            store_f32_4(dst1 + c, s1, stream);
-                        }
-                    }
+        } else {
+            const float32x4_t zero32 = vdupq_n_f32(0.0f);
+            float64x2_t pk0 = vdupq_n_f64(0.0), pk1 = vdupq_n_f64(0.0);
+            auto slot_ptr = [&](int64_t in_y) SM_INLINE_LAMBDA -> float* {
+                int64_t idx = in_y % ring_rows;
+                if (idx < 0) idx += ring_rows;
+                return ring_ptr + idx * ring_stride;
+            };
+            auto fill_row = [&](int64_t in_y, int64_t c0, int64_t span) SM_INLINE_LAMBDA {
+                if constexpr (is_f64) {
+                    fill_ring_row_f64_to_f32(f, static_cast<const double*>(input_raw), in_y, c0, span, stream_in,
+                                             slot_ptr(in_y), pk0, pk1, scalar_peak, lane_nf);
                 } else {
+                    fill_ring_row_exact<float>(f, static_cast<const float*>(input_raw), in_y, c0, span, slot_ptr(in_y));
+                }
+            };
+            for (;;) {
+                const int64_t tile = next.fetch_add(1, std::memory_order_relaxed);
+                if (tile >= total_tiles) break;
+                const int64_t rt = tile / n_ctiles, ct = tile % n_ctiles;
+                const int64_t y0 = row_begin + rt * row_tile, y1 = std::min(y0 + row_tile, row_end);
+                const int64_t c0 = ct * col_tile, c_len = std::min(col_tile, f.out_w - c0);
+                const int64_t c_vec = (c_len / 16) * 16;
+                const int64_t span = c_len + kw - 1;
+                for (int64_t j = 0; j < kh - 1; ++j) fill_row(y0 + f.start_y + j, c0, span);
+                int64_t y = y0;
+                for (; y + 1 < y1; y += 2) {
+                    const int64_t r_base = y + f.start_y;
+                    fill_row(r_base + kh - 1, c0, span);
+                    fill_row(r_base + kh, c0, span);
+                    OutT* __restrict dst0 = output + y * f.out_w + c0;
+                    OutT* __restrict dst1 = output + (y + 1) * f.out_w + c0;
                     for (int64_t c = 0; c < c_vec; c += 16) {
                         float32x4_t s0[4] = {zero32, zero32, zero32, zero32};
                         float32x4_t s1[4] = {zero32, zero32, zero32, zero32};
@@ -516,42 +636,44 @@ void run_fir2d_fast_ring_range(const Fir2D& f, const void* input_raw, const floa
                             store_f32_4(dst1 + c, s1, stream);
                         }
                     }
-                }
-                for (int64_t c = c_vec; c < c_len; ++c) {
-                    float a0 = 0.0f, a1 = 0.0f;
-                    for (int64_t j = 0; j < kh; ++j) {
-                        const float* rp0 = slot_ptr(r_base + j) + c;
-                        const float* rp1 = slot_ptr(r_base + 1 + j) + c;
-                        const float* wj = wf + j * wp_stride;
-                        for (int64_t k = 0; k < kw; ++k) {
-                            a0 = __builtin_fmaf(rp0[k], wj[k], a0);
-                            a1 = __builtin_fmaf(rp1[k], wj[k], a1);
+                    for (int64_t c = c_vec; c < c_len; ++c) {
+                        float a0 = 0.0f, a1 = 0.0f;
+                        for (int64_t j = 0; j < kh; ++j) {
+                            const float* rp0 = slot_ptr(r_base + j) + c;
+                            const float* rp1 = slot_ptr(r_base + 1 + j) + c;
+                            const float* wj = wf + j * wp_stride;
+                            for (int64_t k = 0; k < kw; ++k) {
+                                a0 = __builtin_fmaf(rp0[k], wj[k], a0);
+                                a1 = __builtin_fmaf(rp1[k], wj[k], a1);
+                            }
                         }
+                        dst0[c] = static_cast<OutT>(a0);
+                        dst1[c] = static_cast<OutT>(a1);
                     }
-                    dst0[c] = static_cast<OutT>(a0);
-                    dst1[c] = static_cast<OutT>(a1);
+                }
+                if (y < y1) {
+                    const int64_t r_base = y + f.start_y;
+                    fill_row(r_base + kh - 1, c0, span);
+                    OutT* __restrict dst = output + y * f.out_w + c0;
+                    for (int64_t c = 0; c < c_len; ++c) {
+                        float a = 0.0f;
+                        for (int64_t j = 0; j < kh; ++j) {
+                            const float* rp = slot_ptr(r_base + j) + c;
+                            const float* wj = wf + j * wp_stride;
+                            for (int64_t k = 0; k < kw; ++k) a = __builtin_fmaf(rp[k], wj[k], a);
+                        }
+                        dst[c] = static_cast<OutT>(a);
+                    }
                 }
             }
-            if (y < y1) {
-                const int64_t r_base = y + f.start_y;
-                fill_row(r_base + kh - 1, c0, span);
-                OutT* __restrict dst = output + y * f.out_w + c0;
-                for (int64_t c = 0; c < c_len; ++c) {
-                    float a = 0.0f;
-                    for (int64_t j = 0; j < kh; ++j) {
-                        const float* rp = slot_ptr(r_base + j) + c;
-                        const float* wj = wf + j * wp_stride;
-                        for (int64_t k = 0; k < kw; ++k) a = __builtin_fmaf(rp[k], wj[k], a);
-                    }
-                    dst[c] = static_cast<OutT>(a);
-                }
+            if constexpr (is_f64) {
+                const float64x2_t pm = vmaxq_f64(pk0, pk1);
+                const double l0 = vgetq_lane_f64(pm, 0), l1 = vgetq_lane_f64(pm, 1);
+                if (!std::isfinite(l0) || !std::isfinite(l1)) lane_nf = true;
+                else scalar_peak = std::max({scalar_peak, l0, l1});
             }
         }
         if constexpr (is_f64) {
-            const float64x2_t pm = vmaxq_f64(pk0, pk1);
-            const double l0 = vgetq_lane_f64(pm, 0), l1 = vgetq_lane_f64(pm, 1);
-            if (!std::isfinite(l0) || !std::isfinite(l1)) lane_nf = true;
-            else scalar_peak = std::max({scalar_peak, l0, l1});
             stats[lane].nonfinite = lane_nf;
             stats[lane].max_finite = scalar_peak;
         }
@@ -647,6 +769,44 @@ void run_fir2d_fast_f32(const Fir2D& f, const float* __restrict input, const flo
     run_fir2d_fast_ring_range<float>(f, input, wf.data(), wp_stride, output, 0, f.out_h, nullptr, nullptr);
 #else
     (void)f; (void)input; (void)corr_weights; (void)output;
+#endif
+}
+
+void fir2d_fast_tile_init(Fir2DFastTileCtx& ctx, const Fir2D& f, const void* input,
+                          const float* corr_weights_f32, void* output,
+                          int64_t row_begin, int64_t row_end, bool is_f64) noexcept {
+    ctx = {};
+    ctx.fir = f;
+    ctx.input = input;
+    ctx.output = output;
+    ctx.row_begin = row_begin;
+    ctx.row_end = row_end;
+    ctx.is_f64 = is_f64;
+    if (row_begin >= row_end) return;
+    const int64_t kh = f.kh, kw = f.kw;
+    ctx.wp_stride = (kw + 3) & ~int64_t{3};
+    for (int64_t j = 0; j < kh; ++j)
+        for (int64_t k = 0; k < kw; ++k) ctx.wf[j * ctx.wp_stride + k] = corr_weights_f32[j * kw + k];
+    const int64_t total_rows = row_end - row_begin;
+    ctx.col_tile = (total_rows <= 1024 && f.out_w >= 2048) ? 512 : 1024;
+    ctx.row_tile = total_rows >= 512 ? 64 : std::max<int64_t>(16, (total_rows + 15) / 16);
+    ctx.n_rtiles = (total_rows + ctx.row_tile - 1) / ctx.row_tile;
+    ctx.n_ctiles = (f.out_w + ctx.col_tile - 1) / ctx.col_tile;
+    ctx.total_tiles = ctx.n_rtiles * ctx.n_ctiles;
+    const size_t elem_sz = is_f64 ? sizeof(double) : sizeof(float);
+    ctx.stream_out = static_cast<uint64_t>(total_rows * f.out_w) * elem_sz >= (uint64_t{2} << 20);
+    ctx.stream_in = is_f64 && static_cast<uint64_t>(f.in_h * f.in_w) * sizeof(double) >= (uint64_t{4} << 20);
+}
+
+void fir2d_fast_run_tile(const Fir2DFastTileCtx& ctx, int64_t tile, float* ring_ptr, int64_t ring_rows,
+                         int64_t ring_stride, double& max_finite, bool& has_nonfinite) noexcept {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (ctx.is_f64)
+        run_fir2d_fast_tile_impl<double>(ctx, tile, ring_ptr, ring_rows, ring_stride, max_finite, has_nonfinite);
+    else
+        run_fir2d_fast_tile_impl<float>(ctx, tile, ring_ptr, ring_rows, ring_stride, max_finite, has_nonfinite);
+#else
+    (void)ctx; (void)tile; (void)ring_ptr; (void)ring_rows; (void)ring_stride; (void)max_finite; (void)has_nonfinite;
 #endif
 }
 
