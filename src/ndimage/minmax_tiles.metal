@@ -611,3 +611,110 @@ SM_CHAIN_SHAPES(f32, float, float)
 SM_CHAIN_SHAPES(u8, uchar, ushort)
 SM_CHAIN_SHAPES(u16, ushort, ushort)
 SM_CHAIN_SHAPES(u32, uint, uint)
+
+// Wide horizontal-only hierarchical TG kernel (size_y == 1, 32 <= size_x <= 384):
+// 256 threads x 4 cols = 1024 cols/TG, 5.25 KiB TG (high occupancy), ~4.5 picks/pixel, exact window order.
+template <typename S, typename A>
+kernel void sm_ndimage_minmax_vhrow(constant SMNdimageTilesParams& p [[buffer(0)]],
+                                    device const S* source [[buffer(1)]],
+                                    device const S* operand_a [[buffer(2)]],
+                                    device const S* operand_b [[buffer(3)]],
+                                    device S* dst [[buffer(4)]],
+                                    uint3 group [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup A tg[1024];
+    threadgroup A sub4[256];
+    threadgroup A sub16[64];
+    const uint x0 = p.first_column + group.x * p.out_columns;
+    const uint y = p.first_row + group.y;
+    if (x0 >= p.end_column || y >= p.end_row) return;
+    const uint slice = (p.first_slice + group.z) * p.height * p.width;
+    const uint row_off = slice + y * p.width;
+    device const S* src = source + row_off;
+    const A cval = cval_as<S>(p);
+    const Extension along(p.width, p.mode_x);
+    const int base_x = int(x0) - int(p.before_x);
+    const bool inside_x = base_x >= 0 && base_x + 1024 <= int(p.width);
+
+    if (inside_x) {
+        for (uint q = 0; q < 4u; ++q) {
+            const uint idx = q * 256u + tid;
+            tg[idx] = ordered(src[uint(base_x) + idx]);
+        }
+    } else {
+        for (uint q = 0; q < 4u; ++q) {
+            const uint idx = q * 256u + tid;
+            const int cx = base_x + int(idx);
+            const bool off = tiles_cval && p.mode_x == 4u && along.off(cx);
+            tg[idx] = off ? cval : ordered(src[uint(along.at(cx))]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint p0 = tid * 4u;
+    const A a0 = tg[p0], a1 = tg[p0 + 1u], a2 = tg[p0 + 2u], a3 = tg[p0 + 3u];
+    const A s3 = a3;
+    const A s2 = pick_one(a2, s3);
+    const A s1 = pick_one(a1, s2);
+    const A s0 = pick_one(a0, s1);
+    sub4[tid] = s0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 64u) {
+        const uint b = tid * 4u;
+        sub16[tid] = pick_one(pick_one(sub4[b], sub4[b + 1u]), pick_one(sub4[b + 2u], sub4[b + 3u]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (p0 >= p.out_columns || x0 + p0 >= p.end_column) return;
+    const uint sx = p.size_x;
+    const uint end0 = p0 + sx;
+    uint pos = p0 + 4u;
+    A mid = sub4[pos >> 2];
+    pos += 4u;
+    while ((pos & 15u) != 0u && pos + 4u <= end0) {
+        mid = pick_one(mid, sub4[pos >> 2]);
+        pos += 4u;
+    }
+    while (pos + 16u <= end0) {
+        mid = pick_one(mid, sub16[pos >> 4]);
+        pos += 16u;
+    }
+    while (pos + 4u <= end0) {
+        mid = pick_one(mid, sub4[pos >> 2]);
+        pos += 4u;
+    }
+    while (pos < end0) {
+        mid = pick_one(mid, tg[pos]);
+        ++pos;
+    }
+
+    const uint lim = min(p.out_columns, p.end_column - x0);
+    const uint to = row_off + x0 + p0;
+    const A r0 = pick_one(s0, mid);
+    finish(dst, operand_a, operand_b, to, r0, r0);
+    if (p0 + 1u < lim) {
+        const A t1 = tg[end0];
+        const A r1 = pick_one(pick_one(s1, mid), t1);
+        finish(dst, operand_a, operand_b, to + 1u, r1, r1);
+        if (p0 + 2u < lim) {
+            const A t2 = pick_one(t1, tg[end0 + 1u]);
+            const A r2 = pick_one(pick_one(s2, mid), t2);
+            finish(dst, operand_a, operand_b, to + 2u, r2, r2);
+            if (p0 + 3u < lim) {
+                const A t3 = pick_one(t2, tg[end0 + 2u]);
+                const A r3 = pick_one(pick_one(s3, mid), t3);
+                finish(dst, operand_a, operand_b, to + 3u, r3, r3);
+            }
+        }
+    }
+}
+
+#define SM_VH_KERNELS(tag, S, A)                                                                               \
+    template [[host_name("sm_ndimage_minmax_vhrow_" #tag "_256x4")]] kernel void                               \
+    sm_ndimage_minmax_vhrow<S, A>(constant SMNdimageTilesParams&, device const S*, device const S*,            \
+                                  device const S*, device S*, uint3, uint);
+SM_VH_KERNELS(f32, float, float)
+SM_VH_KERNELS(u8, uchar, ushort)
+SM_VH_KERNELS(u16, ushort, ushort)
+SM_VH_KERNELS(u32, uint, uint)

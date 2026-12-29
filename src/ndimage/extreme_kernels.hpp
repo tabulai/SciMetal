@@ -914,9 +914,10 @@ template<class T, bool Max, bool Ordered = false> struct Kernels {
             return ok;
         }
         // Wide windows (16 <= size <= 512):
-        // For 64-bit types (f64, i64, u64), 4-block-parallel van Herk does O(1) ops!
-        if constexpr (sizeof(T) == 8) {
-            if (size >= 16 && size <= 512) {
+        // For 64-bit types (f64, i64, u64) and 32-bit floats with size >= 32, 4-block-parallel van Herk does O(1) ops!
+        if constexpr (sizeof(T) == 8 || std::is_same_v<T, float>) {
+            constexpr int64_t vh_min = sizeof(T) == 8 ? 16 : 32;
+            if (size >= vh_min && size <= 512) {
                 return slide_vanherk_4blk<StoreMode>(in, orig, out, n, static_cast<size_t>(size));
             }
         }
@@ -971,7 +972,23 @@ template<class T, bool Max, bool Ordered = false> struct Kernels {
                             for (; j < valid; ++j) buf[j] = best(buf[j], buf[j + d]);
                         }
                     }
-                    for (size_t j = 0; j < safe_out; ++j) {
+                    size_t j = 0;
+                    for (; j + 2 <= safe_out; j += 2) {
+                        V ans0, ans1;
+                        if (rem == 0) { ans0 = buf[j]; ans1 = buf[j + 1]; }
+                        else if constexpr (Shift == 0) {
+                            ans0 = best(buf[j], buf[j + q]);
+                            ans1 = best(buf[j + 1], buf[j + 1 + q]);
+                        } else {
+                            ans0 = best(buf[j], L::template ext<Shift>(buf[j + q], buf[j + q + 1]));
+                            ans1 = best(buf[j + 1], L::template ext<Shift>(buf[j + 1 + q], buf[j + 1 + q + 1]));
+                        }
+                        const V res0 = apply_store_vec<StoreMode>(ans0, orig, done + j * W);
+                        const V res1 = apply_store_vec<StoreMode>(ans1, orig, done + (j + 1) * W);
+                        simd::store_pair<T, Stream>(out + done + j * W, res0, res1);
+                        tracker.update2(res0, res1);
+                    }
+                    for (; j < safe_out; ++j) {
                         V ans;
                         if (rem == 0) ans = buf[j];
                         else if constexpr (Shift == 0) ans = best(buf[j], buf[j + q]);
