@@ -419,11 +419,17 @@ void VoigtLine::build_table(double y, double amplitude, uint32_t n) noexcept {
                 const double p0 = c0 + dt * (c1 + dt * (c2 + dt * c3));
                 const double p1 = c1 + dt * (2.0 * c2 + 3.0 * dt * c3);
                 const double p2 = c2 + 3.0 * dt * c3;
-                const double s2 = scale_d * scale_d;
-                fast_table_[idx][0] = static_cast<float>(p0);
-                fast_table_[idx][1] = static_cast<float>(p1 * scale_d);
-                fast_table_[idx][2] = static_cast<float>(p2 * s2);
-                fast_table_[idx][3] = static_cast<float>(c3 * s2 * scale_d);
+                const double s2 = scale_d * scale_d, s3 = s2 * scale_d;
+                const double d1 = p1 * scale_d, d2 = p2 * s2, d3 = c3 * s3;
+                if ((scale_d < 1.0 && std::fabs(p0) * s3 < 1e-32) ||
+                    (scale_d > 1.0 && !(std::fabs(d1) < 1e35 && std::fabs(d2) < 1e35 && std::fabs(d3) < 1e35))) {
+                    prescaled_ = false;
+                } else {
+                    fast_table_[idx][0] = static_cast<float>(p0);
+                    fast_table_[idx][1] = static_cast<float>(d1);
+                    fast_table_[idx][2] = static_cast<float>(d2);
+                    fast_table_[idx][3] = static_cast<float>(d3);
+                }
             }
         }
     }

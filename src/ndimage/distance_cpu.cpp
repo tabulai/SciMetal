@@ -276,8 +276,12 @@ private:
         uint8_t* const after = after_last_zero_ + uint64_t(strip) * wide_;
         const uint32_t begin = strips_[strip], rows = strips_[strip + 1] - begin;
         if (done_[strip] && strip_all_zero(begin, rows)) {
-            std::memset(first, 0, wide_);
-            std::memset(after, uint8_t(rows), wide_);
+            std::memset(first, 0, width_);
+            std::memset(after, uint8_t(rows), width_);
+            if (wide_ > width_) {
+                std::memset(first + width_, 255, wide_ - width_);
+                std::memset(after + width_, 0, wide_ - width_);
+            }
             return;
         }
         std::memset(first, 255, wide_);

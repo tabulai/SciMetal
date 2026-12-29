@@ -243,14 +243,15 @@ void exact_run(const double* x, const double* w, size_t taps, T* out, size_t n, 
             size_t at = 0;
             if constexpr (Stream) {
                 const size_t mis = (reinterpret_cast<uintptr_t>(out) / sizeof(float)) & 7u;
-                if (mis != 0 && n > exact_block) {
+                if (mis != 0) {
                     Vec sum[8];
                     bounded_sums<S>(x, w, taps, below, sum);
                     const uint32x4_t doubt = vorrq_u32(
                         put_bounded_f32_8<false>(out, sum[0], sum[1], sum[2], sum[3], span),
                         put_bounded_f32_8<false>(out + 8, sum[4], sum[5], sum[6], sum[7], span));
                     if (vmaxvq_u32(doubt)) [[unlikely]] exact_fallback_16<S, false>(x, w, taps, out);
-                    at = std::min(8 - mis, n - exact_block);
+                    const size_t step = 8 - mis;
+                    at = (step + exact_block <= n) ? step : exact_block;
                 }
             }
             for (; at + exact_block <= n; at += exact_block) {
@@ -277,11 +278,12 @@ void exact_run(const double* x, const double* w, size_t taps, T* out, size_t n, 
     if constexpr (Stream) {
         const size_t align_elems = 32 / sizeof(T);
         const size_t mis = (reinterpret_cast<uintptr_t>(out) / sizeof(T)) & (align_elems - 1);
-        if (mis != 0 && n > exact_block) {
+        if (mis != 0) {
             Vec sum[8];
             exact_sums<S>(x, w, taps, sum);
             put_f64_16<false>(out, sum);
-            at = std::min(align_elems - mis, n - exact_block);
+            const size_t step = align_elems - mis;
+            at = (step + exact_block <= n) ? step : exact_block;
         }
     }
     for (; at + exact_block <= n; at += exact_block) {
@@ -530,9 +532,10 @@ void single_run(const float* x, size_t samples, const float* w, size_t taps, T* 
         // Align to 32-byte boundary for clean stnp pairs (8 floats or 4 doubles).
         const size_t align_elems = 32 / sizeof(T);
         const size_t mis = (reinterpret_cast<uintptr_t>(out) / sizeof(T)) & (align_elems - 1);
-        if (mis != 0 && n > single_block) {
+        if (mis != 0) {
             single_outputs<Odd, false>(x, w, taps, out, out_peak, in_peak);
-            at = std::min(align_elems - mis, n - single_block);
+            const size_t step = align_elems - mis;
+            at = (step + single_block <= n) ? step : single_block;
         }
     }
     for (; at + single_block <= n; at += single_block)

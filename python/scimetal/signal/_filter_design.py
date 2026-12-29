@@ -72,9 +72,14 @@ def _savgol_strict_edge_plan(window_length, polyorder, deriv, delta, dtype_char)
     order = polyorder + 1
     x = np.arange(0, window_length, dtype=dtype)
     powers = np.flip(np.arange(order, dtype=dtype))
-    lhs = x[:, None] ** powers[None, :]
-    scale = np.sqrt(np.sum(lhs * lhs, axis=0))
-    lhs /= scale
+    with np.errstate(all="ignore"):
+        lhs = x[:, None] ** powers[None, :]
+        scale = np.sqrt(np.sum(lhs * lhs, axis=0))
+        if not (np.isfinite(scale).all() and np.all(scale > 0)):
+            return None
+        lhs /= scale
+        if not np.isfinite(lhs).all():
+            return None
     rcond = window_length * np.finfo(dtype).eps
     # Check conditioning once: rank-deficient bases emit RankWarning via SciPy.
     _, _, rank, _ = _scipy_lstsq(lhs, np.zeros((window_length, 1), dtype=dtype), cond=rcond, check_finite=False)
