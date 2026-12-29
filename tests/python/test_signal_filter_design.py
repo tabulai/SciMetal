@@ -116,6 +116,33 @@ def test_savgol_nonfinite_edges_match_scipy():
         np.testing.assert_allclose(*outcomes, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("precision", ["fast", "refined"])
+@pytest.mark.parametrize("deriv", [0, 1])
+def test_savgol_ill_conditioned_fit_uses_scipy_edges(precision, deriv):
+    data = np.ones(1024)
+    expected = scipy_signal.savgol_filter(data, 17, 16, deriv=deriv)
+    with scimetal.precision(precision), scimetal.device("cpu"):
+        result = signal.savgol_filter(data, 17, 16, deriv=deriv)
+    np.testing.assert_array_equal(result, expected, strict=True)
+
+
+def test_savgol_large_windows_skip_quadratic_setup(monkeypatch):
+    from scimetal.signal import _filter_design
+
+    eye = np.eye
+
+    def bounded_eye(n, *args, **kwargs):
+        assert n <= _filter_design._MAX_EDGE_WINDOW, "attempted to fit a dense window-sized identity"
+        return eye(n, *args, **kwargs)
+
+    monkeypatch.setattr(np, "eye", bounded_eye)
+    assert _filter_design._savgol_edge_weights(65537, 2, 0, 1.0, "d") is None
+    data = np.arange(4096, dtype=np.float64)
+    with scimetal.precision("fast"), scimetal.device("cpu"):
+        result = signal.savgol_filter(data, 513, 2)
+    np.testing.assert_array_equal(result, scipy_signal.savgol_filter(data, 513, 2), strict=True)
+
+
 @pytest.mark.parametrize("data", [list(range(100)), np.arange(100, dtype="d")])
 def test_savgol_delegation_and_validation(data):
     with scimetal.precision("strict"):

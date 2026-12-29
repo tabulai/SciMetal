@@ -27,20 +27,31 @@ def _savgol_weights(window_length, polyorder, deriv, delta):
     return weights
 
 
-@functools.lru_cache(maxsize=128, typed=True)
+# Each pair of double-precision edge maps occupies at most 512 KiB.
+# Bound both the identity fit's temporary storage and the cache (16 MiB).
+_MAX_EDGE_WINDOW = 256
+
+
+@functools.lru_cache(maxsize=32, typed=True)
 def _savgol_edge_weights(window_length, polyorder, deriv, delta, dtype):
     """What SciPy's edge fits do to a window, as two (window // 2, window) matrices.
 
     The fitted values are linear in the samples, so fitting the unit vectors
-    once gives the weights of every later fit. They are exact to double
-    precision, where SciPy fits float32 data in float32. None where SciPy's fit
-    finds the polynomial basis rank deficient in ``dtype``: it then warns on
-    every call.
+    once gives the weights of every later fit. Use SciPy's own fit on the
+    signal for wide windows and poorly conditioned polynomial bases.
     """
-    basis = np.vander(np.arange(window_length, dtype=dtype), polyorder + 1)
+    if window_length > _MAX_EDGE_WINDOW:
+        return None
+    # Column normalization cancels the x scale. Use [0, 1] so high powers
+    # cannot overflow before we test the singular values.
+    basis = np.vander(np.linspace(0, 1, window_length), polyorder + 1)
     basis = basis / np.sqrt((basis * basis).sum(axis=0))
     singular = np.linalg.svd(basis, compute_uv=False)
-    if not singular[-1] > 8 * window_length * np.finfo(dtype).eps * singular[0]:
+    # A full-rank basis can still lose most of the digits in the individual
+    # unit-vector fits. Keep at least half the digits of double precision,
+    # and stay clear of SciPy's rank cutoff in the input precision.
+    rcond = max(np.sqrt(np.finfo(np.float64).eps), 8 * window_length * np.finfo(dtype).eps)
+    if not singular[-1] > rcond * singular[0]:
         return None
     fitted = _scipy_savgol(np.eye(window_length), window_length, polyorder, deriv=deriv, delta=delta,
                            axis=0, mode="interp")
