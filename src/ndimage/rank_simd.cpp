@@ -94,8 +94,8 @@ template<class In> class Lane {
 
 public:
     // `segment` is the most pixels a run gets.
-    Lane(const RankPlan& plan, const Layout& layout, const Program& program, const In* input, In cval, size_t segment, bool loose)
-        : plan_(plan), loose_(loose), rows_(layout.rows), taps_(layout.taps), program_(program), machine_(program), input_(input), cval_(cval),
+    Lane(const RankPlan& plan, const Layout& layout, const Program& program, const In* input, In cval, size_t segment, bool loose, bool stream_out)
+        : plan_(plan), loose_(loose), stream_out_(stream_out), rows_(layout.rows), taps_(layout.taps), program_(program), machine_(program), input_(input), cval_(cval),
           phases_(static_cast<size_t>(program.phases)), channels_(static_cast<size_t>(layout.rows.channels)),
           sources_(layout.rows.sources.size()), slots_(2 * sources_ * channels_), at_(sources_ * channels_), wanted_(sources_),
           pointers_(sources_ * phases_), window_(plan.taps.taps.size()), samples_of_(window_.size()), alike_(machine_.tiles()) {
@@ -137,7 +137,9 @@ public:
                     const size_t to = place(r + k, x, t);
                     const bool direct = std::is_same_v<In, T> && plan_.in_dtype == plan_.out_dtype && channels_ == 1;
                     if (direct) values = static_cast<T*>(output) + to;
-                    const bool all_nonzero = join(static_cast<size_t>(k), values, pixels);
+                    const bool stream = direct && stream_out_;
+                    const bool all_nonzero = stream ? join<true>(static_cast<size_t>(k), values, pixels)
+                                                    : join<false>(static_cast<size_t>(k), values, pixels);
                     if constexpr (std::is_floating_point_v<In>) {
                         if (loose_) {
                             if (expect_nans_) put_nans(c, static_cast<size_t>(k), t * phases_, values, pixels);
@@ -274,6 +276,7 @@ private:
     }
 
     // Interleaves the phases of output row k, tracking whether all floating-point outputs are nonzero.
+    template<bool Stream = false>
     bool join(size_t k, T* __restrict to, size_t pixels) const {
         using L = simd::Lanes<T>;
         using V = typename L::V;
@@ -286,8 +289,8 @@ private:
             for (; x + 4 * W <= pixels; x += 4 * W) {
                 const V v0 = L::load(phase[0] + x), v1 = L::load(phase[0] + x + W);
                 const V v2 = L::load(phase[0] + x + 2 * W), v3 = L::load(phase[0] + x + 3 * W);
-                L::store(to + x, v0); L::store(to + x + W, v1);
-                L::store(to + x + 2 * W, v2); L::store(to + x + 3 * W, v3);
+                simd::store_pair<T, Stream>(to + x, v0, v1);
+                simd::store_pair<T, Stream>(to + x + 2 * W, v2, v3);
                 tracker.update4(v0, v1, v2, v3);
             }
             for (; x + W <= pixels; x += W) {
@@ -307,9 +310,19 @@ private:
             const T *__restrict a = phase[0], *__restrict b = phase[1];
             size_t t = 0;
             for (; t + W <= whole; t += W) {
-                const V v[2] = {L::load(a + t), L::load(b + t)};
-                simd::Interleaved<2>::store(to + 2 * t, v);
-                tracker.update2(v[0], v[1]);
+                const V v0 = L::load(a + t), v1 = L::load(b + t);
+                if constexpr (Stream && sizeof(T) <= 8) {
+                    if constexpr (std::is_same_v<T, int64_t> || std::is_same_v<T, uint64_t>) {
+                        const V v[2] = {v0, v1};
+                        simd::Interleaved<2>::store(to + 2 * t, v);
+                    } else {
+                        simd::store_pair<T, true>(to + 2 * t, L::zip1(v0, v1), L::zip2(v0, v1));
+                    }
+                } else {
+                    const V v[2] = {v0, v1};
+                    simd::Interleaved<2>::store(to + 2 * t, v);
+                }
+                tracker.update2(v0, v1);
             }
             for (; t < whole; ++t) {
                 const T va = a[t], vb = b[t];
@@ -320,9 +333,22 @@ private:
             const T *__restrict a = phase[0], *__restrict b = phase[1], *__restrict c = phase[2], *__restrict d = phase[3];
             size_t t = 0;
             for (; t + W <= whole; t += W) {
-                const V v[4] = {L::load(a + t), L::load(b + t), L::load(c + t), L::load(d + t)};
-                simd::Interleaved<4>::store(to + 4 * t, v);
-                tracker.update4(v[0], v[1], v[2], v[3]);
+                const V va = L::load(a + t), vb = L::load(b + t), vc = L::load(c + t), vd = L::load(d + t);
+                if constexpr (Stream && sizeof(T) <= 4) {
+                    const V ac0 = L::zip1(va, vc), ac1 = L::zip2(va, vc);
+                    const V bd0 = L::zip1(vb, vd), bd1 = L::zip2(vb, vd);
+                    simd::store_pair<T, true>(to + 4 * t, L::zip1(ac0, bd0), L::zip2(ac0, bd0));
+                    simd::store_pair<T, true>(to + 4 * t + 2 * W, L::zip1(ac1, bd1), L::zip2(ac1, bd1));
+                } else if constexpr (Stream && std::is_same_v<T, double>) {
+                    const V ab0 = L::zip1(va, vb), ab1 = L::zip2(va, vb);
+                    const V cd0 = L::zip1(vc, vd), cd1 = L::zip2(vc, vd);
+                    simd::store_pair<T, true>(to + 4 * t, ab0, cd0);
+                    simd::store_pair<T, true>(to + 4 * t + 2 * W, ab1, cd1);
+                } else {
+                    const V v[4] = {va, vb, vc, vd};
+                    simd::Interleaved<4>::store(to + 4 * t, v);
+                }
+                tracker.update4(va, vb, vc, vd);
             }
             for (; t < whole; ++t) {
                 const T va = a[t], vb = b[t], vc = c[t], vd = d[t];
@@ -498,6 +524,7 @@ private:
 
     const RankPlan& plan_;
     const bool loose_;
+    const bool stream_out_;
     bool expect_nans_ = false;
     const RowLayout& rows_;
     const std::vector<std::vector<network::Tap>>& taps_;
@@ -541,12 +568,13 @@ template<class In> void filter(const RankPlan& plan, const Layout& layout, const
     const unsigned lanes = parallel::choose_lanes(items, 1 + static_cast<uint64_t>(40000.0 / unit));
     const uint64_t most = 1 + static_cast<uint64_t>(15000.0 / unit);
 
+    const bool stream_out = plan.shape.elements * sizeof(T) >= (uint64_t{12} << 20) && input != output;
     parallel::Shares shares(items, lanes, 2 * most);
     parallel::run_sharing_lanes(lanes, [&](unsigned index) {
         uint64_t begin, end;
         bool fresh;
         if (!shares.next(index, most, begin, end, fresh)) return;
-        Lane<In> lane(plan, layout, program, static_cast<const In*>(input), cval, std::min(segment, width), loose);
+        Lane<In> lane(plan, layout, program, static_cast<const In*>(input), cval, std::min(segment, width), loose, stream_out);
         do {
             for (uint64_t i = begin; i < end; ++i) {
                 const uint64_t group = i % static_cast<uint64_t>(groups), strip = i / static_cast<uint64_t>(groups);
@@ -555,6 +583,7 @@ template<class In> void filter(const RankPlan& plan, const Layout& layout, const
                 lane.run(plane * all.height + static_cast<int64_t>(group) * rows, static_cast<int64_t>(x), std::min(segment, width - x), output);
             }
         } while (shares.next(index, most, begin, end, fresh));
+        if (stream_out) simd::stream_fence();
     });
 }
 
@@ -816,8 +845,8 @@ double cpu_rank_time(const RankPlan& plan) {
         plan.fshape[0] == 3 && plan.fshape[1] == 3 && plan.rank == 4 &&
         plan.in_dtype != SM_INT64 && plan.in_dtype != SM_UINT64) {
         const double bytes = static_cast<double>(array::dtype_size(plan.in_dtype));
-        // Zero-spill pure-register sliding NEON 3x3 median (~11 ps/elem per byte on M1 Ultra).
-        return 60e3 + elements * (11.0 * bytes) * 1e-3;
+        // Zero-spill pure-register sliding NEON 3x3 median (~9 ps/elem/byte for <=4B, ~12 ps for f64).
+        return 50e3 + elements * ((bytes <= 4.0 ? 9.0 : 12.0) * bytes) * 1e-3;
     }
     if (const Layout layout(plan); taps <= 4096) {
         if (const auto program = find_program(layout, static_cast<int>(plan.rank), false))

@@ -4,18 +4,22 @@
 #include "tile_network_gpu.hpp"
 #include "core/device_io.hpp"
 #include "extended_input.hpp"
+#include "order_simd.hpp"
 #include "tile_network_metal.hpp"
 #include "runtime/metal_compute.hpp"
+#include "sm/detail/parallel.hpp"
 #include "sm/detail/trace.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -330,6 +334,317 @@ std::optional<bool> run_in_place(sm_context* context, const NetworkFilter& filte
     }, true).empty();
 }
 
+// Fast parallel NEON stnp loader for a contiguous slice [begin, end) of host input -> Metal buffer.
+// Tracks exact ConvertReport fields + whether any -0.0 was seen so GPU bands can safely use
+// native_float when no -0.0 or nonfinite exists in the band's input range!
+struct BandScan {
+    double max_finite = 0.0;
+    bool has_nonfinite = false;
+    bool overflowed = false;
+    bool has_neg_zero = false;
+};
+
+BandScan load_band_contig(const sm_array& input, void* dst_raw, uint64_t begin, uint64_t end, bool native) {
+    BandScan out;
+    const uint64_t count = end - begin;
+    if (!count) return out;
+    if (native) {
+        const uint64_t esz = array::dtype_size(input.dtype);
+        const auto* src = static_cast<const uint8_t*>(input.data) + begin * esz;
+        auto* dst = static_cast<uint8_t*>(dst_raw) + begin * esz;
+        const uint64_t bytes = count * esz;
+        parallel::parallel_for(bytes, uint64_t{65536}, [&](unsigned, uint64_t b0, uint64_t b1) {
+            uint64_t i = b0;
+            using L = simd::Lanes<uint8_t>;
+            for (; i + 32 <= b1; i += 32) {
+                const auto v0 = L::load(src + i);
+                const auto v1 = L::load(src + i + 16);
+                simd::store_pair<uint8_t, true>(dst + i, v0, v1);
+            }
+            if (i < b1) std::memcpy(dst + i, src + i, b1 - i);
+            simd::stream_fence();
+        });
+        return out;
+    }
+
+    struct alignas(128) LaneScan {
+        double max_finite = 0.0;
+        bool has_nonfinite = false, overflowed = false, has_neg_zero = false;
+    };
+    LaneScan lanes[parallel::max_lanes];
+    auto* dst = static_cast<float*>(dst_raw);
+
+    if (input.dtype == SM_FLOAT32) {
+        const auto* src = static_cast<const float*>(input.data);
+        parallel::parallel_for(count, uint64_t{16384}, [&](unsigned lane, uint64_t i0, uint64_t i1) {
+            const float* s = src + begin + i0;
+            float* d = dst + begin + i0;
+            uint64_t n = i1 - i0;
+            uint64_t i = 0;
+#if defined(__aarch64__)
+            const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+            const uint32x4_t abs_mask = vdupq_n_u32(0x7FFFFFFFu);
+            const uint32x4_t negz_mask = vdupq_n_u32(0x80000000u);
+            uint32x4_t vmax_bits = vdupq_n_u32(0u);
+            uint32x4_t vnf = vdupq_n_u32(0u);
+            uint32x4_t vnz = vdupq_n_u32(0u);
+            for (; i + 8 <= n; i += 8) {
+                const float32x4_t f0 = vld1q_f32(s + i);
+                const float32x4_t f1 = vld1q_f32(s + i + 4);
+                simd::store_pair<float, true>(d + i, f0, f1);
+                const uint32x4_t u0 = vreinterpretq_u32_f32(f0);
+                const uint32x4_t u1 = vreinterpretq_u32_f32(f1);
+                const uint32x4_t a0 = vandq_u32(u0, abs_mask);
+                const uint32x4_t a1 = vandq_u32(u1, abs_mask);
+                const uint32x4_t nf0 = vcgeq_u32(a0, exp_mask);
+                const uint32x4_t nf1 = vcgeq_u32(a1, exp_mask);
+                vnf = vorrq_u32(vnf, vorrq_u32(nf0, nf1));
+                vnz = vorrq_u32(vnz, vorrq_u32(vceqq_u32(u0, negz_mask), vceqq_u32(u1, negz_mask)));
+                vmax_bits = vmaxq_u32(vmax_bits, vbicq_u32(a0, nf0));
+                vmax_bits = vmaxq_u32(vmax_bits, vbicq_u32(a1, nf1));
+            }
+            const uint32_t max_b = vmaxvq_u32(vmax_bits);
+            double mf = static_cast<double>(std::bit_cast<float>(max_b));
+            bool nf = vmaxvq_u32(vnf) != 0;
+            bool nz = vmaxvq_u32(vnz) != 0;
+#else
+            double mf = 0.0;
+            bool nf = false, nz = false;
+#endif
+            for (; i < n; ++i) {
+                const float v = s[i];
+                d[i] = v;
+                const uint32_t u = std::bit_cast<uint32_t>(v);
+                const uint32_t a = u & 0x7FFFFFFFu;
+                if (a >= 0x7F800000u) nf = true;
+                else mf = std::max(mf, static_cast<double>(std::bit_cast<float>(a)));
+                if (u == 0x80000000u) nz = true;
+            }
+            simd::stream_fence();
+            lanes[lane].max_finite = std::max(lanes[lane].max_finite, mf);
+            lanes[lane].has_nonfinite |= nf;
+            lanes[lane].has_neg_zero |= nz;
+        });
+    } else if (input.dtype == SM_FLOAT64) {
+        const auto* src = static_cast<const double*>(input.data);
+        constexpr double ovf_lim = 0x1.ffffffp127;
+        parallel::parallel_for(count, uint64_t{8192}, [&](unsigned lane, uint64_t i0, uint64_t i1) {
+            const double* s = src + begin + i0;
+            float* d = dst + begin + i0;
+            uint64_t n = i1 - i0;
+            uint64_t i = 0;
+#if defined(__aarch64__)
+            const uint64x2_t exp_mask = vdupq_n_u64(0x7FF0000000000000ULL);
+            const uint64x2_t abs_mask = vdupq_n_u64(0x7FFFFFFFFFFFFFFFULL);
+            const uint64x2_t negz_mask = vdupq_n_u64(0x8000000000000000ULL);
+            const float64x2_t vzero = vdupq_n_f64(0.0);
+            float64x2_t vmax_f = vzero;
+            uint64x2_t vnf = vdupq_n_u64(0ULL);
+            uint64x2_t vnz = vdupq_n_u64(0ULL);
+            for (; i + 8 <= n; i += 8) {
+                const float64x2_t d0 = vld1q_f64(s + i + 0);
+                const float64x2_t d1 = vld1q_f64(s + i + 2);
+                const float64x2_t d2 = vld1q_f64(s + i + 4);
+                const float64x2_t d3 = vld1q_f64(s + i + 6);
+                const float32x4_t f0 = vcombine_f32(vcvt_f32_f64(d0), vcvt_f32_f64(d1));
+                const float32x4_t f1 = vcombine_f32(vcvt_f32_f64(d2), vcvt_f32_f64(d3));
+                simd::store_pair<float, true>(d + i, f0, f1);
+                const uint64x2_t u0 = vreinterpretq_u64_f64(d0), u1 = vreinterpretq_u64_f64(d1);
+                const uint64x2_t u2 = vreinterpretq_u64_f64(d2), u3 = vreinterpretq_u64_f64(d3);
+                const uint64x2_t a0 = vandq_u64(u0, abs_mask), a1 = vandq_u64(u1, abs_mask);
+                const uint64x2_t a2 = vandq_u64(u2, abs_mask), a3 = vandq_u64(u3, abs_mask);
+                const uint64x2_t nf0 = vcgeq_u64(a0, exp_mask), nf1 = vcgeq_u64(a1, exp_mask);
+                const uint64x2_t nf2 = vcgeq_u64(a2, exp_mask), nf3 = vcgeq_u64(a3, exp_mask);
+                vnf = vorrq_u64(vnf, vorrq_u64(vorrq_u64(nf0, nf1), vorrq_u64(nf2, nf3)));
+                vnz = vorrq_u64(vnz, vorrq_u64(vorrq_u64(vceqq_u64(u0, negz_mask), vceqq_u64(u1, negz_mask)),
+                                               vorrq_u64(vceqq_u64(u2, negz_mask), vceqq_u64(u3, negz_mask))));
+                const float64x2_t m0 = vbslq_f64(nf0, vzero, vreinterpretq_f64_u64(a0));
+                const float64x2_t m1 = vbslq_f64(nf1, vzero, vreinterpretq_f64_u64(a1));
+                const float64x2_t m2 = vbslq_f64(nf2, vzero, vreinterpretq_f64_u64(a2));
+                const float64x2_t m3 = vbslq_f64(nf3, vzero, vreinterpretq_f64_u64(a3));
+                vmax_f = vmaxq_f64(vmax_f, vmaxq_f64(vmaxq_f64(m0, m1), vmaxq_f64(m2, m3)));
+            }
+            double mf = std::max(vgetq_lane_f64(vmax_f, 0), vgetq_lane_f64(vmax_f, 1));
+            bool nf = (vgetq_lane_u64(vnf, 0) | vgetq_lane_u64(vnf, 1)) != 0;
+            bool nz = (vgetq_lane_u64(vnz, 0) | vgetq_lane_u64(vnz, 1)) != 0;
+#else
+            double mf = 0.0;
+            bool nf = false, nz = false;
+#endif
+            for (; i < n; ++i) {
+                const double v = s[i];
+                d[i] = static_cast<float>(v);
+                const uint64_t u = std::bit_cast<uint64_t>(v);
+                const uint64_t a = u & 0x7FFFFFFFFFFFFFFFULL;
+                if (a >= 0x7FF0000000000000ULL) nf = true;
+                else mf = std::max(mf, std::bit_cast<double>(a));
+                if (u == 0x8000000000000000ULL) nz = true;
+            }
+            simd::stream_fence();
+            lanes[lane].max_finite = std::max(lanes[lane].max_finite, mf);
+            lanes[lane].has_nonfinite |= nf;
+            lanes[lane].has_neg_zero |= nz;
+            lanes[lane].overflowed |= (mf >= ovf_lim);
+        });
+    }
+    for (const LaneScan& l : lanes) {
+        out.max_finite = std::max(out.max_finite, l.max_finite);
+        out.has_nonfinite |= l.has_nonfinite;
+        out.overflowed |= l.overflowed;
+        out.has_neg_zero |= l.has_neg_zero;
+    }
+    return out;
+}
+
+// Fast banded contiguous in-place execution for non-resident host arrays (f32, f64, native ints):
+// avoids row-by-row padded load_extended (~0.6ms overhead!), streams with 16-P-core NEON stnp
+// directly into a contiguous Metal buffer, overlaps GPU interior bands at 10%/50%/100%, and
+// copies only thin border boxes (<0.5% of the array)!
+std::optional<bool> run_banded_in_place(sm_context* context, const NetworkFilter& filter, const sm_array& input,
+                                        const ExtendedLayout& layout, Kernel& kernel, bool native,
+                                        const void* constant, const sm_buffer* output, const sm_buffer* mixed) {
+    if (!native && input.dtype != SM_FLOAT32 && input.dtype != SM_FLOAT64) return std::nullopt;
+    std::array<int64_t, 3> low{}, high{};
+    for (int d = 0; d < 3; ++d) {
+        low[d] = std::max<int64_t>(0, -layout.start[d]);
+        high[d] = layout.dims[d] - std::max<int64_t>(0, layout.start[d] + layout.extent[d] - 1);
+        if (high[d] - low[d] < kernel.tile[d]) return std::nullopt;
+    }
+    std::vector<ExtendedLayout> boxes;
+    for (int d = 0; d < 3; ++d) {
+        ExtendedLayout box = layout;
+        for (int e = 0; e < 3; ++e) {
+            box.first[e] = e < d ? low[e] : 0;
+            box.count[e] = e < d ? high[e] - low[e] : layout.dims[e];
+        }
+        const int64_t tile = kernel.tile[d];
+        if (low[d] > 0) {
+            box.count[d] = std::max(low[d], tile);
+            boxes.push_back(box);
+        }
+        if (high[d] < layout.dims[d]) {
+            box.count[d] = std::max(layout.dims[d] - high[d], tile);
+            box.first[d] = layout.dims[d] - box.count[d];
+            boxes.push_back(box);
+        }
+    }
+    const auto region = [&](const std::array<int64_t, 3>& first, const std::array<int64_t, 3>& count, int64_t row,
+                            int64_t plane, int64_t base, bool neg_zero) {
+        Params params{};
+        for (int d = 0; d < 3; ++d) {
+            const int64_t tile = kernel.tile[d];
+            params.dims[d] = static_cast<uint32_t>(layout.dims[d]);
+            params.tiles[d] = static_cast<uint32_t>((count[d] + tile - 1) / tile);
+            params.first[d] = static_cast<int32_t>(first[d]);
+            params.last[d] = static_cast<int32_t>(first[d] + count[d] - tile);
+        }
+        params.row = static_cast<int32_t>(row);
+        params.plane = static_cast<int32_t>(plane);
+        params.base = static_cast<int32_t>(base);
+        params.negative_zero = (!filter.loose && neg_zero) ? 1 : 0;
+        return params;
+    };
+
+    const uint64_t elements = filter.shape.elements;
+    const uint64_t elem_bytes = native ? array::dtype_size(input.dtype) : sizeof(float);
+    const BufferPtr single = array::allocate(context, elements * elem_bytes);
+    void* const single_ptr = mutable_data(single.get());
+    const int64_t row = layout.dims[2], plane = layout.dims[1] * row;
+    const int64_t in_base = layout.start[0] * plane + layout.start[1] * row + layout.start[2];
+    const std::array<int64_t, 3> in_count{high[0] - low[0], high[1] - low[1], high[2] - low[2]};
+    const int slow = layout.dims[0] > 1 ? 0 : 1;
+    const uint64_t total_slices = static_cast<uint64_t>(layout.dims[slow]);
+    const uint64_t slice_elems = static_cast<uint64_t>(slow == 0 ? plane : row);
+    const int64_t reach_end = layout.start[slow] + layout.extent[slow] - 1;
+    const uint64_t input_bytes = elements * array::dtype_size(input.dtype);
+    const double shares_3[] = {0.10, 0.50, 1.00};
+    const double shares_2[] = {0.15, 1.00};
+    const double* schedule = input_bytes >= (uint64_t{32} << 20) ? shares_3 : shares_2;
+    const size_t n_bands = total_slices >= 64 ? (input_bytes >= (uint64_t{32} << 20) ? 3u : 2u) : 1u;
+
+    BandScan total_scan;
+    std::vector<std::unique_ptr<gpu::Batch>> batches;
+    BufferPtr edges;
+    int64_t done_y = low[slow];
+    bool abort_bad = false;
+
+    for (size_t b = 0; b < n_bands; ++b) {
+        const bool is_last = (b + 1 == n_bands);
+        const uint64_t s0 = b == 0 ? 0 : static_cast<uint64_t>(total_slices * schedule[b - 1]);
+        const uint64_t s1 = is_last ? total_slices : static_cast<uint64_t>(total_slices * schedule[b]);
+        const BandScan bs = load_band_contig(input, single_ptr, s0 * slice_elems, s1 * slice_elems, native);
+        total_scan.max_finite = std::max(total_scan.max_finite, bs.max_finite);
+        total_scan.has_nonfinite |= bs.has_nonfinite;
+        total_scan.overflowed |= bs.overflowed;
+        total_scan.has_neg_zero |= bs.has_neg_zero;
+        if (!native && (total_scan.overflowed || (total_scan.has_nonfinite && !filter.specials))) {
+            abort_bad = true;
+            break;
+        }
+
+        int64_t ready_y = is_last ? high[slow] : std::min<int64_t>(high[slow], static_cast<int64_t>(s1) - reach_end);
+        if (!is_last && ready_y > done_y) {
+            const int64_t step = kernel.tile[slow];
+            ready_y = done_y + (ready_y - done_y) / step * step;
+        }
+        if (ready_y > done_y && (is_last || ready_y - done_y >= kernel.tile[slow])) {
+            std::array<int64_t, 3> f = low, c = in_count;
+            f[slow] = done_y;
+            c[slow] = ready_y - done_y;
+            if (c[slow] >= kernel.tile[slow]) {
+                MTL::ComputePipelineState* const pso =
+                    (!native && (total_scan.has_neg_zero || total_scan.has_nonfinite)) ? kernel.get_exact() : kernel.pipeline;
+                auto batch = std::make_unique<gpu::Batch>(context);
+                encode(context, *batch, pso, region(f, c, row, plane, in_base, total_scan.has_neg_zero), single.get(), output, mixed);
+                batch->commit();
+                batches.push_back(std::move(batch));
+                done_y = ready_y;
+            }
+        }
+    }
+    if (!abort_bad && done_y < high[slow]) {
+        std::array<int64_t, 3> f = low, c = in_count;
+        f[slow] = done_y;
+        c[slow] = high[slow] - done_y;
+        MTL::ComputePipelineState* const pso =
+            (!native && (total_scan.has_neg_zero || total_scan.has_nonfinite)) ? kernel.get_exact() : kernel.pipeline;
+        auto batch = std::make_unique<gpu::Batch>(context);
+        encode(context, *batch, pso, region(f, c, row, plane, in_base, total_scan.has_neg_zero), single.get(), output, mixed);
+        batch->commit();
+        batches.push_back(std::move(batch));
+    }
+    if (!abort_bad && !boxes.empty()) {
+        edges = load_boxes(context, input, boxes, native, constant);
+        MTL::ComputePipelineState* const pso =
+            (!native && (total_scan.has_neg_zero || total_scan.has_nonfinite)) ? kernel.get_exact() : kernel.pipeline;
+        auto border = std::make_unique<gpu::Batch>(context);
+        int64_t offset = 0;
+        for (const ExtendedLayout& box : boxes) {
+            const int64_t box_row = box.length(2), box_plane = box.length(1) * box_row;
+            encode(context, *border, pso,
+                   region(box.first, box.count, box_row, box_plane,
+                          offset - box.first[0] * box_plane - box.first[1] * box_row - box.first[2],
+                          total_scan.has_neg_zero),
+                   edges.get(), output, mixed);
+            offset += box.elements();
+        }
+        border->commit();
+        batches.push_back(std::move(border));
+    }
+    if (!batches.empty()) batches.back()->wait();
+    batches.clear();
+    if (abort_bad) return false;
+    if (!native) {
+        array::ConvertReport rep;
+        rep.max_finite = total_scan.max_finite;
+        rep.has_nonfinite = total_scan.has_nonfinite;
+        rep.overflowed = total_scan.overflowed;
+        if (rep.filter_input_range_error()) return false;
+        if (rep.has_nonfinite && !filter.specials) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 bool gpu_network_ready(const NetworkFilter& filter, std::chrono::microseconds patience) {
@@ -398,11 +713,17 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
                                        mutable_data(typed.get()), elements, /*dense_safe=*/true);
         return typed;
     };
-    if (native || !array::is_int_or_bool(input.dtype))
-        if (const BufferPtr owned = find_owned(context, input.data, elements * array::dtype_size(input.dtype)))
+    if (native || !array::is_int_or_bool(input.dtype)) {
+        if (const BufferPtr owned = find_owned(context, input.data, elements * array::dtype_size(input.dtype))) {
             if (const auto ordinary = run_in_place(context, filter, input, owned, layout, *kernel, native, &constant,
                                                    output.get(), mixed.get()))
                 return finish(*ordinary);
+        } else if (layout.dims[0] > 1 && elements >= (uint64_t{1} << 18)) {
+            if (const auto ordinary = run_banded_in_place(context, filter, input, layout, *kernel, native, &constant,
+                                                          output.get(), mixed.get()))
+                return finish(*ordinary);
+        }
+    }
 
     // Tile rows (planes in 3-D) start as soon as their input is there, while
     // the rest is still being loaded.
