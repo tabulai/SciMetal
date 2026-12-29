@@ -144,7 +144,7 @@ struct MSFFTPassParams {
 struct MSFFTTransposeParams {
     sm_u32 rows;
     sm_u32 cols;
-    sm_u32 reserved0;
+    sm_i32 exp_shift; // exact binary64 multiply by 2^exp_shift (0 = bit-exact copy)
     sm_u32 reserved1;
 };
 

@@ -36,8 +36,7 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
               double ceiling, Profile* profile = nullptr);
 
 // Bit-exact GPU 16x16 tiled transpose of (batch, rows, cols) complex128 buffers
-// owned by `context`. Used by strict double-precision 2D/ND FFTs to convert
-// strided axis passes into contiguous axis-last passes without altering any bit.
+// owned by `context`, with optional exact IEEE-754 power-of-two scaling (exp_shift <= 0).
 void transpose_c128(sm_context* context, const sm_buffer* src, const sm_buffer* dst,
-                    uint64_t batch, uint64_t rows, uint64_t cols);
+                    uint64_t batch, uint64_t rows, uint64_t cols, int32_t exp_shift = 0);
 } // namespace sm::detail::fft::stream

@@ -62,6 +62,23 @@ def library() -> ctypes.CDLL:
                     lib.sm_fft_exact_transpose_c128.argtypes = [
                         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                         ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64]
+                if hasattr(lib, "sm_fft_exact_transpose_scale_c128"):
+                    lib.sm_fft_exact_transpose_scale_c128.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int32]
+                if hasattr(lib, "sm_fft_exact_twiddle_transpose_c128"):
+                    lib.sm_fft_exact_twiddle_transpose_c128.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int32]
+                if hasattr(lib, "sm_fft_exact_twiddle_rows_c128"):
+                    lib.sm_fft_exact_twiddle_rows_c128.argtypes = [
+                        ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int32]
+                if hasattr(lib, "sm_fft_exact_twiddle_c128_inplace"):
+                    lib.sm_fft_exact_twiddle_c128_inplace.argtypes = [
+                        ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int32]
+                if hasattr(lib, "sm_fft_exact_c2c_pow2_c128"):
+                    lib.sm_fft_exact_c2c_pow2_c128.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64,
+                        ctypes.c_int32, ctypes.c_uint64, ctypes.c_double]
                 if hasattr(lib, "sm_fft_exact_scale_f64"):
                     lib.sm_fft_exact_scale_f64.argtypes = [
                         ctypes.c_void_p, ctypes.c_uint64, ctypes.c_double]
@@ -139,15 +156,76 @@ def exact_alloc(shape, dtype) -> np.ndarray:
         return np.empty(shape, dtype)
 
 
-def exact_transpose_c128(src: np.ndarray, dst: np.ndarray, batch: int, rows: int, cols: int) -> bool:
-    """Bit-exact GPU uint4 tiled transpose of (batch, rows, cols) complex128 into Metal-owned dst."""
+def exact_transpose_c128(src: np.ndarray, dst: np.ndarray, batch: int, rows: int, cols: int,
+                         exp_shift: int = 0) -> bool:
+    """Bit-exact GPU/NEON tiled transpose of (batch, rows, cols) complex128, with optional 2^exp_shift scale."""
     try:
         lib = library()
-        if not hasattr(lib, "sm_fft_exact_transpose_c128"):
+        src_ptr = src.__array_interface__["data"][0]
+        dst_ptr = dst.__array_interface__["data"][0]
+        if hasattr(lib, "sm_fft_exact_transpose_scale_c128"):
+            status = lib.sm_fft_exact_transpose_scale_c128(
+                _native.context(), src_ptr, dst_ptr, batch, rows, cols, int(exp_shift))
+            return status == _native.SM_OK
+        if exp_shift != 0 or not hasattr(lib, "sm_fft_exact_transpose_c128"):
+            return False
+        status = lib.sm_fft_exact_transpose_c128(_native.context(), src_ptr, dst_ptr, batch, rows, cols)
+        return status == _native.SM_OK
+    except Exception:
+        return False
+
+
+def exact_twiddle_transpose_c128(src: np.ndarray, dst: np.ndarray, m1: int, m2: int, forward: bool) -> bool:
+    """Bit-exact fused ducc0 2-level twiddle multiply + tiled transpose (m2, m1) -> (m1, m2)."""
+    try:
+        lib = library()
+        if not hasattr(lib, "sm_fft_exact_twiddle_transpose_c128"):
             return False
         src_ptr = src.__array_interface__["data"][0]
         dst_ptr = dst.__array_interface__["data"][0]
-        status = lib.sm_fft_exact_transpose_c128(_native.context(), src_ptr, dst_ptr, batch, rows, cols)
+        status = lib.sm_fft_exact_twiddle_transpose_c128(src_ptr, dst_ptr, m1, m2, 1 if forward else 0)
+        return status == _native.SM_OK
+    except Exception:
+        return False
+
+
+def exact_twiddle_rows_c128(data: np.ndarray, row_begin: int, row_end: int, m1: int, m2: int, forward: bool) -> bool:
+    """In-place bit-exact ducc0 2-level twiddle multiply on rows [row_begin, row_end) of (m2, m1) complex128."""
+    try:
+        lib = library()
+        if not hasattr(lib, "sm_fft_exact_twiddle_rows_c128"):
+            return False
+        ptr = data.__array_interface__["data"][0]
+        status = lib.sm_fft_exact_twiddle_rows_c128(ptr, row_begin, row_end, m1, m2, 1 if forward else 0)
+        return status == _native.SM_OK
+    except Exception:
+        return False
+
+
+def exact_twiddle_c128_inplace(data: np.ndarray, m1: int, m2: int, forward: bool) -> bool:
+    """Multi-core in-place bit-exact ducc0 2-level twiddle multiply on (m2, m1) complex128."""
+    try:
+        lib = library()
+        if not hasattr(lib, "sm_fft_exact_twiddle_c128_inplace"):
+            return False
+        ptr = data.__array_interface__["data"][0]
+        status = lib.sm_fft_exact_twiddle_c128_inplace(ptr, m1, m2, 1 if forward else 0)
+        return status == _native.SM_OK
+    except Exception:
+        return False
+
+
+def exact_c2c_pow2_c128(src: np.ndarray, dst: np.ndarray, rows: int, n: int, forward: bool,
+                        twiddle_m2: int = 0, scale: float = 1.0) -> bool:
+    """Bit-exact depth-first L1D NEON complex128 1-D FFT along rows (n in {1024, 2048, 4096})."""
+    try:
+        lib = library()
+        if not hasattr(lib, "sm_fft_exact_c2c_pow2_c128"):
+            return False
+        src_ptr = src.__array_interface__["data"][0]
+        dst_ptr = dst.__array_interface__["data"][0]
+        status = lib.sm_fft_exact_c2c_pow2_c128(
+            src_ptr, dst_ptr, rows, n, 1 if forward else 0, int(twiddle_m2), float(scale))
         return status == _native.SM_OK
     except Exception:
         return False
