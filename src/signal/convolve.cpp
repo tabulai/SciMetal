@@ -2,7 +2,9 @@
 // (reusing sm::detail::dense_correlate), OA/FFT planning, and choose_conv_method.
 #include "fft_conv.hpp"
 #include "fir_cpu.hpp"
+#include "fused_conv.hpp"
 #include "signal_kernels.h"
+#include "core/cpu_neon.hpp"
 #include "core/dense_correlate.hpp"
 #include "core/dense_correlate_kernels.h"
 #include "core/router.hpp"
@@ -10,17 +12,27 @@
 #include "sm/detail/parallel.hpp"
 #if defined(SM_ENABLE_METAL)
 #include "fft/engine.hpp"
+#include "kernels/sm_kernels.h"
 #include "runtime/metal_compute.hpp"
 #endif
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
+#include <cfloat>
 #include <cmath>
 #include <complex>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <numbers>
 #include <string>
 #include <vector>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace sm::detail::signal {
 namespace {
@@ -33,6 +45,422 @@ constexpr double float32_overflow_threshold = 0x1.ffffffp127;
 
 bool overflows_float32(double value) noexcept {
     return std::isfinite(value) && std::fabs(value) >= float32_overflow_threshold;
+}
+
+bool conv2d_can_wait_flag() noexcept {
+    static const bool ok = []() noexcept {
+        const char* val = std::getenv("MTL_SHADER_VALIDATION");
+        if (val && *val && std::strcmp(val, "0") != 0) return false;
+        const char* tr = std::getenv("SCIMETAL_GPU_TRACE");
+        if (tr && *tr && std::strcmp(tr, "0") != 0) return false;
+        return true;
+    }();
+    return ok;
+}
+
+void conv2d_stream_convert_f64_f32(const double* __restrict in, float* __restrict out, uint64_t count,
+                                   bool use_stream, array::ConvertReport& report) noexcept {
+    uint64_t i = 0;
+    double peak = 0.0;
+    bool nonfinite = false;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float64x2_t zero = vdupq_n_f64(0.0);
+    float64x2_t p0 = zero, p1 = zero, p2 = zero, p3 = zero;
+    if (use_stream) {
+        for (; i + 8 <= count; i += 8) {
+            const auto a = cpu::stream_load<float64x2_t>(in + i);
+            const auto b = cpu::stream_load<float64x2_t>(in + i + 4);
+            const float32x4_t f0 = vcvt_high_f32_f64(vcvt_f32_f64(a.a), a.b);
+            const float32x4_t f1 = vcvt_high_f32_f64(vcvt_f32_f64(b.a), b.b);
+            cpu::stream_pair(out + i, vreinterpretq_f64_f32(f0), vreinterpretq_f64_f32(f1));
+            p0 = vmaxq_f64(p0, vabdq_f64(a.a, zero));
+            p1 = vmaxq_f64(p1, vabdq_f64(a.b, zero));
+            p2 = vmaxq_f64(p2, vabdq_f64(b.a, zero));
+            p3 = vmaxq_f64(p3, vabdq_f64(b.b, zero));
+        }
+    } else {
+        for (; i + 8 <= count; i += 8) {
+            const float64x2_t v0 = vld1q_f64(in + i), v1 = vld1q_f64(in + i + 2);
+            const float64x2_t v2 = vld1q_f64(in + i + 4), v3 = vld1q_f64(in + i + 6);
+            vst1q_f32(out + i, vcvt_high_f32_f64(vcvt_f32_f64(v0), v1));
+            vst1q_f32(out + i + 4, vcvt_high_f32_f64(vcvt_f32_f64(v2), v3));
+            p0 = vmaxq_f64(p0, vabdq_f64(v0, zero));
+            p1 = vmaxq_f64(p1, vabdq_f64(v1, zero));
+            p2 = vmaxq_f64(p2, vabdq_f64(v2, zero));
+            p3 = vmaxq_f64(p3, vabdq_f64(v3, zero));
+        }
+    }
+    const float64x2_t pm = vmaxq_f64(vmaxq_f64(p0, p1), vmaxq_f64(p2, p3));
+    const double l0 = vgetq_lane_f64(pm, 0), l1 = vgetq_lane_f64(pm, 1);
+    if (!std::isfinite(l0) || !std::isfinite(l1)) nonfinite = true;
+    else peak = std::max(l0, l1);
+#endif
+    for (; i < count; ++i) {
+        const double x = in[i];
+        out[i] = static_cast<float>(x);
+        const double ax = std::fabs(x);
+        if (!std::isfinite(ax)) nonfinite = true;
+        else if (ax > peak) peak = ax;
+    }
+    report.has_nonfinite |= nonfinite;
+    if (peak >= float32_overflow_threshold) report.overflowed = true;
+    if (peak > report.max_finite) report.max_finite = peak;
+    if (peak > report.max_magnitude) report.max_magnitude = peak;
+}
+
+void conv2d_stream_copy_f32(const float* __restrict in, float* __restrict out, uint64_t count,
+                            bool use_stream) noexcept {
+    uint64_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (use_stream) {
+        for (; i + 16 <= count; i += 16) {
+            const auto a = cpu::stream_load<float32x4_t>(in + i);
+            const auto b = cpu::stream_load<float32x4_t>(in + i + 8);
+            cpu::stream_pair(out + i, vreinterpretq_f64_f32(a.a), vreinterpretq_f64_f32(a.b));
+            cpu::stream_pair(out + i + 8, vreinterpretq_f64_f32(b.a), vreinterpretq_f64_f32(b.b));
+        }
+    } else {
+        for (; i + 16 <= count; i += 16) {
+            vst1q_f32(out + i, vld1q_f32(in + i));
+            vst1q_f32(out + i + 4, vld1q_f32(in + i + 4));
+            vst1q_f32(out + i + 8, vld1q_f32(in + i + 8));
+            vst1q_f32(out + i + 12, vld1q_f32(in + i + 12));
+        }
+    }
+#endif
+    if (i < count) std::memcpy(out + i, in + i, static_cast<size_t>(count - i) * sizeof(float));
+}
+
+// Fast 2-D direct GPU / Heterogeneous GPU+CPU tiled correlation engine for
+// real float32/float64 inputs with kh, kw <= 9. Returns true if handled
+// (either completed into out_result or overflowed and needs CPU fallback
+// via out_overflow_reason). Returns false to fall back to dense_correlate.
+bool try_run_conv2d_gpu_hetero(sm_context* context, const dense_correlate::StencilSpec& spec,
+                               const sm_array& in_arr, const void* corr_weights,
+                               const sm_route_options& route_options,
+                               BufferPtr& out_result, std::string& out_overflow_reason) {
+    const int64_t in_h = static_cast<int64_t>(spec.in_shape.dims[0]);
+    const int64_t in_w = static_cast<int64_t>(spec.in_shape.dims[1]);
+    const int64_t out_h = static_cast<int64_t>(spec.out_shape.dims[0]);
+    const int64_t out_w = static_cast<int64_t>(spec.out_shape.dims[1]);
+    const int64_t kh = static_cast<int64_t>(spec.wshape[0]);
+    const int64_t kw = static_cast<int64_t>(spec.wshape[1]);
+    if (kh <= 0 || kw <= 0 || kh > SM_SIGNAL_CONV2D_MAX_K || kw > SM_SIGNAL_CONV2D_MAX_K) return false;
+    if (in_h > INT32_MAX || in_w > INT32_MAX || out_h > INT32_MAX || out_w > INT32_MAX ||
+        spec.in_shape.elements > INT32_MAX || spec.out_shape.elements > INT32_MAX)
+        return false;
+
+    const bool is_f64 = (spec.out_dtype == SM_FLOAT64);
+    const bool has_const = (spec.mode[0] == dense_correlate::Constant || spec.mode[1] == dense_correlate::Constant);
+    if (has_const) {
+        if (!std::isfinite(spec.cval_real)) return false;
+        if (is_f64 && overflows_float32(spec.cval_real)) {
+            out_overflow_reason = "constant cval exceeds single-precision range; re-routed to CPU";
+            return true;
+        }
+    }
+
+    SMSignalConv2DTileParams base{};
+    base.in_h = static_cast<sm_u32>(in_h);
+    base.in_w = static_cast<sm_u32>(in_w);
+    base.out_h = static_cast<sm_u32>(out_h);
+    base.out_w = static_cast<sm_u32>(out_w);
+    base.kh = static_cast<sm_u32>(kh);
+    base.kw = static_cast<sm_u32>(kw);
+    base.start_y = static_cast<sm_i32>(spec.start[0]);
+    base.start_x = static_cast<sm_i32>(spec.start[1]);
+    base.mode_y = spec.mode[0];
+    base.mode_x = spec.mode[1];
+    base.cval = static_cast<float>(spec.cval_real);
+
+    double gain = 0.0;
+    const int64_t nweights = kh * kw;
+    if (is_f64) {
+        const auto* wd = static_cast<const double*>(corr_weights);
+        for (int64_t i = 0; i < nweights; ++i) {
+            if (!std::isfinite(wd[i])) return false;
+            if (overflows_float32(wd[i])) {
+                out_overflow_reason = "filter weights exceed single-precision range; re-routed to CPU";
+                return true;
+            }
+            const float wf = static_cast<float>(wd[i]);
+            base.weights[i] = wf;
+            gain += std::fabs(static_cast<double>(wf));
+        }
+    } else {
+        const auto* wf = static_cast<const float*>(corr_weights);
+        for (int64_t i = 0; i < nweights; ++i) {
+            if (!std::isfinite(wf[i])) return false;
+            base.weights[i] = wf[i];
+            gain += std::fabs(static_cast<double>(wf[i]));
+        }
+    }
+
+    const bool allow_hetero = (route_options.execution == SM_EXECUTION_AUTO) &&
+                              spec.out_shape.elements >= (uint64_t{1} << 21) &&
+                              out_h >= 256 && in_h >= kh + 64;
+    BufferPtr owned_f32;
+    if (!is_f64) {
+        owned_f32 = find_owned(context, in_arr.data, spec.in_shape.elements * sizeof(float));
+        if (owned_f32 && buffer_residency(owned_f32.get()).async_in_flight) owned_f32.reset();
+    }
+
+    int64_t gpu_r0 = 0, gpu_r1 = out_h, gpu_in_rows = in_h;
+    bool hetero = false;
+    int gpu_pct = is_f64 ? (nweights <= 16 ? 80 : nweights <= 25 ? 85 : static_cast<int>(std::min<int64_t>(95, 100 - 375 / nweights)))
+                         : (nweights <= 16 ? 82 : nweights <= 25 ? 85 : 94);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (allow_hetero && !owned_f32 && gpu_pct > 0 && gpu_pct < 100) {
+        const int64_t wrap_top = (spec.mode[0] == dense_correlate::Wrap && spec.start[0] < 0)
+                                     ? ((-spec.start[0] + 31) & ~int64_t{31})
+                                     : 0;
+        const int64_t max_nonwrap = std::min(out_h, in_h - spec.start[0] - (kh - 1));
+        const int64_t target_end = ((out_h * gpu_pct / 100) & ~int64_t{31});
+        const int64_t cand_end = std::min(target_end, max_nonwrap & ~int64_t{31});
+        if (cand_end >= wrap_top + 128 && cand_end < out_h - 64) {
+            gpu_r0 = wrap_top;
+            gpu_r1 = cand_end;
+            gpu_in_rows = std::min(in_h, gpu_r1 + spec.start[0] + kh - 1);
+            if (gpu_in_rows > 0 && gpu_in_rows <= in_h) hetero = true;
+            else { gpu_r0 = 0; gpu_r1 = out_h; gpu_in_rows = in_h; }
+        }
+    }
+#endif
+
+    const uint64_t out_bytes = spec.out_shape.elements * array::dtype_size(spec.out_dtype);
+    const bool use_flag = conv2d_can_wait_flag();
+    static std::atomic<uint32_t> ticket_seq{1};
+    const uint32_t ticket = use_flag ? [&] {
+        uint32_t t = ticket_seq.fetch_add(1, std::memory_order_relaxed);
+        return t ? t : ticket_seq.fetch_add(1, std::memory_order_relaxed);
+    }() : 0u;
+
+    gpu::doorbell();
+    GpuOperationScope operation(context, true);
+
+    BufferPtr result = array::allocate(context, out_bytes);
+    BufferPtr single_in = std::move(owned_f32);
+    BufferPtr flag_buf;
+    volatile uint32_t* flag_ptr = nullptr;
+    if (use_flag) {
+        flag_buf = allocate_scratch(context, 128, Fill::unfilled);
+        flag_ptr = reinterpret_cast<volatile uint32_t*>(mutable_data(flag_buf.get()));
+        *flag_ptr = 0;
+    }
+
+    const char* kernel = is_f64 ? "sm_signal_conv2d_tile_f64" : "sm_signal_conv2d_tile_f32";
+    MTL::ComputePipelineState* const pso = gpu::resolve_pipeline(kernel);
+    MTL::ComputePipelineState* const sig_pso = use_flag ? gpu::resolve_pipeline("sm_gate_signal") : nullptr;
+
+    std::vector<std::unique_ptr<gpu::Batch>> batches;
+    auto dispatch_rows = [&](gpu::Batch& batch, const sm_buffer* src_buf, int64_t r0, int64_t r1) {
+        if (r0 >= r1) return;
+        SMSignalConv2DTileParams p = base;
+        p.row_begin = static_cast<sm_u32>(r0);
+        p.row_end = static_cast<sm_u32>(r1);
+        gpu::Grid grid;
+        grid.threads[0] = 16;
+        grid.threads[1] = 16;
+        grid.threads[2] = 1;
+        grid.groups[0] = static_cast<uint64_t>((out_w + 63) / 64);
+        grid.groups[1] = static_cast<uint64_t>((r1 - r0 + 31) / 32);
+        grid.groups[2] = 1;
+        const gpu::Binding binds[] = {gpu::bind(src_buf, context), gpu::bind(result.get(), context)};
+        batch.dispatch(pso, &p, sizeof(p), binds, 2, grid);
+    };
+    auto append_signal = [&](gpu::Batch& batch) {
+        if (!use_flag) return;
+        batch.keep_resources();
+        const SMGateParams gp{ticket, 0};
+        const gpu::Binding gb[] = {gpu::bind(flag_buf.get(), context)};
+        batch.dispatch(sig_pso, &gp, sizeof(gp), gb, 1, gpu::Grid{{1, 1, 1}, {1, 1, 1}});
+    };
+
+    array::ConvertReport report{};
+    if (single_in) {
+        batches.push_back(std::make_unique<gpu::Batch>(context));
+        dispatch_rows(*batches.back(), single_in.get(), 0, out_h);
+        append_signal(*batches.back());
+        batches.back()->commit();
+    } else {
+        const uint64_t load_elems = static_cast<uint64_t>(gpu_in_rows) * static_cast<uint64_t>(in_w);
+        const uint64_t load_bytes = load_elems * sizeof(float);
+        const bool use_stream = load_bytes >= (uint64_t{2} << 20);
+        single_in = allocate_scratch(context, load_bytes, Fill::scratch);
+        float* const target = reinterpret_cast<float*>(mutable_data(single_in.get()));
+
+        const int64_t wrap_head = (!hetero && spec.mode[0] == dense_correlate::Wrap && spec.start[0] < 0)
+                                      ? std::min(out_h, ((-spec.start[0] + 31) & ~int64_t{31}))
+                                      : 0;
+        const uint32_t bands = (load_elems >= (uint64_t{1} << 21) && gpu_in_rows >= 256) ? 2u : 1u;
+
+        if (bands > 1) {
+            constexpr uint32_t max_bands = 4;
+            std::array<uint64_t, max_bands + 1> band_row{};
+            if (bands == 2) {
+                band_row[0] = 0;
+                band_row[1] = static_cast<uint64_t>(gpu_in_rows) * 52 / 100;
+                band_row[2] = static_cast<uint64_t>(gpu_in_rows);
+            } else {
+                for (uint32_t b = 0; b <= bands; ++b) {
+                    band_row[b] = (b == bands) ? static_cast<uint64_t>(gpu_in_rows)
+                                               : (static_cast<uint64_t>(gpu_in_rows) * b / bands);
+                }
+            }
+            const uint64_t chunk_rows = std::max<uint64_t>(1, (uint64_t{1} << 16) / std::max<uint64_t>(1, static_cast<uint64_t>(in_w)));
+            std::array<uint64_t, max_bands + 1> first_chunk{};
+            std::array<std::atomic<uint64_t>, max_bands> left{};
+            for (uint32_t b = 0; b < bands; ++b) {
+                const uint64_t rows_b = band_row[b + 1] - band_row[b];
+                const uint64_t chunks = (rows_b + chunk_rows - 1) / chunk_rows;
+                first_chunk[b + 1] = first_chunk[b] + chunks;
+                left[b].store(chunks, std::memory_order_relaxed);
+            }
+            std::array<array::ConvertReport, parallel::max_lanes> seen{};
+            std::atomic<uint64_t> next{0};
+            std::mutex ready_mutex;
+            uint32_t announced = 0;
+            int64_t dispatched_end = hetero ? gpu_r0 : wrap_head;
+            std::atomic<bool> failed{false};
+
+            parallel::run_lanes(parallel::choose_lanes(load_elems, uint64_t{1} << 17), [&](unsigned lane) {
+                uint32_t band = 0;
+                for (;;) {
+                    const uint64_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= first_chunk[bands] || failed.load(std::memory_order_relaxed)) return;
+                    while (idx >= first_chunk[band + 1]) ++band;
+                    const uint64_t r0 = band_row[band] + (idx - first_chunk[band]) * chunk_rows;
+                    const uint64_t r1 = std::min(r0 + chunk_rows, band_row[band + 1]);
+                    const uint64_t off = r0 * static_cast<uint64_t>(in_w);
+                    const uint64_t cnt = (r1 - r0) * static_cast<uint64_t>(in_w);
+                    if (is_f64)
+                        conv2d_stream_convert_f64_f32(static_cast<const double*>(in_arr.data) + off, target + off, cnt,
+                                                      use_stream, seen[lane]);
+                    else
+                        conv2d_stream_copy_f32(static_cast<const float*>(in_arr.data) + off, target + off, cnt, use_stream);
+                    if (use_stream) std::atomic_thread_fence(std::memory_order_release);
+                    if (left[band].fetch_sub(1, std::memory_order_acq_rel) != 1) continue;
+                    std::lock_guard lock(ready_mutex);
+                    uint32_t complete = announced;
+                    while (complete < bands && left[complete].load(std::memory_order_acquire) == 0) ++complete;
+                    if (complete == announced) continue;
+                    announced = complete;
+                    const bool is_last = (complete == bands);
+                    const int64_t loaded_rows = static_cast<int64_t>(band_row[complete]);
+                    int64_t ready_end = gpu_r1;
+                    if (!is_last) {
+                        const int64_t max_r = loaded_rows - spec.start[0] - kh + 1;
+                        ready_end = std::clamp<int64_t>(
+                            gpu_r0 + ((std::max<int64_t>(0, max_r - gpu_r0)) / 32) * 32, dispatched_end, gpu_r1);
+                    }
+                    if (!is_last && ready_end <= dispatched_end) continue;
+                    try {
+                        batches.push_back(std::make_unique<gpu::Batch>(context));
+                        gpu::Batch& batch = *batches.back();
+                        if (use_flag) batch.keep_resources();
+                        dispatch_rows(batch, single_in.get(), dispatched_end, ready_end);
+                        if (is_last && wrap_head > 0) dispatch_rows(batch, single_in.get(), 0, wrap_head);
+                        dispatched_end = std::max(dispatched_end, ready_end);
+                        if (is_last) append_signal(batch);
+                        batch.commit();
+                    } catch (...) {
+                        failed.store(true, std::memory_order_relaxed);
+                        throw;
+                    }
+                }
+            });
+            if (is_f64) {
+                for (const auto& s : seen) {
+                    report.overflowed |= s.overflowed;
+                    report.has_nonfinite |= s.has_nonfinite;
+                    report.max_finite = std::max(report.max_finite, s.max_finite);
+                    report.max_magnitude = std::max(report.max_magnitude, s.max_magnitude);
+                }
+            }
+        } else {
+            std::array<array::ConvertReport, parallel::max_lanes> seen{};
+            parallel::parallel_for(load_elems, uint64_t{1} << 17, [&](unsigned lane, uint64_t b, uint64_t e) {
+                if (is_f64)
+                    conv2d_stream_convert_f64_f32(static_cast<const double*>(in_arr.data) + b, target + b, e - b,
+                                                  use_stream, seen[lane]);
+                else
+                    conv2d_stream_copy_f32(static_cast<const float*>(in_arr.data) + b, target + b, e - b, use_stream);
+            });
+            if (use_stream) std::atomic_thread_fence(std::memory_order_release);
+            if (is_f64) {
+                for (const auto& s : seen) {
+                    report.overflowed |= s.overflowed;
+                    report.has_nonfinite |= s.has_nonfinite;
+                    report.max_finite = std::max(report.max_finite, s.max_finite);
+                    report.max_magnitude = std::max(report.max_magnitude, s.max_magnitude);
+                }
+            }
+            batches.push_back(std::make_unique<gpu::Batch>(context));
+            dispatch_rows(*batches.back(), single_in.get(), gpu_r0, gpu_r1);
+            append_signal(*batches.back());
+            batches.back()->commit();
+        }
+    }
+
+    // While the GPU computes [gpu_r0, gpu_r1), all 16 performance cores compute
+    // the remaining rows directly from float64/float32 input -> result!
+    if (hetero) {
+        const Fir2D fir2d{in_h, in_w, out_h, out_w, kh, kw, spec.start[0], spec.start[1],
+                          spec.mode[0], spec.cval_real, true};
+        void* const out_ptr = mutable_data(result.get());
+        if (is_f64) {
+            if (gpu_r0 > 0)
+                run_fir2d_fast_f64_range(fir2d, static_cast<const double*>(in_arr.data), base.weights,
+                                         static_cast<double*>(out_ptr), 0, gpu_r0,
+                                         report.max_finite, report.has_nonfinite, report.overflowed);
+            run_fir2d_fast_f64_range(fir2d, static_cast<const double*>(in_arr.data), base.weights,
+                                     static_cast<double*>(out_ptr), gpu_r1, out_h,
+                                     report.max_finite, report.has_nonfinite, report.overflowed);
+            report.max_magnitude = std::max(report.max_magnitude, report.max_finite);
+        } else {
+            if (gpu_r0 > 0)
+                run_fir2d_fast_f32_range(fir2d, static_cast<const float*>(in_arr.data), base.weights,
+                                         static_cast<float*>(out_ptr), 0, gpu_r0);
+            run_fir2d_fast_f32_range(fir2d, static_cast<const float*>(in_arr.data), base.weights,
+                                     static_cast<float*>(out_ptr), gpu_r1, out_h);
+        }
+    }
+
+    if (use_flag && !batches.empty()) {
+        batches.back()->wait_flag(flag_ptr, ticket);
+#if defined(__aarch64__)
+        __builtin_arm_dmb(0xF);
+#endif
+        for (size_t i = 0; i + 1 < batches.size(); ++i) batches[i]->wait_flag(flag_ptr, ticket);
+    } else {
+        for (auto& b : batches) b->wait();
+    }
+
+    if (is_f64) {
+        if (report.has_nonfinite) return false; // fall back to dense::run_gpu for exact NaN/Inf handling
+        if (const char* err = report.filter_input_range_error()) {
+            out_overflow_reason = err;
+            return true;
+        }
+        double m = std::fabs(static_cast<double>(static_cast<float>(report.max_finite)));
+        constexpr double u = 0x1p-24;
+        double e = u * m;
+        if (has_const && std::isfinite(spec.cval_real)) {
+            const double cr = std::fabs(static_cast<double>(static_cast<float>(spec.cval_real)));
+            if (cr > m) m = cr;
+            e = std::max(e, u * cr);
+        }
+        e = gain * e + static_cast<double>(nweights + 3) * u * gain * m;
+        m *= gain;
+        if (!std::isfinite(m + e) || m + e >= float32_overflow_threshold) {
+            out_overflow_reason = "float64 dense filter gain overflowed float32; re-routed to CPU";
+            return true;
+        }
+    }
+
+    operation.complete();
+    out_result = std::move(result);
+    return true;
 }
 #endif
 
@@ -345,6 +773,13 @@ uint32_t choose_conv_method_impl(sm_context* context, uint32_t out_dtype, const 
                                        : 1.0;
         const double pocket_factor = (is_d ? 2.2 : 1.3) * (is_c ? 1.6 : 1.0);
         fft_cost_ns = 150e3 + single_elems * single_log * 0.25 * pocket_factor / eff_threads;
+#if defined(__ARM_NEON)
+        // Native multi-threaded double-precision CPU fused FFT / overlap-save (1-D & 2-D).
+        if (is_d && ndim <= 2 && fft_plan.effective_fft_elements >= (uint64_t{1} << 16)) {
+            const double native_cpu_fft_ns = 60e3 + eff_elems * (is_c ? 0.90 : 0.45);
+            fft_cost_ns = std::min(fft_cost_ns, native_cpu_fft_ns);
+        }
+#endif
         (void)log2n;
     }
 
@@ -565,19 +1000,48 @@ sm_status sm_signal_fftconvolve(sm_context* context, const sm_array* in1, const 
         const uint32_t out_dtype = sig::promote_dtype(in1->dtype, in2->dtype);
 #if defined(SM_ENABLE_METAL)
         const sm::detail::fft::Limits limits = sm::detail::fft::device_limits();
+#else
+        const sm::detail::fft::Limits limits{};
+#endif
         const bool allow_oa = options->overlap_add != 0;
         const sig::FftConvPlan plan = sig::plan_fft_conv(
             s1, s2, out_dtype, options->mode, options->correlate != 0,
             allow_oa, allow_oa, options->axes, options->axis_count, limits);
+
+        // Strict double-precision FFT / overlap-add convolution on CPU performance cores.
+        // Small 1-D non-OA calls stay with SciPy's threaded fallback per API/test contract.
+        if (route_options->precision == SM_PRECISION_STRICT && array::is_double(out_dtype) &&
+            route_options->execution == SM_EXECUTION_AUTO && plan.axis_count > 0) {
+            uint64_t full_est = 1;
+            for (uint32_t d = 0; d < plan.ndim; ++d) {
+                const uint64_t ext = (plan.axis_mask & (1u << d)) ? (plan.s1.dims[d] + plan.s2.dims[d] - 1)
+                                                                  : std::max(plan.s1.dims[d], plan.s2.dims[d]);
+                full_est = sig::saturating_mul(full_est, ext);
+            }
+            const bool eligible = allow_oa || (plan.ndim == 2 && plan.axis_count == 2) ||
+                                  full_est >= (uint64_t{1} << 20);
+            if (eligible) {
+                const auto problem = plan.swapped ? sig::fused::describe(*in2, *in1, plan)
+                                                  : sig::fused::describe(*in1, *in2, plan);
+                if (problem) {
+                    uint32_t compute_dtype = out_dtype;
+                    sm::detail::BufferPtr result =
+                        sig::fused::run_cpu(context, *problem, INFINITY, /*exact=*/true, compute_dtype);
+                    if (result) {
+                        array::publish(out, std::move(result), out_dtype, plan.out_shape);
+                        array::report(info, SM_EXECUTION_CPU, compute_dtype, "");
+                        return;
+                    }
+                }
+            }
+            throw Error(SM_ENOTSUP, "strict precision keeps this double-precision FFT convolution on SciPy");
+        }
+#if defined(SM_ENABLE_METAL)
         uint32_t engine = SM_EXECUTION_GPU, compute_dtype = array::single_of(out_dtype);
         sm::detail::BufferPtr result = sig::run_fft_conv(context, *in1, *in2, plan, *route_options, engine, compute_dtype);
         array::publish(out, std::move(result), out_dtype, plan.out_shape);
         array::report(info, engine, compute_dtype, "");
 #else
-        const sm::detail::fft::Limits limits{};
-        const bool allow_oa = options->overlap_add != 0;
-        (void)sig::plan_fft_conv(s1, s2, out_dtype, options->mode, options->correlate != 0,
-                                 allow_oa, allow_oa, options->axes, options->axis_count, limits);
         throw Error(SM_ENOTSUP, "this build has no GPU engine and there is no native CPU FFT convolution");
 #endif
     });
@@ -693,6 +1157,35 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
 #endif
 
         if (method == SM_SIGNAL_METHOD_FFT) {
+            if (route_options->precision == SM_PRECISION_STRICT && array::is_double(out_dtype) &&
+                route_options->execution != SM_EXECUTION_GPU) {
+#if defined(SM_ENABLE_METAL)
+                const sm::detail::fft::Limits limits = sm::detail::fft::device_limits();
+#else
+                const sm::detail::fft::Limits limits{};
+#endif
+                const bool allow_oa = (options->method == SM_SIGNAL_METHOD_AUTO);
+                const sig::FftConvPlan plan = sig::plan_fft_conv(
+                    s1, s2, out_dtype, options->mode, options->correlate != 0,
+                    allow_oa, /*force_oa=*/false, nullptr, 0, limits, options->center);
+                if (plan.axis_count == 0) {
+                    throw Error(SM_ENOTSUP, "no axes to transform with FFT; SciPy is used");
+                }
+                const auto problem = plan.swapped ? sig::fused::describe(*in2, *in1, plan)
+                                                  : sig::fused::describe(*in1, *in2, plan);
+                if (problem) {
+                    uint32_t compute_dtype = out_dtype;
+                    sm::detail::BufferPtr result =
+                        sig::fused::run_cpu(context, *problem, INFINITY, /*exact=*/true, compute_dtype);
+                    if (result) {
+                        array::publish(out, std::move(result), out_dtype, plan.out_shape);
+                        array::report(info, SM_EXECUTION_CPU, compute_dtype, "");
+                        if (info) info->reserved[0] = SM_SIGNAL_ROUTE_FFT;
+                        return;
+                    }
+                }
+                throw Error(SM_ENOTSUP, "strict double-precision FFT convolution delegates to SciPy");
+            }
 #if defined(SM_ENABLE_METAL)
             const sm::detail::fft::Limits limits = sm::detail::fft::device_limits();
             const bool allow_oa = (options->method == SM_SIGNAL_METHOD_AUTO);
@@ -793,7 +1286,7 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
 
         if (scipy_fir) {
             spec.weights = k_arr.data;
-            auto result = dense::run_scipy_fir(context, spec, in_arr.data, options->correlate != 0);
+            sm::detail::BufferPtr result = dense::run_scipy_fir(context, spec, in_arr.data, options->correlate != 0);
             if (rev_conj_out)
                 sig::reverse_conj_cpu(sm::detail::mutable_data(result.get()), out_shape.elements, out_dtype, false);
             array::publish(out, std::move(result), out_dtype, out_shape);
@@ -804,6 +1297,62 @@ static sm_status signal_convolve(sm_context* context, const sm_array* in1, const
         std::vector<uint8_t> weight_buf;
         sig::copy_kernel_weights(k_arr, k_sh, options->correlate != 0, weight_buf);
         spec.weights = weight_buf.data();
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        // Small/medium float32 2-D direct convolution on CPU beats GPU launch overhead.
+        if (ndim == 2 && !rev_conj_out && route_options->execution == SM_EXECUTION_AUTO &&
+            route_options->precision != SM_PRECISION_STRICT &&
+            out_dtype == SM_FLOAT32 && in_arr.dtype == SM_FLOAT32 && k_arr.dtype == SM_FLOAT32 &&
+            k_sh.dims[0] <= 9 && k_sh.dims[1] <= 9 &&
+            out_shape.elements >= (uint64_t{1} << 15) && out_shape.elements <= (uint64_t{1} << 20)) {
+            const sig::Fir2D fir2d{
+                static_cast<int64_t>(in_sh.dims[0]), static_cast<int64_t>(in_sh.dims[1]),
+                static_cast<int64_t>(out_shape.dims[0]), static_cast<int64_t>(out_shape.dims[1]),
+                static_cast<int64_t>(k_sh.dims[0]), static_cast<int64_t>(k_sh.dims[1]),
+                spec.start[0], spec.start[1], spec.mode[0], spec.cval_real, true};
+            sm::detail::BufferPtr result = array::allocate(context, out_shape.elements * sizeof(float));
+            sig::run_fir2d_fast_f32(fir2d, static_cast<const float*>(in_arr.data),
+                                    reinterpret_cast<const float*>(weight_buf.data()),
+                                    reinterpret_cast<float*>(sm::detail::mutable_data(result.get())));
+            array::publish(out, std::move(result), out_dtype, out_shape);
+            array::report(info, SM_EXECUTION_CPU, SM_FLOAT32, "");
+            return;
+        }
+#endif
+
+#if defined(SM_ENABLE_METAL)
+        // Fast GPU / Heterogeneous GPU+CPU tiled 2-D direct engine for real
+        // float32/float64 convolutions with kh, kw <= 9.
+        if (ndim == 2 && !rev_conj_out && sig::gpu_available(context) &&
+            route_options->execution != SM_EXECUTION_CPU &&
+            route_options->precision != SM_PRECISION_STRICT &&
+            in_arr.dtype == out_dtype && k_arr.dtype == out_dtype &&
+            (out_dtype == SM_FLOAT32 || out_dtype == SM_FLOAT64) &&
+            k_sh.dims[0] <= SM_SIGNAL_CONV2D_MAX_K && k_sh.dims[1] <= SM_SIGNAL_CONV2D_MAX_K &&
+            (route_options->execution == SM_EXECUTION_GPU ||
+             sig::saturating_mul(out_shape.elements, k_sh.elements) >= (uint64_t{1} << 22))) {
+            sm::detail::BufferPtr fast_res;
+            std::string overflow_reason;
+            if (sig::try_run_conv2d_gpu_hetero(context, spec, in_arr, weight_buf.data(), *route_options,
+                                               fast_res, overflow_reason)) {
+                if (fast_res) {
+                    array::publish(out, std::move(fast_res), out_dtype, out_shape);
+                    array::report(info, SM_EXECUTION_GPU, SM_FLOAT32, "");
+                    return;
+                }
+                if (route_options->execution != SM_EXECUTION_AUTO) {
+                    throw Error(SM_ENOTSUP, overflow_reason.empty()
+                                                ? "values exceed single-precision range; forced GPU cannot fall back to CPU"
+                                                : overflow_reason);
+                }
+                const dense::TapTable taps = dense::build_taps(spec);
+                fast_res = dense::run_cpu(context, spec, taps, in_arr.data);
+                array::publish(out, std::move(fast_res), out_dtype, out_shape);
+                array::report(info, SM_EXECUTION_CPU, out_dtype, overflow_reason.c_str());
+                return;
+            }
+        }
+#endif
 
         // One axis, one real dtype, only samples that exist: an engine of its own.
         const bool fir_applies = ndim == 1 && (out_dtype == SM_FLOAT32 || out_dtype == SM_FLOAT64) &&

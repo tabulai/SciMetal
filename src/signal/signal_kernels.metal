@@ -414,3 +414,256 @@ kernel void sm_signal_sos_response(constant SMSignalSOSParams& p [[buffer(0)]],
     }
     response[i] = h;
 }
+
+static inline int sm_signal_extend(int pos, int length, uint mode) {
+    if (pos >= 0 && pos < length) return pos;
+    if (mode == 0u) return pos < 0 ? 0 : length - 1;
+    if (mode == 1u) {
+        if (pos >= -length && pos < 0) return pos + length;
+        if (pos >= length && pos < 2 * length) return pos - length;
+        const int m = pos % length;
+        return m < 0 ? m + length : m;
+    }
+    if (mode == 2u) {
+        if (pos >= -length && pos < 0) return -1 - pos;
+        if (pos >= length && pos < 2 * length) return 2 * length - 1 - pos;
+        const int period = 2 * length;
+        int m = pos % period;
+        if (m < 0) m += period;
+        return m < length ? m : period - 1 - m;
+    }
+    if (mode == 3u) {
+        if (length == 1) return 0;
+        if (pos > -length && pos < 0) return -pos;
+        if (pos >= length && pos <= 2 * length - 2) return 2 * length - 2 - pos;
+        const int period = 2 * length - 2;
+        int m = pos % period;
+        if (m < 0) m += period;
+        return m < length ? m : period - m;
+    }
+    return -1;
+}
+
+static inline void sm_signal_widen4(float4 value, thread uint4& low, thread uint4& high) {
+    const uint4 bits = as_type<uint4>(value);
+    const uint4 sign = bits & 0x80000000u;
+    const uint4 exponent = (bits >> 23) & 0xFFu;
+    uint4 fraction = bits & 0x007FFFFFu;
+    high = sign | ((exponent + 896u) << 20) | (fraction >> 3);
+    if (any(exponent == 0u || exponent == 0xFFu)) {
+        const uint4 shift = clz(fraction) - 8u;
+        const uint4 normal = (fraction << shift) & 0x007FFFFFu;
+        const uint4 tiny = select(sign | ((897u - shift) << 20) | (normal >> 3), sign, fraction == 0u);
+        const uint4 nonfinite = sign | 0x7FF00000u | select(uint4(0u), uint4(0x00080000u), fraction != 0u) |
+                                (fraction >> 3);
+        high = select(select(high, tiny, exponent == 0u), nonfinite, exponent == 0xFFu);
+        fraction = select(fraction, select(normal, uint4(0u), fraction == 0u), exponent == 0u);
+    }
+    low = fraction << 29;
+}
+
+static inline void sm_signal_store4_f64(device uint2* dst, uint at, float4 value, uint count) {
+    uint4 low, high;
+    sm_signal_widen4(value, low, high);
+    device uint2* target = dst + at;
+    if (count >= 4u) {
+        *(device packed_uint4*)target = packed_uint4(low.x, high.x, low.y, high.y);
+        *(device packed_uint4*)(target + 2) = packed_uint4(low.z, high.z, low.w, high.w);
+    } else {
+        for (uint c = 0u; c < count; ++c) target[c] = uint2(low[c], high[c]);
+    }
+}
+
+static inline void sm_signal_store4_f32(device float* dst, uint at, float4 value, uint count) {
+    device float* target = dst + at;
+    if (count >= 4u) {
+        *(device packed_float4*)target = packed_float4(value);
+    } else {
+        for (uint c = 0u; c < count; ++c) target[c] = value[c];
+    }
+}
+
+// Each (16, 16) threadgroup produces 32 output rows x 64 output columns
+// (2 rows x 4 columns per thread) for 2-D real correlation with kh, kw <= 9.
+template <bool Widen>
+static inline void sm_signal_conv2d_tile_impl(constant SMSignalConv2DTileParams& p,
+                                              device const float* src,
+                                              device uchar* dst,
+                                              threadgroup float4* tile,
+                                              uint2 group,
+                                              uint2 tid,
+                                              uint tindex) {
+    const uint g_row0 = p.row_begin + group.y * 32u;
+    const uint g_col0 = group.x * 64u;
+    const uint rows_out = min(32u, p.row_end > g_row0 ? (p.row_end - g_row0) : 0u);
+    const uint rows_in = rows_out + p.kh - 1u;
+    const uint pitch = 16u + ((p.kw + 2u) >> 2); // 16..18 float4s per tile row
+    const int in_y0 = int(g_row0) + p.start_y;
+    const int in_x0 = int(g_col0) + p.start_x;
+    const int ih = int(p.in_h), iw = int(p.in_w);
+    const bool inside = in_y0 >= 0 && in_y0 + int(rows_in) <= ih &&
+                        in_x0 >= 0 && in_x0 + int(pitch * 4u) <= iw;
+    const uint total_f4 = rows_in * pitch;
+
+    if (inside) {
+        for (uint k = tindex; k < total_f4; k += 256u) {
+            const uint r = k / pitch;
+            const uint c = k - r * pitch;
+            const ulong off = ulong(in_y0 + int(r)) * ulong(p.in_w) + ulong(in_x0 + int(c * 4u));
+            tile[k] = float4(*(device const packed_float4*)(src + off));
+        }
+    } else {
+        for (uint k = tindex; k < total_f4; k += 256u) {
+            const uint r = k / pitch;
+            const uint c = k - r * pitch;
+            const int ey = sm_signal_extend(in_y0 + int(r), ih, p.mode_y);
+            const int x = in_x0 + int(c * 4u);
+            float4 v = float4(p.cval);
+            if (ey >= 0) {
+                const ulong row_off = ulong(ey) * ulong(p.in_w);
+                if (x >= 0 && x + 4 <= iw) {
+                    v = float4(*(device const packed_float4*)(src + row_off + ulong(x)));
+                } else {
+                    for (int lane = 0; lane < 4; ++lane) {
+                        const int ex = sm_signal_extend(x + lane, iw, p.mode_x);
+                        if (ex >= 0) v[lane] = src[row_off + ulong(ex)];
+                    }
+                }
+            }
+            tile[k] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint out_x = g_col0 + tid.x * 4u;
+    const uint out_y0 = g_row0 + tid.y * 2u;
+    const uint out_y1 = out_y0 + 1u;
+    if (out_x >= p.out_w || out_y0 >= p.row_end) return;
+
+    threadgroup const float4* row = tile + (tid.y * 2u) * pitch + tid.x;
+    float4 acc0 = -0.0f;
+    float4 acc1 = -0.0f;
+
+    if (p.kh == 5u && p.kw == 5u) {
+        {
+            const float4 a = row[0], b = row[1];
+            acc0 = fma(a, p.weights[0], acc0);
+            acc0 = fma(float4(a.yzw, b.x), p.weights[1], acc0);
+            acc0 = fma(float4(a.zw, b.xy), p.weights[2], acc0);
+            acc0 = fma(float4(a.w, b.xyz), p.weights[3], acc0);
+            acc0 = fma(b, p.weights[4], acc0);
+        }
+        for (uint ky = 1u; ky < 5u; ++ky) {
+            threadgroup const float4* r = row + ky * pitch;
+            const float4 a = r[0], b = r[1];
+            const float4 s1 = float4(a.yzw, b.x);
+            const float4 s2 = float4(a.zw, b.xy);
+            const float4 s3 = float4(a.w, b.xyz);
+            const uint wa = ky * 5u;
+            const uint wb = (ky - 1u) * 5u;
+            acc0 = fma(a, p.weights[wa + 0u], acc0);
+            acc1 = fma(a, p.weights[wb + 0u], acc1);
+            acc0 = fma(s1, p.weights[wa + 1u], acc0);
+            acc1 = fma(s1, p.weights[wb + 1u], acc1);
+            acc0 = fma(s2, p.weights[wa + 2u], acc0);
+            acc1 = fma(s2, p.weights[wb + 2u], acc1);
+            acc0 = fma(s3, p.weights[wa + 3u], acc0);
+            acc1 = fma(s3, p.weights[wb + 3u], acc1);
+            acc0 = fma(b, p.weights[wa + 4u], acc0);
+            acc1 = fma(b, p.weights[wb + 4u], acc1);
+        }
+        {
+            threadgroup const float4* r = row + 5u * pitch;
+            const float4 a = r[0], b = r[1];
+            acc1 = fma(a, p.weights[20], acc1);
+            acc1 = fma(float4(a.yzw, b.x), p.weights[21], acc1);
+            acc1 = fma(float4(a.zw, b.xy), p.weights[22], acc1);
+            acc1 = fma(float4(a.w, b.xyz), p.weights[23], acc1);
+            acc1 = fma(b, p.weights[24], acc1);
+        }
+    } else if (p.kw == 3u) {
+        {
+            const float4 a = row[0], b = row[1];
+            acc0 = fma(a, p.weights[0], acc0);
+            acc0 = fma(float4(a.yzw, b.x), p.weights[1], acc0);
+            acc0 = fma(float4(a.zw, b.xy), p.weights[2], acc0);
+        }
+        for (uint ky = 1u; ky < p.kh; ++ky) {
+            threadgroup const float4* r = row + ky * pitch;
+            const float4 a = r[0], b = r[1];
+            const float4 s1 = float4(a.yzw, b.x);
+            const float4 s2 = float4(a.zw, b.xy);
+            const uint wa = ky * 3u;
+            const uint wb = (ky - 1u) * 3u;
+            acc0 = fma(a, p.weights[wa + 0u], acc0);
+            acc1 = fma(a, p.weights[wb + 0u], acc1);
+            acc0 = fma(s1, p.weights[wa + 1u], acc0);
+            acc1 = fma(s1, p.weights[wb + 1u], acc1);
+            acc0 = fma(s2, p.weights[wa + 2u], acc0);
+            acc1 = fma(s2, p.weights[wb + 2u], acc1);
+        }
+        {
+            threadgroup const float4* r = row + p.kh * pitch;
+            const float4 a = r[0], b = r[1];
+            const uint wb = (p.kh - 1u) * 3u;
+            acc1 = fma(a, p.weights[wb + 0u], acc1);
+            acc1 = fma(float4(a.yzw, b.x), p.weights[wb + 1u], acc1);
+            acc1 = fma(float4(a.zw, b.xy), p.weights[wb + 2u], acc1);
+        }
+    } else {
+        for (uint ky = 0u; ky <= p.kh; ++ky) {
+            threadgroup const float4* r = row + ky * pitch;
+            const float4 a0 = r[0];
+            const float4 a1 = (p.kw > 1u) ? r[1] : float4(0.0f);
+            const float4 a2 = (p.kw > 5u) ? r[2] : float4(0.0f);
+            const bool do0 = ky < p.kh;
+            const bool do1 = ky > 0u;
+            const uint wa = ky * p.kw;
+            const uint wb = (ky - 1u) * p.kw;
+            for (uint kx = 0u; kx < p.kw; ++kx) {
+                float4 s;
+                if (kx == 0u) s = a0;
+                else if (kx == 1u) s = float4(a0.yzw, a1.x);
+                else if (kx == 2u) s = float4(a0.zw, a1.xy);
+                else if (kx == 3u) s = float4(a0.w, a1.xyz);
+                else if (kx == 4u) s = a1;
+                else if (kx == 5u) s = float4(a1.yzw, a2.x);
+                else if (kx == 6u) s = float4(a1.zw, a2.xy);
+                else if (kx == 7u) s = float4(a1.w, a2.xyz);
+                else s = a2;
+                if (do0) acc0 = fma(s, p.weights[wa + kx], acc0);
+                if (do1) acc1 = fma(s, p.weights[wb + kx], acc1);
+            }
+        }
+    }
+
+    const uint count = min(4u, p.out_w - out_x);
+    const uint at0 = out_y0 * p.out_w + out_x;
+    if (Widen) {
+        sm_signal_store4_f64((device uint2*)dst, at0, acc0, count);
+        if (out_y1 < p.row_end) sm_signal_store4_f64((device uint2*)dst, at0 + p.out_w, acc1, count);
+    } else {
+        sm_signal_store4_f32((device float*)dst, at0, acc0, count);
+        if (out_y1 < p.row_end) sm_signal_store4_f32((device float*)dst, at0 + p.out_w, acc1, count);
+    }
+}
+
+kernel void sm_signal_conv2d_tile_f32(constant SMSignalConv2DTileParams& p [[buffer(0)]],
+                                      device const float* src [[buffer(1)]],
+                                      device uchar* dst [[buffer(2)]],
+                                      uint2 group [[threadgroup_position_in_grid]],
+                                      uint2 tid [[thread_position_in_threadgroup]],
+                                      uint tindex [[thread_index_in_threadgroup]]) {
+    threadgroup float4 tile[40 * 18];
+    sm_signal_conv2d_tile_impl<false>(p, src, dst, tile, group, tid, tindex);
+}
+
+kernel void sm_signal_conv2d_tile_f64(constant SMSignalConv2DTileParams& p [[buffer(0)]],
+                                      device const float* src [[buffer(1)]],
+                                      device uchar* dst [[buffer(2)]],
+                                      uint2 group [[threadgroup_position_in_grid]],
+                                      uint2 tid [[thread_position_in_threadgroup]],
+                                      uint tindex [[thread_index_in_threadgroup]]) {
+    threadgroup float4 tile[40 * 18];
+    sm_signal_conv2d_tile_impl<true>(p, src, dst, tile, group, tid, tindex);
+}

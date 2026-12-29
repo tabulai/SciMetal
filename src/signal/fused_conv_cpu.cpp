@@ -10,12 +10,17 @@
 #include "fused_conv.hpp"
 
 #if defined(__ARM_NEON)
+#include "core/cpu_neon.hpp"
 #include "lane_fft.hpp"
 #include "sm/detail/parallel.hpp"
 
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unistd.h>
+#include <vector>
 
 namespace sm::detail::signal::fused {
 namespace {
@@ -241,9 +246,11 @@ template <class T> Plan make_plan(const Problem& p) {
         }
         return best;
     }
-    for (const Cut& x : cuts(p.cols, p.scalars()))
+    for (const Cut& x : cuts(p.cols, p.scalars())) {
+        const double l1_factor = (x.overlap() && x.points() * point_scalars<T> * static_cast<int64_t>(sizeof(T)) > (96 << 10)) ? 1.35 : 1.0;
         consider(Plan::Line, x, {},
-                 {{1 + ceil_div(x.blocks, L), static_cast<double>(x.points()) * (2 * passes(x.log2) + product_cycles + 2 * block_io_cycles)}});
+                 {{1 + ceil_div(x.blocks, L), static_cast<double>(x.points()) * (2 * passes(x.log2) * l1_factor + product_cycles + 2 * block_io_cycles)}});
+    }
     for (int down = 4; down <= max_log2; ++down) {
         for (int across = 6; across <= max_log2; across += 2) {
             Cut x, y;
@@ -288,28 +295,105 @@ void run_phases(unsigned lanes, const std::array<int64_t, Phases>& items, const 
                 own += end - begin;
             }
             if (phase + 1 == Phases) return;
+            std::atomic_thread_fence(std::memory_order_release);
             if (own) counter.done.fetch_add(own, std::memory_order_release);
             for (parallel::Patience patience; counter.done.load(std::memory_order_acquire) < total;) patience.pause();
         }
     });
 }
 
+struct HostScratchPool {
+    struct Entry {
+        void* ptr = nullptr;
+        size_t cap = 0;
+    };
+    std::mutex mu;
+    std::vector<Entry> free_list;
+    size_t total_bytes = 0;
+    static constexpr size_t max_entries = 8;
+    static constexpr size_t max_total_bytes = size_t{1280} << 20;
+
+    ~HostScratchPool() {
+        for (const Entry& e : free_list) std::free(e.ptr);
+    }
+    Entry acquire(size_t bytes) {
+        const size_t want = (bytes + 16383) & ~size_t{16383};
+        {
+            std::lock_guard lock(mu);
+            size_t best_idx = free_list.size();
+            size_t best_cap = SIZE_MAX;
+            for (size_t i = 0; i < free_list.size(); ++i) {
+                if (free_list[i].cap >= want && free_list[i].cap <= want + want / 2 + (size_t{1} << 20) &&
+                    free_list[i].cap < best_cap) {
+                    best_cap = free_list[i].cap;
+                    best_idx = i;
+                }
+            }
+            if (best_idx < free_list.size()) {
+                Entry e = free_list[best_idx];
+                free_list[best_idx] = free_list.back();
+                free_list.pop_back();
+                total_bytes -= e.cap;
+                return e;
+            }
+        }
+        void* p = nullptr;
+        if (posix_memalign(&p, 16384, want) != 0 || !p) throw std::bad_alloc();
+        return {p, want};
+    }
+    void release(Entry e) noexcept {
+        if (!e.ptr) return;
+        std::lock_guard lock(mu);
+        if (e.cap <= max_total_bytes) {
+            while (free_list.size() >= max_entries || total_bytes + e.cap > max_total_bytes) {
+                if (free_list.empty()) break;
+                total_bytes -= free_list.front().cap;
+                std::free(free_list.front().ptr);
+                free_list.erase(free_list.begin());
+            }
+            if (total_bytes + e.cap <= max_total_bytes) {
+                free_list.push_back(e);
+                total_bytes += e.cap;
+                return;
+            }
+        }
+        std::free(e.ptr);
+    }
+};
+HostScratchPool& shared_scratch_pool() {
+    static HostScratchPool pool;
+    return pool;
+}
+
 template <class T> class Run {
     static constexpr int64_t L = lanes<T>, P = point_scalars<T>;
 
 public:
-    Run(sm_context* context, const Problem& problem, const Plan& plan)
+    Run(sm_context* context, const Problem& problem, const Plan& plan, bool wide_range = false)
         : context_(context), p_(problem), plan_(plan), threads_(plan.lanes),
           table_(problem.complex ? plain_table<T>() : paired_table<T>()), in1_(input(*problem.in1, problem.rows.n1, problem.cols.n1, false)),
-          in2_(input(*problem.in2, problem.rows.n2, problem.cols.n2, problem.reverse2)), peaks_(plan.lanes) {
+          in2_(input(*problem.in2, problem.rows.n2, problem.cols.n2, problem.reverse2)), wide_range_(wide_range && sizeof(T) == sizeof(double)),
+          peaks_(plan.lanes) {
         out_.wide = problem.wide;
         out_.complex = problem.complex;
         out_.reverse = problem.reverse_out;
         out_.rows = problem.rows.out;
         out_.cols = problem.cols.out;
         const uint64_t bytes = static_cast<uint64_t>(out_.rows * out_.cols) * (problem.complex ? 2 : 1) * (problem.wide ? 8 : 4);
+        stream_out_ = bytes >= (uint64_t{2} << 20);
         result_ = array::allocate(context, bytes);
         out_.data = mutable_data(result_.get());
+    }
+    Run(sm_context* context, const Problem& problem, const Plan& plan, void* out_data, bool stream_out)
+        : context_(context), p_(problem), plan_(plan), threads_(plan.lanes),
+          table_(problem.complex ? plain_table<T>() : paired_table<T>()), in1_(input(*problem.in1, problem.rows.n1, problem.cols.n1, false)),
+          in2_(input(*problem.in2, problem.rows.n2, problem.cols.n2, problem.reverse2)), stream_out_(stream_out), peaks_(plan.lanes) {
+        out_.wide = problem.wide;
+        out_.complex = problem.complex;
+        out_.reverse = problem.reverse_out;
+        out_.rows = problem.rows.out;
+        out_.cols = problem.cols.out;
+        out_.data = out_data;
     }
     BufferPtr run() {
         if (!reached(false)) survey(in1_, 0);
@@ -320,26 +404,65 @@ public:
         case Plan::Long: long_line(); break;
         case Plan::Plane: plane(); break;
         }
+        if (stream_out_) std::atomic_thread_fence(std::memory_order_release);
         return usable(true) ? std::move(result_) : BufferPtr{};
+    }
+    void run_into(array::ConvertReport& report1, array::ConvertReport& report2) {
+        if (!reached(false)) survey(in1_, 0);
+        if (!reached(true)) survey(in2_, 1);
+        switch (plan_.kind) {
+        case Plan::Line: line(); break;
+        case Plan::Long: long_line(); break;
+        case Plan::Plane: plane(); break;
+        }
+        if (stream_out_) std::atomic_thread_fence(std::memory_order_release);
+        fill_reports(report1, report2);
     }
 
 private:
     struct alignas(128) Peaks {
         Vec<T> of[2] = {};
     };
+    static HostScratchPool& scratch_pool() { return shared_scratch_pool(); }
+
     struct Region { // of scratch memory: one part per lane, or shared
-        BufferPtr buffer;
+        Reservation reservation;
+        void* raw = nullptr;
+        size_t cap = 0;
         T* data = nullptr;
         int64_t part = 0;
+        Region() = default;
+        Region(const Region&) = delete;
+        Region& operator=(const Region&) = delete;
+        Region(Region&& o) noexcept
+            : reservation(std::move(o.reservation)), raw(std::exchange(o.raw, nullptr)),
+              cap(std::exchange(o.cap, 0)), data(std::exchange(o.data, nullptr)), part(o.part) {}
+        Region& operator=(Region&& o) noexcept {
+            if (this != &o) {
+                if (raw) scratch_pool().release({raw, cap});
+                reservation = std::move(o.reservation);
+                raw = std::exchange(o.raw, nullptr);
+                cap = std::exchange(o.cap, 0);
+                data = std::exchange(o.data, nullptr);
+                part = o.part;
+            }
+            return *this;
+        }
+        ~Region() {
+            if (raw) scratch_pool().release({raw, cap});
+        }
         T* of(unsigned lane) const { return data + lane * part; }
     };
     Region region(int64_t scalars, unsigned parts = 1) { // parts start on pages of their own
         constexpr int64_t page = 16384 / sizeof(T);
         Region r;
         r.part = ceil_div(scalars, page) * page;
-        r.buffer = allocate_scratch(context_, static_cast<uint64_t>(r.part * parts + page) * sizeof(T), Fill::scratch);
-        const auto address = reinterpret_cast<uintptr_t>(mutable_data(r.buffer.get()));
-        r.data = reinterpret_cast<T*>((address + 16383) & ~uintptr_t{16383});
+        const uint64_t bytes = static_cast<uint64_t>(r.part * parts) * sizeof(T);
+        r.reservation = reserve(context_, bytes);
+        auto entry = scratch_pool().acquire(static_cast<size_t>(bytes));
+        r.raw = entry.ptr;
+        r.cap = entry.cap;
+        r.data = static_cast<T*>(r.raw);
         return r;
     }
     static Input input(const sm_array& array, int64_t rows, int64_t cols, bool reverse) {
@@ -353,11 +476,42 @@ private:
             for (int k = 0; k < 2; ++k)
                 for (int64_t l = 0; l < L; ++l) {
                     const double value = lane.of[k][l];
-                    if (!(value <= 0x1p127)) return false; // NaN or infinite
+                    if (wide_range_) {
+                        if (!std::isfinite(value)) return false;
+                    } else {
+                        if (!(value <= 0x1p127)) return false; // NaN or infinite
+                    }
                     peak[k] = std::max(peak[k], value);
                 }
         if (complete && ((peak[0] == 0 && vanished(in1_)) || (peak[1] == 0 && vanished(in2_)))) return false;
+        if (wide_range_) return in_range_double(p_, peak[0], peak[1]);
         return in_range(p_, peak[0], peak[1]);
+    }
+    void fill_reports(array::ConvertReport& report1, array::ConvertReport& report2) const {
+        array::ConvertReport* reps[2] = {&report1, &report2};
+        double peak[2] = {0.0, 0.0};
+        bool nonfinite[2] = {false, false};
+        for (const Peaks& lane : peaks_) {
+            for (int k = 0; k < 2; ++k) {
+                for (int64_t l = 0; l < L; ++l) {
+                    const double value = lane.of[k][l];
+                    if constexpr (sizeof(T) == sizeof(double)) {
+                        if (!std::isfinite(value)) nonfinite[k] = true;
+                        else peak[k] = std::max(peak[k], value);
+                    } else {
+                        if (!(value <= 0x1p127)) nonfinite[k] = true;
+                        else peak[k] = std::max(peak[k], value);
+                    }
+                }
+            }
+        }
+        if (!nonfinite[0] && peak[0] == 0.0 && vanished(in1_)) nonfinite[0] = true;
+        if (!nonfinite[1] && peak[1] == 0.0 && vanished(in2_)) nonfinite[1] = true;
+        for (int k = 0; k < 2; ++k) {
+            reps[k]->has_nonfinite = nonfinite[k];
+            reps[k]->max_finite = peak[k];
+            reps[k]->max_magnitude = peak[k];
+        }
     }
     // For an input of nothing but zeros in T: whether it held doubles too small for T.
     bool vanished(const Input& in) const {
@@ -534,6 +688,68 @@ private:
         const int64_t scalars = out_.complex ? 2 : 1;
         To* to[L];
         for (int64_t l = 0; l < L; ++l) to[l] = static_cast<To*>(out_.data) + (row[l] * out_.cols + first[l]) * scalars;
+        if (stream_out_) {
+            if (!out_.complex && width % (2 * L) == 0) {
+                for (int64_t j = 0; j < width; j += 2 * L) {
+                    Vec<T> a0[L], b0[L], a1[L], b1[L];
+                    load_turned(x + j * P, a0, b0);
+                    load_turned(x + (j + L) * P, a1, b1);
+                    for (int64_t l = 0; l < L; ++l) {
+                        if (real) {
+                            const Vec<T> u0 = a0[l] * scale, u1 = a1[l] * scale;
+                            if constexpr (std::is_same_v<T, double> && std::is_same_v<To, double>) {
+                                cpu::stream_pair(to[l] + at1 + j, u0, u1);
+                            } else if constexpr (std::is_same_v<T, float> && std::is_same_v<To, double>) {
+                                cpu::stream_pair(to[l] + at1 + j, vcvt_f64_f32(vget_low_f32(u0)), vcvt_high_f64_f32(u0));
+                                cpu::stream_pair(to[l] + at1 + j + L, vcvt_f64_f32(vget_low_f32(u1)), vcvt_high_f64_f32(u1));
+                            } else if constexpr (std::is_same_v<T, float> && std::is_same_v<To, float>) {
+                                cpu::stream_pair(to[l] + at1 + j, vreinterpretq_f64_f32(u0), vreinterpretq_f64_f32(u1));
+                            } else {
+                                store_as(to[l] + at1 + j, u0);
+                                store_as(to[l] + at1 + j + L, u1);
+                            }
+                        }
+                        if (imaginary) {
+                            const Vec<T> v0 = b0[l] * scale, v1 = b1[l] * scale;
+                            if constexpr (std::is_same_v<T, double> && std::is_same_v<To, double>) {
+                                cpu::stream_pair(to[l] + at2 + j, v0, v1);
+                            } else if constexpr (std::is_same_v<T, float> && std::is_same_v<To, double>) {
+                                cpu::stream_pair(to[l] + at2 + j, vcvt_f64_f32(vget_low_f32(v0)), vcvt_high_f64_f32(v0));
+                                cpu::stream_pair(to[l] + at2 + j + L, vcvt_f64_f32(vget_low_f32(v1)), vcvt_high_f64_f32(v1));
+                            } else if constexpr (std::is_same_v<T, float> && std::is_same_v<To, float>) {
+                                cpu::stream_pair(to[l] + at2 + j, vreinterpretq_f64_f32(v0), vreinterpretq_f64_f32(v1));
+                            } else {
+                                store_as(to[l] + at2 + j, v0);
+                                store_as(to[l] + at2 + j + L, v1);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            if (out_.complex) {
+                for (int64_t j = 0; j < width; j += L) {
+                    Vec<T> a[L], b[L];
+                    load_turned(x + j * P, a, b);
+                    for (int64_t l = 0; l < L; ++l) {
+                        const Vec<T> u = a[l] * scale, v = b[l] * scale;
+                        const Vec<T> lo = low(u, v), hi = high(u, v);
+                        if constexpr (std::is_same_v<T, double> && std::is_same_v<To, double>) {
+                            cpu::stream_pair(to[l] + 2 * (at1 + j), lo, hi);
+                        } else if constexpr (std::is_same_v<T, float> && std::is_same_v<To, double>) {
+                            cpu::stream_pair(to[l] + 2 * (at1 + j), vcvt_f64_f32(vget_low_f32(lo)), vcvt_high_f64_f32(lo));
+                            cpu::stream_pair(to[l] + 2 * (at1 + j) + L, vcvt_f64_f32(vget_low_f32(hi)), vcvt_high_f64_f32(hi));
+                        } else if constexpr (std::is_same_v<T, float> && std::is_same_v<To, float>) {
+                            cpu::stream_pair(to[l] + 2 * (at1 + j), vreinterpretq_f64_f32(lo), vreinterpretq_f64_f32(hi));
+                        } else {
+                            store_as(to[l] + 2 * (at1 + j), lo);
+                            store_as(to[l] + 2 * (at1 + j) + L, hi);
+                        }
+                    }
+                }
+                return;
+            }
+        }
         for (int64_t j = 0; j < width; j += L) {
             Vec<T> a[L], b[L];
             load_turned(x + j * P, a, b);
@@ -670,10 +886,20 @@ private:
         load_turned(from, a, b);
         for (int64_t i = 0; i < L; ++i) store_point<T>(to + i * P, {a[i], b[i]});
     }
+    static void turn_points_stream(const T* from, T* to) {
+        Vec<T> a[L], b[L];
+        load_turned(from, a, b);
+        for (int64_t i = 0; i < L; ++i) {
+            if constexpr (std::is_same_v<T, double>) cpu::stream_pair(to + i * P, a[i], b[i]);
+            else cpu::stream_pair(to + i * P, vreinterpretq_f64_f32(a[i]), vreinterpretq_f64_f32(b[i]));
+        }
+    }
 
     // --- two axes -----------------------------------------------------------
-    // Between the phases the spectra of the rows are stored by columns: L
-    // neighbouring ones are the lanes of a transform along the other axis.
+    // Between the phases the spectra are stored in 16-row x tg-group tiles
+    // (16 KiB per tile for tg=32): phase 0/2 touch at most groups/32 pages
+    // sequentially (eliminating D-TLB thrashing), and phase 1 reads/writes
+    // contiguous 512-byte column runs with odd-page row-tile strides.
     void plane() {
         const Cut &cut_x = plan_.x, &cut_y = plan_.y;
         const Axis &rows = p_.rows, &cols = p_.cols;
@@ -682,20 +908,27 @@ private:
         const int64_t lead_x = cut_x.overlap() ? cols.n2 - 1 : cols.crop, start_x = cut_x.overlap() ? cols.crop - lead_x : 0;
         const int64_t lead_y = cut_y.overlap() ? rows.n2 - 1 : rows.crop, start_y = cut_y.overlap() ? rows.crop - lead_y : 0;
         const int64_t step_x = cut_x.overlap() ? cut_x.step : cols.out, step_y = cut_y.overlap() ? cut_y.step : rows.out;
-        const auto column = [](int64_t count) { return (ceil_div(count, row_batch) * row_batch + 4) * P; }; // of `count` points
-        const int64_t stride1 = column(rows.n1), stride2 = column(rows.n2), stride_out = column(rows.out);
-        const Region spectrum1 = region(cut_x.blocks * groups * stride1), spectrum2 = region(groups * stride2);
-        const Region product = region(cut_x.blocks * groups * stride_out);
+        const int64_t tg = std::min<int64_t>(32, groups);
+        const int64_t num_gtiles = groups / tg;
+        const int64_t tile_scalars = tg * row_batch * P;
+        const int64_t rstride = (num_gtiles >= 4 ? (num_gtiles | 1) : num_gtiles) * tile_scalars;
+        const int64_t rtiles1 = ceil_div(rows.n1, row_batch), rtiles2 = ceil_div(rows.n2, row_batch);
+        const int64_t rtiles_out = ceil_div(rows.out, row_batch);
+        const int64_t block1 = rtiles1 * rstride, block2 = rtiles2 * rstride, block_out = rtiles_out * rstride;
+        const Region spectrum1 = region(cut_x.blocks * block1), spectrum2 = region(block2);
+        const Region product = region(cut_x.blocks * block_out);
         const Region local = region((std::max(row_batch / L * nx, 2 * ny) + 64) * P, threads_);
+        // Only bypass L2 cache with non-temporal stores when spectra exceed L2 (~32+ MiB).
+        const bool stream_spectra = static_cast<uint64_t>(cut_x.blocks * (block1 + block_out)) * sizeof(T) >= (uint64_t{36} << 20);
         const Vec<T> scale = scale_of(nx * ny);
-        const int64_t batches1 = ceil_div(rows.n1, row_batch);
-        run_phases<3>(threads_, {batches1 + ceil_div(rows.n2, row_batch), groups, ceil_div(rows.out, row_batch)},
+        run_phases<3>(threads_, {rtiles1 + rtiles2, groups, rtiles_out},
                       [&](int phase, int64_t item, unsigned lane) noexcept {
             T* const bank = local.of(lane); // the points of row_batch rows, or of a column and the second input's
             if (phase == 0) {
-                const bool second = item >= batches1;
+                const bool second = item >= rtiles1;
                 const Input& in = second ? in2_ : in1_;
-                const int64_t top = (second ? item - batches1 : item) * row_batch;
+                const int64_t rt = second ? item - rtiles1 : item;
+                const int64_t top = rt * row_batch;
                 for (int64_t block = 0; block < (second ? 1 : cut_x.blocks); ++block) {
                     for (int64_t r = 0; r < row_batch; r += L) {
                         int64_t row[L], first[L];
@@ -706,35 +939,83 @@ private:
                         gather(in, row, first, nx, bank + r * groups * P, peaks_[lane].of[second]);
                         forward(bank + r * groups * P, across, table_);
                     }
-                    T* to = (second ? spectrum2.data : spectrum1.data + block * groups * stride1) + top * P;
-                    for (int64_t g = 0; g < groups; ++g, to += second ? stride2 : stride1) {
-                        for (int64_t r = 0; r < row_batch; r += L) turn_points(bank + (r * groups + g * L) * P, to + r * P);
+                    T* const row_base = (second ? spectrum2.data : spectrum1.data + block * block1) + rt * rstride;
+                    for (int64_t gt = 0; gt < num_gtiles; ++gt) {
+                        T* const tile = row_base + gt * tile_scalars;
+                        for (int64_t gl = 0; gl < tg; ++gl) {
+                            const int64_t g = gt * tg + gl;
+                            T* const col = tile + gl * row_batch * P;
+                            if (stream_spectra) {
+                                for (int64_t r = 0; r < row_batch; r += L)
+                                    turn_points_stream(bank + (r * groups + g * L) * P, col + r * P);
+                            } else {
+                                for (int64_t r = 0; r < row_batch; r += L)
+                                    turn_points(bank + (r * groups + g * L) * P, col + r * P);
+                            }
+                        }
                     }
                 }
             } else if (phase == 1) {
-                const auto copy = [&](const T* from, int64_t count, int64_t first, T* to) { // points [first, first + ny), zero where there are none
+                const int64_t gt = item / tg, gl = item % tg;
+                const int64_t col_off = gt * tile_scalars + gl * row_batch * P;
+                const auto copy_tiled = [&](const T* base, int64_t count, int64_t first, T* to) {
                     const int64_t begin = std::clamp<int64_t>(-first, 0, ny), end = std::clamp<int64_t>(count - first, begin, ny);
-                    std::fill(to, to + begin * P, T{0});
-                    std::copy(from + (first + begin) * P, from + (first + end) * P, to + begin * P);
-                    std::fill(to + end * P, to + ny * P, T{0});
+                    if (begin > 0) std::fill(to, to + begin * P, T{0});
+                    for (int64_t pos = begin; pos < end;) {
+                        const int64_t src_r = first + pos;
+                        const int64_t rt = src_r / row_batch, rl = src_r % row_batch;
+                        const int64_t take = std::min(end - pos, row_batch - rl);
+                        std::memcpy(to + pos * P, base + rt * rstride + col_off + rl * P,
+                                    static_cast<size_t>(take * P) * sizeof(T));
+                        pos += take;
+                    }
+                    if (end < ny) std::fill(to + end * P, to + ny * P, T{0});
+                };
+                const auto store_tiled = [&](const T* from, int64_t count, T* base, int64_t first_out) {
+                    for (int64_t pos = 0; pos < count;) {
+                        const int64_t dst_r = first_out + pos;
+                        const int64_t rt = dst_r / row_batch, rl = dst_r % row_batch;
+                        const int64_t take = std::min(count - pos, row_batch - rl);
+                        T* const dst = base + rt * rstride + col_off + rl * P;
+                        const T* const src = from + pos * P;
+                        if (stream_spectra && take == row_batch) {
+                            for (int64_t k = 0; k < row_batch * P; k += 2 * L) {
+                                if constexpr (std::is_same_v<T, double>)
+                                    cpu::stream_pair(dst + k, vld1q_f64(src + k), vld1q_f64(src + k + L));
+                                else
+                                    cpu::stream_pair(dst + k, vreinterpretq_f64_f32(vld1q_f32(src + k)),
+                                                     vreinterpretq_f64_f32(vld1q_f32(src + k + L)));
+                            }
+                        } else {
+                            std::memcpy(dst, src, static_cast<size_t>(take * P) * sizeof(T));
+                        }
+                        pos += take;
+                    }
                 };
                 T *const x = bank, *const kernel = bank + (ny + 32) * P;
-                copy(spectrum2.data + item * stride2, rows.n2, 0, kernel);
+                copy_tiled(spectrum2.data, rows.n2, 0, kernel);
                 forward(kernel, down, plain_table<T>());
                 for (int64_t bx = 0; bx < cut_x.blocks; ++bx) {
                     for (int64_t by = 0; by < cut_y.blocks; ++by) {
-                        copy(spectrum1.data + (bx * groups + item) * stride1, rows.n1, start_y + by * step_y, x);
+                        copy_tiled(spectrum1.data + bx * block1, rows.n1, start_y + by * step_y, x);
                         convolve(x, down, plain_table<T>(), LaneSpectrum<T>{kernel}, [] {});
                         const int64_t count = std::min(step_y, rows.out - by * step_y);
-                        std::copy(x + lead_y * P, x + (lead_y + count) * P, product.data + (bx * groups + item) * stride_out + by * step_y * P);
+                        store_tiled(x + lead_y * P, count, product.data + bx * block_out, by * step_y);
                     }
                 }
             } else {
-                const int64_t top = item * row_batch;
+                const int64_t rt = item, top = rt * row_batch;
                 for (int64_t block = 0; block < cut_x.blocks; ++block) {
-                    const T* from = product.data + block * groups * stride_out + top * P;
-                    for (int64_t g = 0; g < groups; ++g, from += stride_out)
-                        for (int64_t r = 0; r < row_batch; r += L) turn_points(from + r * P, bank + (r * groups + g * L) * P);
+                    const T* const row_base = product.data + block * block_out + rt * rstride;
+                    for (int64_t gt = 0; gt < num_gtiles; ++gt) {
+                        const T* const tile = row_base + gt * tile_scalars;
+                        for (int64_t gl = 0; gl < tg; ++gl) {
+                            const int64_t g = gt * tg + gl;
+                            const T* const col = tile + gl * row_batch * P;
+                            for (int64_t r = 0; r < row_batch; r += L)
+                                turn_points(col + r * P, bank + (r * groups + g * L) * P);
+                        }
+                    }
                     for (int64_t r = 0; r < row_batch; r += L) {
                         inverse(bank + r * groups * P, across, table_);
                         int64_t row[L], first[L], count[L];
@@ -757,6 +1038,8 @@ private:
     const Table<T>& table_; // along the rows; columns of spectra are complex
     Input in1_, in2_;
     Output out_;
+    bool stream_out_ = false;
+    bool wide_range_ = false;
     BufferPtr result_;
     std::vector<Peaks> peaks_;
 };
@@ -776,12 +1059,20 @@ BufferPtr run_cpu(sm_context* context, const Problem& problem, double time_limit
         const Plan wide = make_plan<double>(problem);
         if (within(wide, exact ? time_limit : std::min(1.25 * plan.ns + 40e3, time_limit))) {
             compute_dtype = problem.complex ? SM_COMPLEX128 : SM_FLOAT64;
-            return Run<double>(context, problem, wide).run();
+            return Run<double>(context, problem, wide, /*wide_range=*/exact).run();
         }
     }
     if (exact || !within(plan, time_limit)) return {};
     compute_dtype = problem.complex ? SM_COMPLEX64 : SM_FLOAT32;
     return Run<float>(context, problem, plan).run();
+}
+
+bool run_cpu_slice(sm_context* context, const Problem& problem, void* out_data, bool stream_out,
+                   array::ConvertReport& report1, array::ConvertReport& report2) {
+    const Plan plan = make_plan<float>(problem);
+    if (!std::isfinite(plan.ns)) return false;
+    Run<float>(context, problem, plan, out_data, stream_out).run_into(report1, report2);
+    return true;
 }
 
 } // namespace sm::detail::signal::fused
@@ -791,5 +1082,6 @@ BufferPtr run_cpu(sm_context* context, const Problem& problem, double time_limit
 namespace sm::detail::signal::fused {
 double cpu_time(const Problem&, bool) { return std::numeric_limits<double>::infinity(); }
 BufferPtr run_cpu(sm_context*, const Problem&, double, bool, uint32_t&) { return {}; }
+bool run_cpu_slice(sm_context*, const Problem&, void*, bool, array::ConvertReport&, array::ConvertReport&) { return false; }
 } // namespace sm::detail::signal::fused
 #endif

@@ -1,5 +1,5 @@
 #pragma once
-// Direct 1-D correlation of real arrays on the CPU.
+// Direct 1-D and 2-D convolution / correlation of real arrays on the CPU.
 #include <cstdint>
 
 namespace sm::detail::signal {
@@ -14,4 +14,29 @@ struct Fir {
 // results of the two are the same bits. T is float or double.
 template <class T>
 void run_fir(const Fir& fir, const T* x, const T* w, T* out);
+
+struct Fir2D {
+    int64_t in_h = 0, in_w = 0;
+    int64_t out_h = 0, out_w = 0;
+    int64_t kh = 0, kw = 0;
+    int64_t start_y = 0, start_x = 0;
+    uint32_t dense_mode = 4; // dense_correlate::Mode (Constant=4, Wrap=1, Reflect=2)
+    double fillvalue = 0.0;
+    bool correlate = false;
+};
+
+// Fast single-precision NEON 2-D direct correlation for a sub-range of output
+// rows [row_begin, row_end), reading and writing float64 with streaming loads/stores.
+// Updates max_finite, has_nonfinite, and overflowed across all accessed input rows.
+void run_fir2d_fast_f64_range(const Fir2D& fir, const double* input, const float* corr_weights_f32,
+                              double* output, int64_t row_begin, int64_t row_end,
+                              double& max_finite, bool& has_nonfinite, bool& overflowed);
+
+// Fast single-precision NEON 2-D direct correlation for a sub-range of output
+// rows [row_begin, row_end) on float32 inputs/outputs.
+void run_fir2d_fast_f32_range(const Fir2D& fir, const float* input, const float* corr_weights,
+                              float* output, int64_t row_begin, int64_t row_end);
+
+// Fast single-precision NEON 2-D direct correlation for float32 inputs/outputs.
+void run_fir2d_fast_f32(const Fir2D& fir, const float* input, const float* corr_weights, float* output);
 } // namespace sm::detail::signal
