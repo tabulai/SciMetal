@@ -2,6 +2,7 @@
 #include "dense_correlate.hpp"
 #include "dense_correlate_kernels.h"
 #include "dense_tile.hpp"
+#include "dense_tile_kernels.h"
 #include "device_io.hpp"
 #include "runtime/metal_compute.hpp"
 #include "kernels/sm_kernels.h"
@@ -590,6 +591,290 @@ BufferPtr run_gpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps
     if (!overflow_reason.empty()) return refused();
     operation.complete();
     return needs_post_cast ? std::move(typed_out) : std::move(output);
+}
+
+namespace {
+bool dense_valid_fp64_scalar(double v) noexcept {
+    if (!std::isfinite(v)) return false;
+    const double a = std::fabs(v);
+    return a == 0.0 || (a >= 0x1p-1020 && a <= 0x1p+1000);
+}
+
+SMDenseStrictW64Tap pack_dense_w64(int32_t cy, int32_t cx, double w) noexcept {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &w, 8);
+    SMDenseStrictW64Tap out{};
+    out.coord_y = cy;
+    out.coord_x = cx;
+    out.sign = static_cast<uint32_t>((bits >> 32) & 0x80000000u);
+    const int32_t exp = static_cast<int32_t>((bits >> 52) & 0x7FFu);
+    out.exp = exp;
+    if (exp != 0) {
+        out.mh = static_cast<uint32_t>(((bits >> 32) & 0xFFFFFu) | 0x100000u);
+        out.ml = static_cast<uint32_t>(bits & 0xFFFFFFFFu);
+    }
+    return out;
+}
+
+MTL::ComputePipelineState* dense_strict_df_pso(uint32_t src_type, uint32_t dst_type, bool wide) {
+    static std::atomic<MTL::ComputePipelineState*> known[2][SM_TILE_TYPES][SM_TILE_TYPES] = {};
+    auto& slot = known[wide ? 1 : 0][src_type][dst_type];
+    if (auto* st = slot.load(std::memory_order_acquire)) return st;
+    gpu::Specialization sp;
+    sp.key = std::string(wide ? "dsdfw s=" : "dsdf s=") + std::to_string(src_type) + " d=" + std::to_string(dst_type);
+    sp.constants = {gpu::Constant::of(0, src_type), gpu::Constant::of(1, dst_type)};
+    auto* st = gpu::resolve_pipeline(wide ? "sm_dense_strict_df_wide" : "sm_dense_strict_df", &sp);
+    slot.store(st, std::memory_order_release);
+    return st;
+}
+
+MTL::ComputePipelineState* dense_strict_fixup_pso(uint32_t src_type, uint32_t dst_type) {
+    static std::atomic<MTL::ComputePipelineState*> known[SM_TILE_TYPES][SM_TILE_TYPES] = {};
+    auto& slot = known[src_type][dst_type];
+    if (auto* st = slot.load(std::memory_order_acquire)) return st;
+    gpu::Specialization sp;
+    sp.key = "dsfix s=" + std::to_string(src_type) + " d=" + std::to_string(dst_type);
+    sp.constants = {gpu::Constant::of(0, src_type), gpu::Constant::of(1, dst_type)};
+    auto* st = gpu::resolve_pipeline("sm_dense_strict_fixup", &sp);
+    slot.store(st, std::memory_order_release);
+    return st;
+}
+
+MTL::ComputePipelineState* dense_strict_fp64_pso() {
+    static std::atomic<MTL::ComputePipelineState*> known{nullptr};
+    if (auto* st = known.load(std::memory_order_acquire)) return st;
+    auto* st = gpu::resolve_pipeline("sm_dense_strict_fp64");
+    known.store(st, std::memory_order_release);
+    return st;
+}
+} // namespace
+
+BufferPtr run_strict_gpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps, const sm_array& input) {
+    if (spec.in_shape.ndim != 2 || spec.out_shape.ndim != 2 || taps.is_complex_weights || taps.taps.empty())
+        return BufferPtr{};
+    if (spec.omit_oob && !taps.all_interior) return BufferPtr{};
+    const uint64_t out_h = spec.out_shape.dims[0], out_w = spec.out_shape.dims[1];
+    const uint64_t in_h = spec.in_shape.dims[0], in_w = spec.in_shape.dims[1];
+    const uint64_t elements = spec.out_shape.elements;
+    if (elements < (uint64_t{1} << 19) || elements > INT32_MAX || spec.in_shape.elements > INT32_MAX)
+        return BufferPtr{};
+    if (out_h < 64 || out_w < 32 || taps.taps.size() < 9 || taps.taps.size() > 255) return BufferPtr{};
+
+    const bool is_f64 = spec.in_dtype == SM_FLOAT64 && spec.out_dtype == SM_FLOAT64;
+    const uint32_t src_code = tile_source_type(spec.in_dtype);
+    const uint32_t dst_code = tile_target_type(spec.out_dtype);
+    const bool is_df = !is_f64 && src_code != SM_TILE_TYPES && dst_code != SM_TILE_TYPES &&
+                       spec.out_dtype != SM_FLOAT64 && spec.out_dtype != SM_INT32 && spec.out_dtype != SM_UINT32;
+    if (!is_f64 && !is_df) return BufferPtr{};
+
+    int64_t min_y = taps.taps[0].coord[0], max_y = min_y;
+    int64_t min_x = taps.taps[0].coord[1], max_x = min_x;
+    double norm = 0.0;
+    for (const Tap& t : taps.taps) {
+        if (!dense_valid_fp64_scalar(t.weight_re_f64)) return BufferPtr{};
+        norm += std::fabs(t.weight_re_f64);
+        min_y = std::min(min_y, t.coord[0]);
+        max_y = std::max(max_y, t.coord[0]);
+        min_x = std::min(min_x, t.coord[1]);
+        max_x = std::max(max_x, t.coord[1]);
+    }
+    const uint64_t win_h = static_cast<uint64_t>(max_y - min_y + 1);
+    const uint64_t win_w = static_cast<uint64_t>(max_x - min_x + 1);
+    if (win_h > 15 || win_w > 17 || !std::isfinite(norm) || norm > 1e14) return BufferPtr{};
+    const bool has_const = spec.mode[0] == Constant || spec.mode[1] == Constant;
+    if (has_const) {
+        if (!std::isfinite(spec.cval_real)) return BufferPtr{};
+        if (is_f64) {
+            if (!dense_valid_fp64_scalar(spec.cval_real)) return BufferPtr{};
+        } else {
+            if (static_cast<double>(static_cast<float>(spec.cval_real)) != spec.cval_real ||
+                std::fabs(spec.cval_real) > 1e14)
+                return BufferPtr{};
+        }
+    }
+
+    const uint64_t K = taps.taps.size();
+    // 16-core NEON double-precision dense kernel already saturates 5x5 float32/float64;
+    // GPU DF wins strongly on integer inputs (u8/i8/u16/i16) and >= 7x7 float32, and GPU FP64 on >= 7x7 large float64.
+    if ((is_f64 || spec.in_dtype == SM_FLOAT32) && K < 49) return BufferPtr{};
+    uint64_t work = 0;
+    if (sm_checked_mul(elements, K, &work) != SM_OK) work = UINT64_MAX;
+    if (work < (is_f64 ? (uint64_t{800} << 20) : (uint64_t{100} << 20))) return BufferPtr{};
+
+    const uint64_t in_es = array::dtype_size(spec.in_dtype);
+    const uint64_t out_es = array::dtype_size(spec.out_dtype);
+    const uint64_t above = static_cast<uint64_t>(std::max<int64_t>(0, -min_y));
+    const uint64_t below = static_cast<uint64_t>(std::max<int64_t>(0, max_y));
+
+    BufferPtr owned_src = find_owned(ctx, input.data, spec.in_shape.elements * in_es);
+    const double crowding = parallel::Crowding::factor();
+    const double elems_k = static_cast<double>(elements) * 1e-3;
+    const double copy_ps = owned_src ? 0.0 : (in_es == 8 ? 24.0 : in_es == 4 ? 18.0 : in_es == 2 ? 10.0 : 5.0) * crowding;
+    double cpu_ps = 0.0, gpu_ps = 0.0;
+    if (is_f64) {
+        cpu_ps = (35.0 + 4.8 * static_cast<double>(K)) * crowding;
+        gpu_ps = 50.0 + 88.0 * static_cast<double>(K);
+    } else {
+        const bool byte_int = (spec.in_dtype == SM_UINT8 || spec.in_dtype == SM_INT8) &&
+                              (spec.out_dtype == SM_UINT8 || spec.out_dtype == SM_INT8);
+        cpu_ps = (byte_int ? (28.0 + 6.4 * static_cast<double>(K)) : (30.0 + 5.2 * static_cast<double>(K))) * crowding;
+        gpu_ps = 35.0 + 4.4 * static_cast<double>(K);
+    }
+    constexpr double wakeup_ns = 300e3;
+    const double cpu_ns = elems_k * cpu_ps;
+    const double gpu_ns = elems_k * gpu_ps;
+    const double copy_ns = elems_k * copy_ps;
+    const double g = std::clamp((cpu_ns - wakeup_ns) / std::max(1.0, cpu_ns + gpu_ns + copy_ns), 0.0, is_f64 ? 0.20 : 0.72);
+    if (g < (is_f64 ? 0.09 : 0.18)) return BufferPtr{};
+
+    constexpr uint64_t row_align = 8;
+    uint64_t gpu_rows = static_cast<uint64_t>(std::llround(g * static_cast<double>(out_h)));
+    gpu_rows = (gpu_rows / row_align) * row_align;
+    if (gpu_rows == 0) return BufferPtr{};
+    if (gpu_rows > out_h) gpu_rows = out_h;
+
+    const bool wrap_y = spec.mode[0] == Wrap;
+    const uint64_t gpu_in_rows = (gpu_rows == out_h || wrap_y || in_h != out_h)
+                                     ? in_h
+                                     : std::min(in_h, std::max(gpu_rows + below, above + 1));
+
+    // Resolve pipelines up front.
+    const bool wide_df = win_h > 9 || win_w > 9;
+    MTL::ComputePipelineState* main_pso = is_f64 ? dense_strict_fp64_pso() : dense_strict_df_pso(src_code, dst_code, wide_df);
+    MTL::ComputePipelineState* fix_pso = is_f64 ? nullptr : dense_strict_fixup_pso(src_code, dst_code);
+
+    GpuOperationScope operation(ctx, true);
+    gpu::doorbell();
+
+    BufferPtr result = array::allocate(ctx, elements * out_es);
+    uint8_t* const result_ptr = mutable_data(result.get());
+
+    const uint64_t copy_bytes = gpu_in_rows * in_w * in_es;
+    BufferPtr src_scratch;
+    const sm_buffer* gpu_src = owned_src.get();
+    if (!gpu_src) {
+        src_scratch = allocate_scratch(ctx, copy_bytes, Fill::scratch);
+        uint8_t* const dst_s = mutable_data(src_scratch.get());
+        const uint8_t* const src_s = static_cast<const uint8_t*>(input.data);
+        parallel::parallel_ranges(copy_bytes, uint64_t{1} << 18, 64, [&](unsigned, uint64_t b, uint64_t e) {
+            std::memcpy(dst_s + b, src_s + b, e - b);
+        });
+        gpu_src = src_scratch.get();
+    }
+
+    BufferPtr df_tap_buf, w64_tap_buf;
+    if (is_df) {
+        df_tap_buf = allocate_scratch(ctx, K * sizeof(SMDenseStrictDFTap), Fill::scratch);
+        auto* dt = reinterpret_cast<SMDenseStrictDFTap*>(mutable_data(df_tap_buf.get()));
+        for (size_t k = 0; k < K; ++k) {
+            const Tap& t = taps.taps[k];
+            const float hi = static_cast<float>(t.weight_re_f64);
+            const float lo = static_cast<float>(t.weight_re_f64 - static_cast<double>(hi));
+            dt[k] = {static_cast<int32_t>(t.coord[0] - min_y), static_cast<int32_t>(t.coord[1] - min_x), hi, lo};
+        }
+    }
+    w64_tap_buf = allocate_scratch(ctx, K * sizeof(SMDenseStrictW64Tap), Fill::scratch);
+    {
+        auto* wt = reinterpret_cast<SMDenseStrictW64Tap*>(mutable_data(w64_tap_buf.get()));
+        for (size_t k = 0; k < K; ++k) {
+            const Tap& t = taps.taps[k];
+            wt[k] = pack_dense_w64(static_cast<int32_t>(t.coord[0]), static_cast<int32_t>(t.coord[1]), t.weight_re_f64);
+        }
+    }
+
+    BufferPtr fixup_hdr_buf = allocate_scratch(ctx, sizeof(SMDenseStrictFixupHeader), Fill::unfilled);
+    auto* fixup_hdr_ptr = reinterpret_cast<SMDenseStrictFixupHeader*>(mutable_data(fixup_hdr_buf.get()));
+    std::memset(fixup_hdr_ptr, 0, sizeof(SMDenseStrictFixupHeader));
+    BufferPtr fixup_coords_buf;
+    if (is_df) fixup_coords_buf = allocate_scratch(ctx, SM_DENSE_STRICT_MAX_FIXUPS * 8u, Fill::scratch);
+
+    SMDenseStrictParams p{};
+    p.out_h = static_cast<uint32_t>(out_h);
+    p.out_w = static_cast<uint32_t>(out_w);
+    p.in_h = static_cast<uint32_t>(in_h);
+    p.in_w = static_cast<uint32_t>(in_w);
+    p.mode_y = spec.mode[0];
+    p.mode_x = spec.mode[1];
+    p.first_row = 0u;
+    p.end_row = static_cast<uint32_t>(gpu_rows);
+    p.win_h = static_cast<uint32_t>(win_h);
+    p.win_w = static_cast<uint32_t>(win_w);
+    p.start_y = static_cast<int32_t>(min_y);
+    p.start_x = static_cast<int32_t>(min_x);
+    p.num_taps = static_cast<uint32_t>(K);
+    p.max_fixups = SM_DENSE_STRICT_MAX_FIXUPS;
+    p.cval_hi = static_cast<float>(spec.cval_real);
+    p.cval_lo = static_cast<float>(spec.cval_real - static_cast<double>(p.cval_hi));
+    p.norm = static_cast<float>(norm);
+    p.slack_coeff = static_cast<float>((8.0 * static_cast<double>(K) + 16.0) * 0x1p-48 * norm);
+    p.slack_floor = 0x1p-115f;
+    p.cval_mag = has_const ? static_cast<float>(std::fabs(spec.cval_real)) : 0.0f;
+    uint64_t cb = 0;
+    std::memcpy(&cb, &spec.cval_real, 8);
+    p.cval_bits[0] = static_cast<uint32_t>(cb & 0xFFFFFFFFu);
+    p.cval_bits[1] = static_cast<uint32_t>(cb >> 32);
+
+    const bool use_flag = dense_can_wait_flag();
+    BufferPtr flag_buf;
+    volatile uint32_t* flag_ptr = nullptr;
+    uint32_t ticket = 0;
+    if (use_flag) {
+        ticket = next_dense_ticket();
+        flag_buf = allocate_scratch(ctx, 128, Fill::unfilled);
+        flag_ptr = reinterpret_cast<volatile uint32_t*>(mutable_data(flag_buf.get()));
+        *flag_ptr = 0;
+    }
+
+    gpu::Batch batch(ctx);
+    if (use_flag) batch.keep_resources();
+    if (is_f64) {
+        gpu::Grid grid{{(out_w + 31) / 32, (gpu_rows + 7) / 8, 1}, {32, 8, 1}};
+        const gpu::Binding binds[4] = {
+            gpu::bind(gpu_src, ctx), gpu::bind(result.get(), ctx),
+            gpu::bind(w64_tap_buf.get(), ctx), gpu::bind(fixup_hdr_buf.get(), ctx),
+        };
+        batch.dispatch(main_pso, &p, sizeof(p), binds, 4, grid);
+    } else {
+        gpu::Grid grid{{(out_w + 63) / 64, (gpu_rows + 7) / 8, 1}, {32, 8, 1}};
+        const gpu::Binding binds_df[5] = {
+            gpu::bind(gpu_src, ctx), gpu::bind(result.get(), ctx),
+            gpu::bind(df_tap_buf.get(), ctx), gpu::bind(fixup_hdr_buf.get(), ctx),
+            gpu::bind(fixup_coords_buf.get(), ctx),
+        };
+        batch.dispatch(main_pso, &p, sizeof(p), binds_df, 5, grid);
+        const gpu::Binding binds_fix[5] = {
+            gpu::bind(gpu_src, ctx), gpu::bind(result.get(), ctx),
+            gpu::bind(w64_tap_buf.get(), ctx), gpu::bind(fixup_hdr_buf.get(), ctx),
+            gpu::bind(fixup_coords_buf.get(), ctx),
+        };
+        batch.dispatch(fix_pso, &p, sizeof(p), binds_fix, 5, gpu::Grid{{64, 1, 1}, {128, 1, 1}});
+    }
+    if (use_flag) {
+        static MTL::ComputePipelineState* const sig_pso = gpu::resolve_pipeline("sm_gate_signal");
+        const SMGateParams gp{ticket, 0};
+        const gpu::Binding gb = gpu::bind(flag_buf.get(), ctx);
+        batch.dispatch(sig_pso, &gp, sizeof(gp), &gb, 1, gpu::Grid{{1, 1, 1}, {1, 1, 1}});
+    }
+    batch.commit();
+
+    bool cpu_tail_ok = true;
+    if (gpu_rows < out_h) {
+        cpu_tail_ok = run_blocks_rows(spec, taps, input.data, result_ptr, gpu_rows, out_h);
+    }
+    if (use_flag) {
+        batch.wait_flag(flag_ptr, ticket);
+#if defined(__aarch64__)
+        __builtin_arm_dmb(0xF);
+#endif
+    } else {
+        batch.wait();
+    }
+    if (!cpu_tail_ok) return BufferPtr{};
+    if (fixup_hdr_ptr->overflow != 0u) {
+        if (!run_blocks_rows(spec, taps, input.data, result_ptr, 0, gpu_rows)) return BufferPtr{};
+    }
+    operation.complete();
+    return result;
 }
 
 } // namespace sm::detail::dense_correlate

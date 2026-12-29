@@ -16,4 +16,11 @@ BufferPtr run_gpu_fir(sm_context*, const Plan&, const sm_array& input, const Ran
                       bool dense_safe, uint32_t* engine);
 BufferPtr run_gpu_fir(sm_context*, const CompositePlan&, const sm_array& input, const RangeCheck&,
                       std::string& refusal, uint32_t* engine);
+
+// Strict bit-exact heterogeneous GPU+CPU linear engines (Engine A verified double-float +
+// zero-sync exact FP64 fixup for float32/u8/i8/u16/i16; Engine B branchless exact IEEE-754
+// binary64 for float64). Returns null when the plan is outside coverage or not worthwhile,
+// letting the caller fall back to run_cpu().
+BufferPtr run_strict_linear(sm_context*, const Plan&, const sm_array& input);
+BufferPtr run_strict_linear_composite(sm_context*, const CompositePlan&, const sm_array& input);
 } // namespace sm::detail::ndimage

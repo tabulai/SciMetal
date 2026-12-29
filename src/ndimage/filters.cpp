@@ -2,6 +2,7 @@
 #include "filters.hpp"
 #include "filters_cpu_fir.hpp"
 #if defined(SM_ENABLE_METAL)
+#include "filters_gpu_fir.hpp"
 #include "linear_times.hpp"
 #include "minmax_tiles.hpp"
 #include "order_times.hpp"
@@ -638,7 +639,15 @@ sm_status sm_ndimage_separable_filter_to(sm_context* context, const sm_array* in
             throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
 #endif
         } else {
-            result = ndimage::run_cpu(context, plan, input->data, ndimage::is_like_gpu(context, plan, route, input->dtype, work));
+#if defined(SM_ENABLE_METAL)
+            if (options->precision == SM_PRECISION_STRICT && options->execution == SM_EXECUTION_AUTO &&
+                sm::detail::storage_kind(context) == SM_BUFFER_METAL) {
+                result = ndimage::run_strict_linear(context, plan, *input);
+            }
+#endif
+            if (!result) {
+                result = ndimage::run_cpu(context, plan, input->data, ndimage::is_like_gpu(context, plan, route, input->dtype, work));
+            }
         }
         array::publish(out, std::move(result), plan.out_dtype, plan.shape);
         array::report(info, engine, compute_dtype, reason.c_str());
@@ -802,7 +811,15 @@ sm_status sm_ndimage_dense_filter(sm_context* context, const sm_array* input,
             throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
 #endif
         } else {
-            result = dense::run_cpu(context, spec, taps, input->data);
+#if defined(SM_ENABLE_METAL)
+            if (options->precision == SM_PRECISION_STRICT && options->execution == SM_EXECUTION_AUTO &&
+                sm::detail::storage_kind(context) == SM_BUFFER_METAL) {
+                result = dense::run_strict_gpu(context, spec, taps, *input);
+            }
+#endif
+            if (!result) {
+                result = dense::run_cpu(context, spec, taps, input->data);
+            }
         }
         array::publish(out, std::move(result), out_dtype, shape);
         array::report(info, engine, compute_dtype, reason.c_str());
@@ -863,7 +880,15 @@ sm_status sm_ndimage_composite_filter(sm_context* context, const sm_array* input
             throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
 #endif
         } else {
-            result = ndimage::run_cpu_composite(context, plan, input->data, ndimage::is_like_gpu(context, plan, route, input->dtype, work));
+#if defined(SM_ENABLE_METAL)
+            if (options->precision == SM_PRECISION_STRICT && options->execution == SM_EXECUTION_AUTO &&
+                sm::detail::storage_kind(context) == SM_BUFFER_METAL) {
+                result = ndimage::run_strict_linear_composite(context, plan, *input);
+            }
+#endif
+            if (!result) {
+                result = ndimage::run_cpu_composite(context, plan, input->data, ndimage::is_like_gpu(context, plan, route, input->dtype, work));
+            }
         }
         array::publish(out, std::move(result), plan.out_dtype, plan.shape);
         array::report(info, engine, compute_dtype, reason.c_str());

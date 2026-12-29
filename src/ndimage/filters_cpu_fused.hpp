@@ -38,6 +38,11 @@ size_t fused_stages(const array::Shape&, const std::vector<Pass>& passes);
 // is a second array of the output's size, needed for more than one trip.
 void run_fused(const array::Shape&, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype,
                const void* input, void* output, void* scratch);
+// Runs the passes for outer-axis range [first_outer, end_outer) of shape.dims[0],
+// writing output[first_outer..end_outer). `scratch` (needed when fused_stages > 1)
+// needs room for only (end_outer - first_outer) * (shape.elements / shape.dims[0]) output elements.
+void run_fused_range(const array::Shape&, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype,
+                     const void* input, void* output, void* scratch, uint64_t first_outer, uint64_t end_outer);
 
 // Chains of correlation passes over the same input, combined in order with
 // `combine`: passes they begin with in common run once, and the last passes of
@@ -47,6 +52,10 @@ void run_fused(const array::Shape&, const std::vector<Pass>& passes, uint32_t in
 bool run_fused_composite(const array::Shape&, const std::vector<std::vector<Pass>>& chains,
                          const std::vector<Combine>& combine, uint32_t in_dtype, uint32_t out_dtype, const void* input,
                          void* output, const std::function<void*(size_t)>& scratch);
+bool run_fused_composite_range(const array::Shape&, const std::vector<std::vector<Pass>>& chains,
+                               const std::vector<Combine>& combine, uint32_t in_dtype, uint32_t out_dtype,
+                               const void* input, void* output, const std::function<void*(size_t)>& scratch,
+                               uint64_t first_outer, uint64_t end_outer);
 
 // The engine of the uniform filters (filters_cpu_uniform.cpp): how many of the
 // passes from `first` on it makes in one trip, 0 to 2. run_uniform() makes them.

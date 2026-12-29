@@ -296,3 +296,437 @@ kernel void sm_dense_block(constant SMDenseTileParams& p [[buffer(0)]], device c
     for (uint o = 0u; o < 4u && y + o < p.out_shape[1]; ++o)
         tile_store(dst, (z * p.out_shape[1] + y + o) * p.out_shape[2] + x, sum[o], p.out_shape[2] - x);
 }
+
+// =================================================================================================
+// Strict bit-exact 2-D dense correlation kernels:
+//   - sm_dense_strict_df + sm_dense_strict_fixup: verified Double-Float + zero-sync exact FP64 fixup
+//     for float32 / uint8 / int8 / uint16 / int16 (100% bit-identical to SciPy _NI_Correlate).
+//   - sm_dense_strict_fp64: branchless exact IEEE-754 binary64 (uint2) for float64 strict.
+// =================================================================================================
+namespace {
+struct DDF {
+    float hi;
+    float lo;
+};
+inline DDF ddf_two_sum(float a, float b) {
+    const float s = a + b;
+    const float bb = s - a;
+    return DDF{s, (a - (s - bb)) + (b - bb)};
+}
+inline DDF ddf_add_norenorm(DDF acc, DDF m) {
+    const float s = acc.hi + m.hi;
+    const float bb = s - acc.hi;
+    const float e = (acc.hi - (s - bb)) + (m.hi - bb);
+    return DDF{s, (e + acc.lo) + m.lo};
+}
+inline DDF ddf_renorm(DDF a) {
+    return ddf_two_sum(a.hi, a.lo);
+}
+inline DDF ddf_mul_f(float x, float wh, float wl) {
+    const float p = x * wh;
+    return DDF{p, fma(x, wh, -p) + x * wl};
+}
+inline bool ddf_f32_safe(DDF s, float slack) {
+    const uint bits = as_type<uint>(s.hi);
+    const uint abits = bits & 0x7FFFFFFFu;
+    if (abits < 0x0D800000u || abits > 0x7B800000u) return false;
+    const float ulp = as_type<float>((abits & 0x7F800000u) - (23u << 23));
+    const float hi_bound = 0.5f * ulp;
+    const float lo_bound = ((abits & 0x007FFFFFu) == 0u) ? (0.25f * ulp) : hi_bound;
+    const float signed_lo = ((bits & 0x80000000u) != 0u) ? -s.lo : s.lo;
+    const float margin = slack * 1.02f;
+    return (hi_bound - signed_lo > margin) && (lo_bound + signed_lo > margin);
+}
+inline bool ddf_int_safe(DDF s, float slack, thread int& out_i32) {
+    if (!isfinite(s.hi) || !isfinite(s.lo) || fabs(s.hi) >= 8388608.0f) return false;
+    const float t = trunc(s.hi);
+    const float rem = (s.hi - t) + s.lo;
+    const float margin = slack * 1.02f;
+    out_i32 = int(t);
+    if (t == 0.0f) return fabs(rem) < 1.0f - margin;
+    if (t > 0.0f) return rem > margin && rem < 1.0f - margin;
+    return rem < -margin && rem > -1.0f + margin;
+}
+inline void ddf_store_int(device uchar* p, uint at, int iv) {
+    if (tile_target == SM_TILE_U8) p[at] = uchar(iv & 0xFF);
+    else if (tile_target == SM_TILE_I8) ((device char*)p)[at] = char(iv & 0xFF);
+    else if (tile_target == SM_TILE_U16) ((device ushort*)p)[at] = ushort(iv & 0xFFFF);
+    else if (tile_target == SM_TILE_I16) ((device short*)p)[at] = short(iv & 0xFFFF);
+}
+inline uint2 df_widen_f32(float value) {
+    const uint bits = as_type<uint>(value), magnitude = bits & 0x7FFFFFFFu, sign = bits & 0x80000000u;
+    if (magnitude < 0x00800000u) {
+        if (magnitude == 0u) return uint2(0u, sign);
+        const uint top = 31u - clz(magnitude);
+        const uint fraction = (magnitude << (23u - top)) & 0x007FFFFFu;
+        return uint2(fraction << 29, sign | ((874u + top) << 20) | (fraction >> 3));
+    }
+    uint high = (magnitude >> 3) + 0x38000000u;
+    if (magnitude >= 0x7F800000u) high = 0x7FF00000u | ((magnitude & 0x007FFFFFu) >> 3) | (magnitude > 0x7F800000u ? 0x00080000u : 0u);
+    return uint2(bits << 29, sign | high);
+}
+inline uint2 df_check_fp64(uint2 v, thread uint& bad) {
+    const uint ev = (v.y >> 20) & 0x7FFu;
+    const bool sub = (ev == 0u) && (((v.y & 0xFFFFFu) | v.x) != 0u);
+    bad |= uint(sub || ev == 0x7FFu);
+    return v;
+}
+inline uint2 df_fp64_add_zero(uint2 a, uint2 b) {
+    return uint2(0u, (a.y & b.y) & 0x80000000u);
+}
+inline uint2 df_fp64_fma_bl(uint2 a, SMDenseStrictW64Tap w, uint2 c, thread uint& bad) {
+    const uint psign = (a.y & 0x80000000u) ^ w.sign;
+    const uint ea = (a.y >> 20) & 0x7FFu;
+    if (ea == 0u || w.exp == 0) {
+        const uint ec = (c.y >> 20) & 0x7FFu;
+        return ec == 0u ? df_fp64_add_zero(uint2(0u, psign), c) : c;
+    }
+    const uint ah = (a.y & 0xFFFFFu) | 0x100000u, al = a.x;
+    const uint p0_lo = al * w.ml, p0_hi = mulhi(al, w.ml);
+    const uint p1_lo = ah * w.ml, p1_hi = mulhi(ah, w.ml);
+    const uint p2_lo = al * w.mh, p2_hi = mulhi(al, w.mh);
+    const uint p3_lo = ah * w.mh, p3_hi = mulhi(ah, w.mh);
+    uint mid_lo = p0_hi + p1_lo; uint c1 = uint(mid_lo < p0_hi);
+    mid_lo += p2_lo; c1 += uint(mid_lo < p2_lo);
+    uint top_lo = p1_hi + p2_hi; uint c2 = uint(top_lo < p1_hi);
+    top_lo += p3_lo; c2 += uint(top_lo < p3_lo);
+    top_lo += c1; c2 += uint(top_lo < c1);
+    const uint top_hi = p3_hi + c2;
+    int pexp = int(ea) + w.exp - 1023;
+    ulong phi = (ulong(top_hi) << 32) | ulong(top_lo);
+    ulong plo = (ulong(mid_lo) << 32) | ulong(p0_lo);
+    if ((top_hi & 0x200u) != 0u) {
+        pexp += 1;
+        phi = (phi << 21) | (plo >> 43);
+        plo <<= 21;
+    } else {
+        phi = (phi << 22) | (plo >> 42);
+        plo <<= 22;
+    }
+    const uint ec = (c.y >> 20) & 0x7FFu;
+    const uint csign = c.y & 0x80000000u;
+    const ulong chi = ec == 0u ? 0ULL : ((((ulong(c.y & 0xFFFFFu) | 0x100000ULL) << 32) | ulong(c.x)) << 10);
+    const int cexp = ec == 0u ? (pexp - 200) : int(ec);
+    const bool p_gt = (ec == 0u) || (pexp > cexp) || (pexp == cexp && (phi > chi || (phi == chi && plo > 0ULL)));
+    const ulong ahi = p_gt ? phi : chi, alo = p_gt ? plo : 0ULL;
+    ulong bhi = p_gt ? chi : phi, blo = p_gt ? 0ULL : plo;
+    int aexp = p_gt ? pexp : cexp;
+    const uint diff = uint(p_gt ? (pexp - cexp) : (cexp - pexp));
+    const uint asign = p_gt ? psign : csign;
+    const bool ge64 = diff >= 64u, ge127 = diff >= 127u;
+    const uint s64 = diff & 63u, inv64 = (64u - s64) & 63u;
+    const bool snz = s64 != 0u;
+    const ulong blo_lt = select(blo, (blo >> s64) | (bhi << inv64) | ulong((blo << inv64) != 0ULL), snz);
+    const ulong bhi_lt = bhi >> s64;
+    const ulong lost_ge = blo | select(0ULL, bhi << inv64, snz);
+    const ulong blo_ge = (bhi >> s64) | ulong(lost_ge != 0ULL);
+    const ulong blo_s = select(select(blo_lt, blo_ge, ge64), ulong((bhi | blo) != 0ULL), ge127);
+    const ulong bhi_s = select(select(bhi_lt, 0ULL, ge64), 0ULL, ge127);
+    bhi = select(bhi_s, 0ULL, ec == 0u);
+    blo = select(blo_s, 0ULL, ec == 0u);
+
+    const bool diff_sign = (psign != csign) && (ec != 0u);
+    const ulong b_lo = select(blo, ~blo, diff_sign);
+    const ulong b_hi = select(bhi, ~bhi, diff_sign);
+    const ulong s0 = alo + b_lo;
+    const ulong rlo_raw = s0 + ulong(diff_sign);
+    const ulong carry_lo = ulong(s0 < alo) + ulong(rlo_raw < s0);
+    const ulong rhi_raw = ahi + b_hi + carry_lo;
+
+    const bool zero_res = (rhi_raw | rlo_raw) == 0ULL;
+    const bool ovf = !diff_sign && ((rhi_raw >> 63) != 0ULL);
+    const bool rhi_zero = (rhi_raw == 0ULL);
+    const uint lz_h = select(uint(clz(rhi_raw)) - 1u, 0u, ovf || rhi_zero);
+    const uint lz_l = uint(clz(rlo_raw));
+    const ulong rhi_ov = rhi_raw >> 1;
+    const ulong rlo_ov = (rhi_raw << 63) | (rlo_raw >> 1) | (rlo_raw & 1ULL);
+    const bool lz_nz = lz_h != 0u;
+    const uint inv_lh = (64u - lz_h) & 63u;
+    const ulong rhi_lh = select(rhi_raw, (rhi_raw << lz_h) | (rlo_raw >> inv_lh), lz_nz);
+    const ulong rlo_lh = rlo_raw << lz_h;
+    const ulong rhi_zl = (rlo_raw << (lz_l & 63u)) >> 1;
+    const ulong rhi = select(select(rhi_lh, rhi_zl, rhi_zero), rhi_ov, ovf);
+    const ulong rlo = select(select(rlo_lh, 0ULL, rhi_zero), rlo_ov, ovf);
+    aexp += select(select(-int(lz_h), -(int(lz_l) + 63), rhi_zero), 1, ovf);
+
+    bad |= uint(!zero_res && (aexp <= 0 || aexp >= 0x7FE));
+    const ulong q = rhi >> 10;
+    const ulong rb = (rhi >> 9) & 1ULL;
+    const ulong st = ulong(((rhi & 0x1FFULL) | rlo) != 0ULL);
+    const ulong mant = q + (rb & (st | (q & 1ULL)));
+    const uint2 res = uint2(uint(mant), asign | ((uint(aexp - 1) << 20) + uint(mant >> 32)));
+    return select(res, uint2(0u, 0u), zero_res);
+}
+inline float df_fp64_to_f32(uint2 d, thread uint& bad) {
+    const uint sign = d.y & 0x80000000u;
+    const int exp = int((d.y >> 20) & 0x7FFu);
+    if (exp == 0) return as_type<float>(sign);
+    if (exp == 0x7FF) { bad = 1u; return 0.0f; }
+    const int fexp = exp - 896;
+    if (fexp <= 0 || fexp >= 255) { bad = 1u; return 0.0f; }
+    const uint frac23 = ((d.y & 0xFFFFFu) << 3) | (d.x >> 29);
+    const uint rem29 = d.x & 0x1FFFFFFFu;
+    const uint rb = (rem29 >> 28) & 1u;
+    const uint st = uint((rem29 & 0x0FFFFFFFu) != 0u);
+    const uint inc = rb & (st | (frac23 & 1u));
+    const uint res = sign | ((uint(fexp) << 23) + frac23 + inc);
+    if (((res >> 23) & 0xFFu) == 0xFFu) { bad = 1u; return 0.0f; }
+    return as_type<float>(res);
+}
+inline int df_fp64_to_i32(uint2 d, thread uint& bad) {
+    const int exp = int((d.y >> 20) & 0x7FFu) - 1023;
+    if (exp < 0) return 0;
+    if (exp >= 30) { bad = 1u; return 0; }
+    const ulong m = ((ulong(d.y & 0xFFFFFu) | 0x100000ULL) << 32) | ulong(d.x);
+    const int mag = int(m >> uint(52 - exp));
+    return (d.y & 0x80000000u) != 0u ? -mag : mag;
+}
+} // namespace
+
+// Strict Engine A (2-D dense DF): TG (32, 8) -> 64 cols x 8 rows (2 cols/thread).
+// Low static TG (4608 B for win<=9x9 -> 6+ TGs/core; 7040 B for win<=15x17 -> 4 TGs/core)
+// and only 2 DF accumulators/thread for zero register spills.
+template<uint TG_H, uint TG_W>
+inline void dense_strict_df_impl(constant SMDenseStrictParams& p,
+                                 device const uchar* src,
+                                 device uchar* dst,
+                                 constant SMDenseStrictDFTap* taps,
+                                 device atomic_uint* fixup_hdr,
+                                 device uint2* fixup_coords,
+                                 threadgroup float* tg,
+                                 threadgroup float* w_peaks,
+                                 threadgroup uint* w_bads,
+                                 uint3 group,
+                                 uint3 lid) {
+    constexpr uint TILE_W = 64u, TILE_H = 8u;
+
+    const uint tx = lid.x, ty = lid.y;
+    const uint x_base = group.x * TILE_W;
+    const uint y_base = p.first_row + group.y * TILE_H;
+    const uint tile_w_here = x_base < p.out_w ? min(TILE_W, p.out_w - x_base) : 0u;
+    const uint tile_h_here = y_base < p.end_row ? min(TILE_H, p.end_row - y_base) : 0u;
+    const uint tg_w = tile_w_here + p.win_w - 1u;
+    const uint tg_h = tile_h_here + p.win_h - 1u;
+    const int top = int(y_base) + p.start_y;
+    const int left = int(x_base) + p.start_x;
+    const int in_h = int(p.in_h), in_w = int(p.in_w);
+    const bool all_inside = top >= 0 && top + int(tg_h) <= in_h && left >= 0 && left + int(tg_w) <= in_w;
+
+    float lmax = 0.0f;
+    uint lbad = 0u;
+    if (tile_w_here > 0u && tile_h_here > 0u) {
+        if (all_inside) {
+            for (uint ly = ty; ly < tg_h; ly += 8u) {
+                const int row_off = (top + int(ly)) * in_w + left;
+                for (uint lx = tx; lx < tg_w; lx += 32u) {
+                    const float v = tile_load(src, row_off + int(lx));
+                    tg[ly * TG_W + lx] = v;
+                    lmax = fmax(lmax, fabs(v));
+                    lbad |= uint(!isfinite(v));
+                }
+            }
+        } else {
+            for (uint ly = ty; ly < tg_h; ly += 8u) {
+                const int ry = tile_extend(top + int(ly), in_h, p.mode_y);
+                for (uint lx = tx; lx < tg_w; lx += 32u) {
+                    float v = p.cval_hi;
+                    if (ry >= 0) {
+                        const int rx = tile_extend(left + int(lx), in_w, p.mode_x);
+                        if (rx >= 0) v = tile_load(src, ry * in_w + rx);
+                    }
+                    tg[ly * TG_W + lx] = v;
+                    lmax = fmax(lmax, fabs(v));
+                    lbad |= uint(!isfinite(v));
+                }
+            }
+        }
+    }
+    const float smax = simd_max(lmax);
+    const uint sbad = simd_or(lbad);
+    if (tx == 0u) { w_peaks[ty] = smax; w_bads[ty] = sbad; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float peak = p.cval_mag;
+    uint tile_bad = 0u;
+#pragma unroll
+    for (uint r = 0u; r < 8u; ++r) { peak = fmax(peak, w_peaks[r]); tile_bad |= w_bads[r]; }
+    const bool tile_ok = (tile_bad == 0u) && (peak <= 1e14f) && (peak * p.norm <= 1e14f);
+    if (tile_w_here == 0u || tile_h_here == 0u) return;
+    if (!tile_ok) {
+        if (tx == 0u && ty == 0u) atomic_store_explicit(fixup_hdr + 1u, 1u, memory_order_relaxed);
+        return;
+    }
+    const uint oy = y_base + ty;
+    if (oy >= p.end_row) return;
+
+    DDF s0 = {0.0f, 0.0f};
+    DDF s1 = {0.0f, 0.0f};
+    const uint nt = p.num_taps;
+    for (uint t = 0u; t < nt; ++t) {
+        const SMDenseStrictDFTap tp = taps[t];
+        const uint base = (ty + uint(tp.dy)) * TG_W + uint(tp.dx) + tx;
+        s0 = ddf_add_norenorm(s0, ddf_mul_f(tg[base], tp.w_hi, tp.w_lo));
+        s1 = ddf_add_norenorm(s1, ddf_mul_f(tg[base + 32u], tp.w_hi, tp.w_lo));
+        if ((t & 7u) == 7u) {
+            s0 = ddf_renorm(s0);
+            s1 = ddf_renorm(s1);
+        }
+    }
+    const float slack = p.slack_coeff * peak + p.slack_floor;
+    const uint out_row = oy * p.out_w;
+    const DDF sums[2] = {ddf_two_sum(s0.hi, s0.lo), ddf_two_sum(s1.hi, s1.lo)};
+#pragma unroll
+    for (uint m = 0u; m < 2u; ++m) {
+        const uint ox = x_base + tx + 32u * m;
+        if (ox < p.out_w) {
+            const DDF s = sums[m];
+            bool ok = false;
+            if (tile_target == SM_TILE_F32) {
+                ((device float*)dst)[out_row + ox] = s.hi;
+                ok = ddf_f32_safe(s, slack);
+            } else {
+                int iv = 0;
+                ok = ddf_int_safe(s, slack, iv);
+                ddf_store_int(dst, out_row + ox, iv);
+            }
+            if (!ok) {
+                const uint idx = atomic_fetch_add_explicit(fixup_hdr, 1u, memory_order_relaxed);
+                if (idx < p.max_fixups) fixup_coords[idx] = uint2(oy, ox);
+                else atomic_store_explicit(fixup_hdr + 1u, 1u, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void sm_dense_strict_df(constant SMDenseStrictParams& p [[buffer(0)]],
+                               device const uchar* src [[buffer(1)]],
+                               device uchar* dst [[buffer(2)]],
+                               constant SMDenseStrictDFTap* taps [[buffer(3)]],
+                               device atomic_uint* fixup_hdr [[buffer(4)]],
+                               device uint2* fixup_coords [[buffer(5)]],
+                               uint3 group [[threadgroup_position_in_grid]],
+                               uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup float tg[16u * 72u];
+    threadgroup float w_peaks[8u];
+    threadgroup uint w_bads[8u];
+    dense_strict_df_impl<16u, 72u>(p, src, dst, taps, fixup_hdr, fixup_coords, tg, w_peaks, w_bads, group, lid);
+}
+
+kernel void sm_dense_strict_df_wide(constant SMDenseStrictParams& p [[buffer(0)]],
+                                    device const uchar* src [[buffer(1)]],
+                                    device uchar* dst [[buffer(2)]],
+                                    constant SMDenseStrictDFTap* taps [[buffer(3)]],
+                                    device atomic_uint* fixup_hdr [[buffer(4)]],
+                                    device uint2* fixup_coords [[buffer(5)]],
+                                    uint3 group [[threadgroup_position_in_grid]],
+                                    uint3 lid [[thread_position_in_threadgroup]]) {
+    threadgroup float tg[22u * 80u];
+    threadgroup float w_peaks[8u];
+    threadgroup uint w_bads[8u];
+    dense_strict_df_impl<22u, 80u>(p, src, dst, taps, fixup_hdr, fixup_coords, tg, w_peaks, w_bads, group, lid);
+}
+
+// Zero-sync exact IEEE-754 binary64 fixup for sm_dense_strict_df (dispatched across all 64 GPU cores).
+kernel void sm_dense_strict_fixup(constant SMDenseStrictParams& p [[buffer(0)]],
+                                  device const uchar* src [[buffer(1)]],
+                                  device uchar* dst [[buffer(2)]],
+                                  constant SMDenseStrictW64Tap* taps [[buffer(3)]],
+                                  device atomic_uint* fixup_hdr [[buffer(4)]],
+                                  device const uint2* fixup_coords [[buffer(5)]],
+                                  uint gid [[thread_position_in_grid]],
+                                  uint grid_size [[threads_per_grid]]) {
+    const uint ovf = atomic_load_explicit(fixup_hdr + 1u, memory_order_relaxed);
+    const uint count = atomic_load_explicit(fixup_hdr, memory_order_relaxed);
+    if (ovf != 0u || count == 0u) return;
+    const uint n_items = min(count, p.max_fixups);
+    const int in_h = int(p.in_h), in_w = int(p.in_w);
+    const uint2 cval_u2 = uint2(p.cval_bits[0], p.cval_bits[1]);
+    for (uint i = gid; i < n_items; i += grid_size) {
+        const uint2 c = fixup_coords[i];
+        const int oy = int(c.x), ox = int(c.y);
+        uint2 acc = uint2(0u, 0u);
+        uint bad = 0u;
+        for (uint t = 0u; t < p.num_taps; ++t) {
+            const SMDenseStrictW64Tap tp = taps[t];
+            const int ry = tile_extend(oy + tp.coord_y, in_h, p.mode_y);
+            const int rx = ry >= 0 ? tile_extend(ox + tp.coord_x, in_w, p.mode_x) : -1;
+            const uint2 s = (ry >= 0 && rx >= 0) ? df_check_fp64(df_widen_f32(tile_load(src, ry * in_w + rx)), bad) : cval_u2;
+            acc = df_fp64_fma_bl(s, tp, acc, bad);
+        }
+        const uint out_idx = c.x * p.out_w + c.y;
+        if (tile_target == SM_TILE_F32) {
+            const float fv = df_fp64_to_f32(acc, bad);
+            if (!bad) ((device float*)dst)[out_idx] = fv;
+        } else {
+            const int iv = df_fp64_to_i32(acc, bad);
+            if (!bad) ddf_store_int(dst, out_idx, iv);
+        }
+        if (bad != 0u) atomic_store_explicit(fixup_hdr + 1u, 1u, memory_order_relaxed);
+    }
+}
+
+// Strict Engine B (2-D dense exact IEEE-754 binary64): TG (32, 8) -> 32 cols x 8 rows (1 pixel/thread).
+// Static TG = 22 * 48 * 8 = 8448 B <= 16 KiB (covers win_h <= 15, win_w <= 17).
+kernel void sm_dense_strict_fp64(constant SMDenseStrictParams& p [[buffer(0)]],
+                                 device const uint2* src [[buffer(1)]],
+                                 device uint2* dst [[buffer(2)]],
+                                 constant SMDenseStrictW64Tap* taps [[buffer(3)]],
+                                 device atomic_uint* fixup_hdr [[buffer(4)]],
+                                 uint3 group [[threadgroup_position_in_grid]],
+                                 uint3 lid [[thread_position_in_threadgroup]]) {
+    constexpr uint TILE_W = 32u, TILE_H = 8u, TG_H = 22u, TG_W = 48u;
+    threadgroup uint2 tg[TG_H * TG_W];
+    const uint tx = lid.x, ty = lid.y;
+    const uint x_base = group.x * TILE_W;
+    const uint y_base = p.first_row + group.y * TILE_H;
+    const uint tile_w_here = x_base < p.out_w ? min(TILE_W, p.out_w - x_base) : 0u;
+    const uint tile_h_here = y_base < p.end_row ? min(TILE_H, p.end_row - y_base) : 0u;
+    const uint tg_w = tile_w_here + p.win_w - 1u;
+    const uint tg_h = tile_h_here + p.win_h - 1u;
+    const int top = int(y_base) + p.start_y;
+    const int left = int(x_base) + p.start_x;
+    const int in_h = int(p.in_h), in_w = int(p.in_w);
+    const bool all_inside = top >= 0 && top + int(tg_h) <= in_h && left >= 0 && left + int(tg_w) <= in_w;
+    const uint2 cval_u2 = uint2(p.cval_bits[0], p.cval_bits[1]);
+
+    uint bad = 0u;
+    if (tile_w_here > 0u && tile_h_here > 0u) {
+        if (all_inside) {
+            for (uint ly = ty; ly < tg_h; ly += 8u) {
+                const int row_off = (top + int(ly)) * in_w + left;
+                for (uint lx = tx; lx < tg_w; lx += 32u)
+                    tg[ly * TG_W + lx] = df_check_fp64(src[row_off + int(lx)], bad);
+            }
+        } else {
+            for (uint ly = ty; ly < tg_h; ly += 8u) {
+                const int ry = tile_extend(top + int(ly), in_h, p.mode_y);
+                for (uint lx = tx; lx < tg_w; lx += 32u) {
+                    uint2 v = cval_u2;
+                    if (ry >= 0) {
+                        const int rx = tile_extend(left + int(lx), in_w, p.mode_x);
+                        if (rx >= 0) v = src[ry * in_w + rx];
+                    }
+                    tg[ly * TG_W + lx] = df_check_fp64(v, bad);
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint oy = y_base + ty, ox = x_base + tx;
+    const bool valid = oy < p.end_row && ox < p.out_w;
+    uint2 acc = uint2(0u, 0u);
+    if (valid) {
+        for (uint t = 0u; t < p.num_taps; ++t) {
+            const SMDenseStrictW64Tap tp = taps[t];
+            const uint ly = ty + uint(tp.coord_y - p.start_y);
+            const uint lx = tx + uint(tp.coord_x - p.start_x);
+            acc = df_fp64_fma_bl(tg[ly * TG_W + lx], tp, acc, bad);
+        }
+    }
+    if (simd_or(bad) != 0u) {
+        if (tx == 0u) atomic_store_explicit(fixup_hdr + 1u, 1u, memory_order_relaxed);
+        return;
+    }
+    if (valid) dst[oy * p.out_w + ox] = acc;
+}

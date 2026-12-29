@@ -203,6 +203,17 @@ struct Stage {
     size_t ring_rows = 0, pitch = 0;
     int64_t max_run = 0;
     int64_t prefetch_rows = 0;
+    uint64_t sec_begin = 0, sec_end = 0;
+    int64_t row_begin = 0, row_end = 0;
+    uint64_t src_sec_base = 0, dst_sec_base = 0;
+    int64_t dst_row_base = 0;
+};
+
+struct SliceRange {
+    uint64_t first_outer = 0;
+    uint64_t end_outer = UINT64_MAX;
+    uint64_t src_outer_base = 0;
+    uint64_t dst_outer_base = 0;
 };
 
 constexpr int64_t up8(int64_t n) noexcept { return (n + 7) & ~int64_t{7}; }
@@ -721,15 +732,17 @@ void run_byte_int_f32_impl(const Stage& st, const ByteIntPass& down_p, const Byt
     const int64_t max_run = overlap ? std::clamp<int64_t>((int64_t{1} << 16) / keep, 64, 1024) : layout.rows;
     const int64_t prefetch_rows = cpu::rows_ahead(widest * static_cast<int64_t>(sizeof(InT)));
 
+    const uint64_t num_secs = st.sec_end - st.sec_begin;
+    const int64_t num_rows = st.row_end - st.row_begin;
     const uint64_t ops_per = (has_down ? (down_p.axis->taps.symmetry == Symmetry::none ? down_p.axis->taps.size : down_p.axis->taps.half + 1) : 0) +
                              (has_across ? (across_p.axis->taps.symmetry == Symmetry::none ? across_p.axis->taps.size : across_p.axis->taps.half + 1) : 0);
     uint64_t work = 0;
-    if (sm_checked_mul(layout.sections * static_cast<uint64_t>(layout.rows) * static_cast<uint64_t>(layout.columns), ops_per, &work) != SM_OK)
+    if (sm_checked_mul(num_secs * static_cast<uint64_t>(num_rows) * static_cast<uint64_t>(layout.columns), ops_per, &work) != SM_OK)
         work = UINT64_MAX;
     const unsigned lanes = static_cast<unsigned>(std::clamp<uint64_t>(work / (uint64_t{1} << 17), 1, parallel::hardware_lanes()));
     cpu::Grid grid;
-    grid.sections = layout.sections;
-    grid.rows = static_cast<uint64_t>(layout.rows);
+    grid.sections = num_secs;
+    grid.rows = static_cast<uint64_t>(num_rows);
     grid.tiles = cuts.size() - 1;
     grid.columns = layout.columns;
     grid.overlap = overlap ? keep : 0;
@@ -765,13 +778,14 @@ void run_byte_int_f32_impl(const Stage& st, const ByteIntPass& down_p, const Byt
 
         for (cpu::Schedule::Block block; schedule.next(block);) {
             for (uint64_t begin = block.begin; begin < block.end;) {
-                const uint64_t section = begin / grid.rows;
-                const int64_t y0 = static_cast<int64_t>(begin % grid.rows);
-                const int64_t y1 = static_cast<int64_t>(std::min({begin % grid.rows + (block.end - begin), grid.rows,
-                                                                   begin % grid.rows + static_cast<uint64_t>(max_run)}));
-                const uint64_t off = layout.offset(section);
-                const uint8_t* src_sec = st.source + off;
-                auto* dst_sec = reinterpret_cast<OutT*>(st.target) + off;
+                const uint64_t section = st.sec_begin + begin / grid.rows;
+                const int64_t rel_y0 = static_cast<int64_t>(begin % grid.rows);
+                const int64_t rel_y1 = static_cast<int64_t>(std::min({begin % grid.rows + (block.end - begin), grid.rows,
+                                                                      begin % grid.rows + static_cast<uint64_t>(max_run)}));
+                const int64_t y0 = st.row_begin + rel_y0;
+                const int64_t y1 = st.row_begin + rel_y1;
+                const uint8_t* src_sec = st.source + layout.offset(section - st.src_sec_base);
+                auto* dst_sec = reinterpret_cast<OutT*>(st.target) + layout.offset(section - st.dst_sec_base);
 
                 if (!has_down) {
                     for (int64_t y = y0; y < y1; ++y) {
@@ -779,7 +793,7 @@ void run_byte_int_f32_impl(const Stage& st, const ByteIntPass& down_p, const Byt
                         for (size_t k = block.k0; k < block.k1; ++k) {
                             const int64_t o0 = cuts[k], o1 = cuts[k + 1];
                             load_cols(row, o0 - before, o1 + after, between);
-                            f32_across(across_p, between, dst_sec + static_cast<uint64_t>(y) * layout.stride + o0,
+                            f32_across(across_p, between, dst_sec + static_cast<uint64_t>(y - st.dst_row_base) * layout.stride + o0,
                                        static_cast<size_t>(o1 - o0));
                         }
                     }
@@ -813,8 +827,8 @@ void run_byte_int_f32_impl(const Stage& st, const ByteIntPass& down_p, const Byt
                                 head = head + 1 == ring_rows ? 0 : head + 1;
                             }
                             const float* const* win = table.data() + head;
-                            OutT* out0 = dst_sec + static_cast<uint64_t>(y) * layout.stride + o0;
-                            OutT* out1 = n == 2 ? dst_sec + static_cast<uint64_t>(y + 1) * layout.stride + o0 : nullptr;
+                            OutT* out0 = dst_sec + static_cast<uint64_t>(y - st.dst_row_base) * layout.stride + o0;
+                            OutT* out1 = n == 2 ? dst_sec + static_cast<uint64_t>(y + 1 - st.dst_row_base) * layout.stride + o0 : nullptr;
                             if (!has_across) {
                                 f32_down_two(down_p, win, 0, nullptr, nullptr, n, static_cast<size_t>(o1 - o0), out0, out1);
                             } else {
@@ -869,9 +883,8 @@ class Lane {
 public:
     explicit Lane(const Stage& stage);
     void run(uint64_t section, int64_t y0, int64_t y1, size_t k0, size_t k1) {
-        const uint64_t offset = st_.layout.offset(section);
-        source_ = st_.source + offset * st_.in.size;
-        target_ = st_.target + offset * st_.out.size;
+        source_ = st_.source + st_.layout.offset(section - st_.src_sec_base) * st_.in.size;
+        target_ = st_.target + st_.layout.offset(section - st_.dst_sec_base) * st_.out.size;
         if (st_.lines) short_lines(y0, y1);
         else if (!st_.down) across_only(y0, y1, k0, k1);
         else if (st_.chains.size() == 1 && (!st_.across || st_.chains[0].across_first)) ring_then_down(y0, y1, k0, k1);
@@ -888,7 +901,7 @@ private:
         return source_ + static_cast<uint64_t>(y) * st_.layout.stride * st_.in.size;
     }
     uint8_t* target_at(int64_t y, int64_t x) const noexcept {
-        return target_ + (static_cast<uint64_t>(y) * st_.layout.stride + static_cast<uint64_t>(x)) * st_.out.size;
+        return target_ + (static_cast<uint64_t>(y - st_.dst_row_base) * st_.layout.stride + static_cast<uint64_t>(x)) * st_.out.size;
     }
     double load_inside(const uint8_t* source, double* values, size_t count) const {
         if (st_.bounded && st_.fixed_peak == 0.0) return cpu::load_floats_bounded(source, values, count);
@@ -1488,6 +1501,9 @@ void run_direct_3x3_impl(const Stage& st, const Axis& down, const Axis& across) 
 }
 
 bool try_run_direct_3x3(const Stage& st, uint32_t in_dtype, uint32_t out_dtype) {
+    if (st.sec_begin != 0 || st.sec_end != st.layout.sections || st.row_begin != 0 || st.row_end != st.layout.rows ||
+        st.src_sec_base != 0 || st.dst_sec_base != 0 || st.dst_row_base != 0)
+        return false;
     if ((in_dtype != SM_FLOAT64 && in_dtype != SM_FLOAT32) || (out_dtype != SM_FLOAT64 && out_dtype != SM_FLOAT32))
         return false;
     if (st.lines || st.layout.rows < 4 || st.layout.columns < 16) return false;
@@ -1543,9 +1559,10 @@ Chain chain_of(const Pass* passes, size_t count) {
 }
 
 void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector<Combine> combine, uint32_t in_dtype,
-               uint32_t out_dtype, const void* input, void* output) {
+               uint32_t out_dtype, const void* input, void* output, SliceRange range = {}) {
+    const bool full_range = range.end_outer == UINT64_MAX;
 #if defined(__APPLE__)
-    if (chains.size() == 1 && !chains[0].has_down && chains[0].has_across &&
+    if (full_range && chains.size() == 1 && !chains[0].has_down && chains[0].has_across &&
         combine[0] == Combine::write && in_dtype == SM_FLOAT32 && out_dtype == SM_FLOAT32) {
         if (try_run_overhang_f32_amx(chains[0].across, input, output)) return;
     }
@@ -1636,6 +1653,31 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
     for (int64_t p = 0; p < st.before; ++p) st.left_of_rows.push_back(st.across->source(-1 - p));
     for (int64_t p = 0; p < st.after; ++p) st.right_of_rows.push_back(st.across->source(layout.columns + p));
 
+    st.sec_begin = 0;
+    st.sec_end = layout.sections;
+    st.row_begin = 0;
+    st.row_end = layout.rows;
+    if (!full_range) {
+        const uint64_t outer_dim = shape.dims[0];
+        if (st.down && st.down->pass->outer == 1 && st.down->pass->length == outer_dim) {
+            st.row_begin = static_cast<int64_t>(range.first_outer);
+            st.row_end = static_cast<int64_t>(range.end_outer);
+            st.dst_row_base = static_cast<int64_t>(range.dst_outer_base);
+        } else if (st.down && layout.sections % outer_dim == 0) {
+            const uint64_t per = layout.sections / outer_dim;
+            st.sec_begin = range.first_outer * per;
+            st.sec_end = range.end_outer * per;
+            st.src_sec_base = range.src_outer_base * per;
+            st.dst_sec_base = range.dst_outer_base * per;
+        } else if (!st.down && static_cast<uint64_t>(layout.rows) % outer_dim == 0) {
+            const uint64_t per = static_cast<uint64_t>(layout.rows) / outer_dim;
+            st.row_begin = static_cast<int64_t>(range.first_outer * per);
+            st.row_end = static_cast<int64_t>(range.end_outer * per);
+            st.dst_row_base = static_cast<int64_t>(range.dst_outer_base * per);
+        }
+        if (st.sec_begin >= st.sec_end || st.row_begin >= st.row_end) return;
+    }
+
     // Direct-input zero-copy 3x3 separable (sobel/prewitt) and additive (laplace) fast paths!
     if (try_run_direct_3x3(st, in_dtype, out_dtype)) return;
 
@@ -1720,8 +1762,10 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
     st.ring_rows = st.down ? st.down->taps.size + 1 : 0;
     st.cuts = {0};
     if (st.down) {
-        constexpr int64_t ring_bytes = 96 << 10;
-        const int64_t fit = ring_bytes / static_cast<int64_t>(8 * st.ring_rows) & ~int64_t{15};
+        constexpr int64_t ring_bytes = 112 << 10;
+        const int64_t max_pitch = ring_bytes / static_cast<int64_t>(8 * st.ring_rows);
+        const int64_t halo = overlap ? st.before + st.after : 0;
+        const int64_t fit = (max_pitch - halo) & ~int64_t{15};
         const int64_t tile = std::clamp<int64_t>(fit, 64, 2048);
         int64_t next = tile;
         if (overlap) next = std::max<int64_t>(16, (tile - st.before - st.after) & ~int64_t{15});
@@ -1743,13 +1787,16 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
 
     st.max_run = overlap ? std::clamp<int64_t>((int64_t{1} << 16) / keep, 64, 1024) : layout.rows;
 
+    const uint64_t num_secs = st.sec_end - st.sec_begin;
+    const uint64_t num_rows = static_cast<uint64_t>(st.row_end - st.row_begin);
+    const uint64_t slice_elems = num_secs * num_rows * static_cast<uint64_t>(layout.columns);
     uint64_t work = 0;
-    if (sm_checked_mul(shape.elements, work_per_element, &work) != SM_OK) work = UINT64_MAX;
+    if (sm_checked_mul(slice_elems, work_per_element, &work) != SM_OK) work = UINT64_MAX;
     const unsigned lanes =
         static_cast<unsigned>(std::clamp<uint64_t>(work / min_work_per_lane, 1, parallel::hardware_lanes()));
     cpu::Grid grid;
-    grid.sections = layout.sections;
-    grid.rows = static_cast<uint64_t>(layout.rows);
+    grid.sections = num_secs;
+    grid.rows = num_rows;
     grid.tiles = st.cuts.size() - 1;
     grid.columns = layout.columns;
     grid.overlap = overlap ? keep : 0;
@@ -1763,7 +1810,8 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
                 const uint64_t row = begin % grid.rows;
                 const uint64_t end =
                     std::min({row + (block.end - begin), grid.rows, row + static_cast<uint64_t>(st.max_run)});
-                lane.run(begin / grid.rows, static_cast<int64_t>(row), static_cast<int64_t>(end), block.k0, block.k1);
+                lane.run(st.sec_begin + begin / grid.rows, st.row_begin + static_cast<int64_t>(row),
+                         st.row_begin + static_cast<int64_t>(end), block.k0, block.k1);
                 begin += end - row;
             }
         }
@@ -1791,6 +1839,30 @@ void run_fused(const array::Shape& shape, const std::vector<Pass>& passes, uint3
         void* target = (stages - 1 - stage) % 2 == 0 ? output : scratch;
         run_stage(shape, {chain_of(&passes[i], count)}, {Combine::write}, in_dtype, out_dtype, input, target);
         input = target;
+        in_dtype = out_dtype;
+        i += count;
+    }
+}
+
+void run_fused_range(const array::Shape& shape, const std::vector<Pass>& passes, uint32_t in_dtype, uint32_t out_dtype,
+                     const void* input, void* output, void* scratch, uint64_t first_outer, uint64_t end_outer) {
+    if (first_outer >= end_outer) return;
+    if (first_outer == 0 && end_outer == shape.dims[0]) {
+        run_fused(shape, passes, in_dtype, out_dtype, input, output, scratch);
+        return;
+    }
+    const size_t stages = fused_stages(shape, passes);
+    size_t i = 0;
+    uint64_t src_base = 0;
+    for (size_t stage = 0; stage < stages; ++stage) {
+        const size_t count = i + 1 < passes.size() && pairs(passes[i], passes[i + 1]) ? 2 : 1;
+        const bool to_output = (stages - 1 - stage) % 2 == 0;
+        void* target = to_output ? output : scratch;
+        const uint64_t dst_base = to_output ? 0 : first_outer;
+        run_stage(shape, {chain_of(&passes[i], count)}, {Combine::write}, in_dtype, out_dtype, input, target,
+                  SliceRange{first_outer, end_outer, src_base, dst_base});
+        input = target;
+        src_base = dst_base;
         in_dtype = out_dtype;
         i += count;
     }
@@ -1831,7 +1903,17 @@ bool one_trip(const std::vector<std::vector<Pass>>& tails) {
 bool run_fused_composite(const array::Shape& shape, const std::vector<std::vector<Pass>>& chains,
                          const std::vector<Combine>& combine, uint32_t in_dtype, uint32_t out_dtype, const void* input,
                          void* output, const std::function<void*(size_t)>& scratch) {
+    return run_fused_composite_range(shape, chains, combine, in_dtype, out_dtype, input, output, scratch, 0,
+                                     shape.ndim ? shape.dims[0] : 0);
+}
+
+bool run_fused_composite_range(const array::Shape& shape, const std::vector<std::vector<Pass>>& chains,
+                               const std::vector<Combine>& combine, uint32_t in_dtype, uint32_t out_dtype,
+                               const void* input, void* output, const std::function<void*(size_t)>& scratch,
+                               uint64_t first_outer, uint64_t end_outer) {
     if (!shape.elements || chains.empty()) return false;
+    if (first_outer >= end_outer) return true;
+    const bool full = first_outer == 0 && end_outer == shape.dims[0];
     for (const auto& chain : chains)
         if (chain.empty() || !std::all_of(chain.begin(), chain.end(), covers)) return false;
     for (size_t k = 0; k < chains.size();) {
@@ -1850,6 +1932,7 @@ bool run_fused_composite(const array::Shape& shape, const std::vector<std::vecto
         const void* source = input;
         uint32_t dtype = in_dtype;
         if (shared) {
+            if (!full) return false;
             const std::vector<Pass> passes(chains[k].begin(), chains[k].begin() + static_cast<ptrdiff_t>(shared));
             void* between = scratch(0);
             run_fused(shape, passes, in_dtype, out_dtype, input, between,
@@ -1860,8 +1943,9 @@ bool run_fused_composite(const array::Shape& shape, const std::vector<std::vecto
         std::vector<Chain> converted;
         for (const auto& tail : tails) converted.push_back(chain_of(tail.data(), tail.size()));
         const auto first = combine.begin() + static_cast<ptrdiff_t>(k);
+        SliceRange sr = full ? SliceRange{} : SliceRange{first_outer, end_outer, 0, 0};
         run_stage(shape, std::move(converted), {first, first + static_cast<ptrdiff_t>(tails.size())}, dtype, out_dtype,
-                  source, output);
+                  source, output, sr);
         k += tails.size();
     }
     return true;
@@ -1869,8 +1953,14 @@ bool run_fused_composite(const array::Shape& shape, const std::vector<std::vecto
 #else
 size_t fused_stages(const array::Shape&, const std::vector<Pass>&) { return 0; }
 void run_fused(const array::Shape&, const std::vector<Pass>&, uint32_t, uint32_t, const void*, void*, void*) {}
+void run_fused_range(const array::Shape&, const std::vector<Pass>&, uint32_t, uint32_t, const void*, void*, void*, uint64_t, uint64_t) {}
 bool run_fused_composite(const array::Shape&, const std::vector<std::vector<Pass>>&, const std::vector<Combine>&,
                          uint32_t, uint32_t, const void*, void*, const std::function<void*(size_t)>&) {
+    return false;
+}
+bool run_fused_composite_range(const array::Shape&, const std::vector<std::vector<Pass>>&, const std::vector<Combine>&,
+                               uint32_t, uint32_t, const void*, void*, const std::function<void*(size_t)>&,
+                               uint64_t, uint64_t) {
     return false;
 }
 #endif

@@ -1755,4 +1755,97 @@ def test_review_regressions():
         assert scimetal.last_route().engine == "cpu"
 
 
+def test_strict_gpu_linear_and_dense_bit_identical(gpu):
+    """Large strict+auto linear, composite, and dense calls stay 100% bit-identical to SciPy."""
+    rng = np.random.default_rng(2026)
+    w5 = rng.standard_normal((5, 5)).astype(np.float64)
+    w11 = rng.standard_normal((11, 11)).astype(np.float64)
+
+    # Separable linear & composite strict GPU DF/FP64 across modes & dtypes (triggers >=1M work threshold).
+    for dt in (np.float32, np.float64, np.uint8, np.int8, np.uint16, np.int16):
+        shape = (1027, 1031)
+        if dt in (np.float32, np.float64):
+            a = rng.standard_normal(shape).astype(dt)
+            cval = 1.25
+        elif dt in (np.uint8, np.uint16):
+            a = rng.integers(0, 250 if dt == np.uint8 else 50000, size=shape, dtype=dt)
+            cval = 7
+        else:
+            a = rng.integers(-100 if dt == np.int8 else -20000, 100 if dt == np.int8 else 20000, size=shape, dtype=dt)
+            cval = -5
+        with scimetal.precision("strict"), scimetal.device("auto"):
+            for mode in ("reflect", "nearest", "mirror", "wrap", "constant"):
+                if dt in (np.int8, np.int16) and mode != "reflect":
+                    continue
+                got = mn.gaussian_filter(a, 3.0, mode=mode, cval=cval)
+                rt = scimetal.last_route()
+                assert rt.engine == "cpu" and rt.compute_dtype == "float64"
+                assert_identical(got, sn.gaussian_filter(a, 3.0, mode=mode, cval=cval), f"gauss {dt} {mode}")
+            if dt in (np.float32, np.float64):
+                for fn in ("gaussian_laplace", "gaussian_gradient_magnitude"):
+                    got = getattr(mn, fn)(a, 3.0, mode="reflect")
+                    rt = scimetal.last_route()
+                    assert rt.engine == "cpu" and rt.compute_dtype == "float64"
+                    assert_identical(got, getattr(sn, fn)(a, 3.0, mode="reflect"), f"{fn} {dt}")
+                # Dense 5x5 and 11x11 (correlate & convolve) across modes.
+                w_dt = w5.astype(dt)
+                for mode in ("reflect", "nearest", "mirror", "wrap", "constant"):
+                    got_c = mn.correlate(a, w_dt, mode=mode, cval=cval)
+                    assert_identical(got_c, sn.correlate(a, w_dt, mode=mode, cval=cval), f"dense5 {dt} {mode}")
+                got_v = mn.convolve(a, w11.astype(dt), mode="reflect")
+                assert_identical(got_v, sn.convolve(a, w11.astype(dt), mode="reflect"), f"dense11 {dt}")
+            else:
+                # Integer gaussian_laplace & gaussian_gradient_magnitude (native int output + output=float32).
+                for fn in ("gaussian_laplace", "gaussian_gradient_magnitude"):
+                    got_i = getattr(mn, fn)(a, 3.0, mode="reflect")
+                    rt_i = scimetal.last_route()
+                    assert rt_i.engine == "cpu" and rt_i.compute_dtype == "float64"
+                    assert_identical(got_i, getattr(sn, fn)(a, 3.0, mode="reflect"), f"{fn} {dt}")
+                    got_f = getattr(mn, fn)(a, 3.0, output=np.float32, mode="reflect")
+                    assert_identical(got_f, getattr(sn, fn)(a, 3.0, output=np.float32, mode="reflect"), f"{fn} {dt}->f32")
+                if dt in (np.uint8, np.uint16):
+                    got_c = mn.correlate(a, w5, mode="reflect")
+                    assert_identical(got_c, sn.correlate(a, w5, mode="reflect"), f"dense5 {dt}")
+
+    # 3-D volume strict GPU path (f32 DF + f64 FP64).
+    for dt in (np.float32, np.float64):
+        vol = rng.standard_normal((128, 128, 128)).astype(dt)
+        with scimetal.precision("strict"), scimetal.device("auto"):
+            got = mn.gaussian_filter(vol, 2.0, mode="reflect")
+            assert scimetal.last_route().engine == "cpu"
+            assert_identical(got, sn.gaussian_filter(vol, 2.0, mode="reflect"), f"3d {dt}")
+
+    # Special values (NaN, +/-Inf, -0.0, subnormal, overflow, ties) trigger safe exact recovery.
+    for dt in (np.float32, np.float64):
+        a = rng.standard_normal((1024, 1024)).astype(dt)
+        a[10, 10] = np.nan
+        a[20, 20] = np.inf
+        a[30, 30] = -np.inf
+        a[40, 40] = -0.0
+        a[50, 50] = np.finfo(dt).smallest_subnormal
+        a[60, 60] = 1e30 if dt == np.float32 else 1e200
+        a[70:80, 70:80] = 0.0
+        w_tie = np.full((5, 5), 0.125, dtype=dt)
+        with scimetal.precision("strict"), scimetal.device("auto"):
+            for got, ref in (
+                (mn.gaussian_filter(a, 3.0), sn.gaussian_filter(a, 3.0)),
+                (mn.correlate(a, w_tie), sn.correlate(a, w_tie)),
+            ):
+                nan_g, nan_r = np.isnan(got), np.isnan(ref)
+                assert np.array_equal(nan_g, nan_r)
+                assert np.where(nan_g, dt(0), got).tobytes() == np.where(nan_r, dt(0), ref).tobytes()
+
+    # Fast 2-D TG-tiled kernels (tile9 & tile17) across all 5 boundary modes.
+    f32 = rng.standard_normal((517, 523)).astype(np.float32)
+    with scimetal.precision("fast"), scimetal.device("gpu"):
+        for mode in ("reflect", "nearest", "mirror", "wrap", "constant"):
+            g9 = mn.uniform_filter(f32, size=9, mode=mode, cval=2.5)
+            r9 = sn.uniform_filter(f32, size=9, mode=mode, cval=2.5)
+            assert np.max(np.abs(g9 - r9)) < 1e-5, f"tile9 {mode}"
+            g17 = mn.gaussian_filter(f32, 2.0, mode=mode, cval=2.5)
+            r17 = sn.gaussian_filter(f32, 2.0, mode=mode, cval=2.5)
+            assert np.max(np.abs(g17 - r17)) < 1e-5, f"tile17 {mode}"
+
+
+
 
