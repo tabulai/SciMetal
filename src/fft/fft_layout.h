@@ -21,6 +21,9 @@ using namespace metal;
 #define SM_FFT_DEVICE coherent(system) device
 #define SM_FFT_NAME(name) "sm_fft_shared_" name
 #define sm_fft_pass sm_fft_shared_pass
+#define sm_fft_pass_0 sm_fft_shared_pass_0
+#define sm_fft_simd32 sm_fft_shared_simd32
+#define sm_fft_simd64 sm_fft_shared_simd64
 #define sm_fft_split sm_fft_shared_split
 #define sm_fft_exact sm_fft_shared_exact
 #else
@@ -78,7 +81,14 @@ static inline Column column_of(uint w, bool b_first) {
 static inline bool live(thread const Group& g, Column c, constant MSFFTPassParams& p) {
   return !has_limit || g.column + c.a < p.limit;
 }
-// Threadgroup memory: neighbouring threads take neighbouring elements.
-static inline uint place_of(uint slot, uint point, uint points) { return by_rows ? slot * points + point : point * W + slot; }
+// Threadgroup memory: neighbouring threads take neighbouring elements, with
+// 16-bank (float2) XOR swizzling to eliminate power-of-two bank conflicts
+// across all radix stages without extra threadgroup memory. Elements is always
+// a multiple of 16 (256, 1024, 2048, 4096), so flipping bits 0..3 is a
+// bijection on [0, Elements).
+static inline uint place_of(uint slot, uint point, uint points) {
+  const uint idx = by_rows ? slot * points + point : point * W + slot;
+  return idx ^ (((idx >> 4) ^ (idx >> 8)) & 15u);
+}
 
 #endif // SM_FFT_LAYOUT_H

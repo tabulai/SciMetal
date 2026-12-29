@@ -278,6 +278,7 @@ public:
         const Request& r = request_;
         real_ = r.transform != Transform::c2c;
         if (r.exact != (exact_ != nullptr)) return false;
+        if (r.direct && r.exact && (real_ || !r.packed)) return false;
         if (r.n < 1 || (r.last && r.n == 1) || r.outer.size() > 7) return false;
         if (real_ && (!r.last || r.n % 2 || r.n < 4)) return false;
         // The buffers hold real rows as n / 2 points. So does the transform,
@@ -547,45 +548,63 @@ private:
         return load_fixed_ns + points * (request_.wide ? wide_load_ns : load_ns) * penalty;
     }
     // How much slower than the memory's bandwidth a step is.
-    double memory_factor(const Step& step) const {
+    double memory_factor(const Step& step, bool direct_first = false) const {
         if (step.digit < 0) return 1.0;
         const Digit& d = digits_[static_cast<size_t>(step.digit)];
         const uint32_t size = static_cast<uint32_t>(d.extent);
-        const uint64_t in = d.stride[static_cast<size_t>(step.from)], out = d.stride[static_cast<size_t>(step.to)];
+        const uint64_t in = direct_first ? d.loaded : d.stride[static_cast<size_t>(step.from)];
+        const uint64_t out = d.stride[static_cast<size_t>(step.to)];
+        const uint64_t in_bytes = direct_first ? (request_.wide ? 8u : 4u) * (request_.packed ? 2u : 1u) : 8u;
         const uint64_t out_bytes = step.to == Slot::result ? result_bytes() : 8;
         if (in == 1 && out == 1) return 1.05;
         // Cache lines used in part.
         const uint32_t columns = columns_for(step);
-        const auto run = [&](uint64_t stride) {
-            const uint64_t bytes = 8 * std::min<uint64_t>(stride, columns);
+        const auto run = [&](uint64_t stride, uint64_t elem_bytes) {
+            const uint64_t bytes = elem_bytes * std::min<uint64_t>(stride, columns);
             return bytes >= 64 ? 1.0 : bytes >= 32 ? 1.6 : bytes >= 16 ? 3.0 : 6.0;
         };
         if (in == 1) {
             // Rows in, columns out: every threadgroup is somewhere else on
             // one of the two sides, so few of the pages are still known.
-            static constexpr double transposing[4][5] = {{1.2, 1.5, 1.8, 2.5, 3.1},   // up to 2^21 points a row
-                                                         {1.2, 3.0, 2.9, 3.7, 4.5},   // 2^22
-                                                         {1.2, 3.4, 5.6, 9.0, 11.0},  // 2^23
-                                                         {1.3, 4.2, 7.0, 12.0, 22.0}}; // more
-            const size_t length_class = points_ <= (1u << 21) ? 0 : points_ <= (1u << 22) ? 1 : points_ <= (1u << 23) ? 2 : 3;
+            // Short rows (<= 2^17) fit inside the GPU TLB so 2-pass splits
+            // (e.g. 256x256 for 65536) avoid an entire third DRAM round-trip.
+            static constexpr double transposing[6][5] = {{1.05, 1.10, 1.15, 1.20, 1.25},  // up to 2^17 (e.g. 65536 -> 256x256)
+                                                         {1.10, 1.25, 1.40, 1.65, 2.20},  // up to 2^20 (e.g. 10^6 -> 100x100x100, 2^20 -> 128x128x64)
+                                                         {1.15, 1.40, 1.70, 2.20, 2.80},  // up to 2^21 (e.g. rfft 2^22)
+                                                         {1.20, 2.20, 2.30, 1.85, 3.60},  // 2^22 (3-pass 128x256x128)
+                                                         {1.20, 3.40, 5.60, 9.00, 11.0},  // 2^23
+                                                         {1.30, 4.20, 7.00, 12.0, 22.0}}; // more
+            const size_t length_class = points_ <= (1u << 17) ? 0
+                                      : points_ <= (1u << 20) ? 1
+                                      : points_ <= (1u << 21) ? 2
+                                      : points_ <= (1u << 22) ? 3
+                                      : points_ <= (1u << 23) ? 4 : 5;
             const size_t size_class = size <= 16 ? 0 : size <= 32 ? 1 : size <= 64 ? 2 : size <= 128 ? 3 : 4;
             const uint64_t first = digits_[first_row_digit_].extent; // runs of the result
-            const double runs = first < 64 ? 1.7 : first > 128 && length_class > 1 ? 1.5 : first > 64 ? 1.15 : 1.0;
+            const double runs = length_class == 0 ? 1.0
+                              : first < 64 ? 1.7 : first > 128 && length_class > 3 ? 1.5 : first > 64 ? 1.15 : 1.0;
             return transposing[length_class][size_class] * runs;
         }
-        const double lines = std::max(run(in), out == 1 ? 1.0 : run(out));
-        if (size <= calm_streams) return lines * (step.from == step.to ? 1.0 : 1.1);
+        const double lines = std::max(run(in, in_bytes), out == 1 ? 1.0 : run(out, out_bytes));
+        // Unpadded mega-stride result writes with >= 32 streams contend on GPU TLB/DRAM banks;
+        // shorter zero-TG final digits (<= 16 streams) avoid that write amplification.
+        const double result_tlb =
+            (step.to == Slot::result && out * out_bytes >= (uint64_t{2} << 20) && size >= 32) ? 1.55 : 1.0;
+        if (size <= calm_streams) return lines * result_tlb * (!direct_first && step.from == step.to ? 1.0 : 1.1);
         Crowd crowd{};
-        add_streams(crowd, in * 8, size);
-        if (step.from != step.to || in != out) add_streams(crowd, out * out_bytes, size);
-        return lines * std::max(1.05, crowd_factor(crowd));
+        add_streams(crowd, in * in_bytes, size);
+        if (direct_first || step.from != step.to || in != out) add_streams(crowd, out * out_bytes, size);
+        // 256-point passes across large strides span 128-256 distinct pages even when padded.
+        const double wide_span = (size > 128 && in * in_bytes >= 4096) ? 1.15 : 1.0;
+        return lines * result_tlb * wide_span * std::max(1.05, crowd_factor(crowd));
     }
     // The same for exact passes, which come in powers of two only. They differ
     // most in what they do to cache lines (16 points) and to the pages.
-    double exact_factor(const Step& step) const {
+    double exact_factor(const Step& step, bool direct_first = false) const {
         const Digit& d = digits_[static_cast<size_t>(step.digit)];
         const uint32_t size = static_cast<uint32_t>(d.extent);
-        const uint64_t in = d.stride[static_cast<size_t>(step.from)], out = d.stride[static_cast<size_t>(step.to)];
+        const uint64_t in = direct_first ? d.loaded : d.stride[static_cast<size_t>(step.from)];
+        const uint64_t out = d.stride[static_cast<size_t>(step.to)];
         if (in == 1 && out == 1) return (size <= 256 ? 1.1 : size <= 1024 ? 1.3 : 1.6) * (real_ ? 2.1 : 1.0);
         const auto size_class = [&](uint32_t n) { return n <= 8 ? 0 : n <= 16 ? 1 : n <= 32 ? 2 : n <= 64 ? 3 : n <= 128 ? 4 : n <= 256 ? 5 : 6; };
         if (in == 1) {
@@ -610,7 +629,7 @@ private:
         if (size > calm_streams) {
             Crowd crowd{};
             add_streams(crowd, in * 8, size);
-            if (step.from != step.to || in != out) add_streams(crowd, out * 8, size);
+            if (direct_first || step.from != step.to || in != out) add_streams(crowd, out * 8, size);
             double sum = 0, pages = 0;
             for (const uint32_t n : crowd) {
                 sum += n * (n <= 4 ? 1.0 : n <= 8 ? 1.2 : n <= 16 ? 1.5 : n <= 32 ? 2.1 : n <= 64 ? 2.8 : n <= 128 ? 4.0 : 5.0);
@@ -621,11 +640,15 @@ private:
         if (step.to == Slot::result && rows_ * row_work_ > (1u << 23)) factor *= 1.35;
         return factor;
     }
-    double step_cost(const Step& step) const {
+    double step_cost(size_t index) const {
+        const Step& step = steps_[index];
+        const bool direct_first = request_.direct && index == 0;
         const double points = static_cast<double>(rows_ * row_work_);
-        if (exact_) return points * pass_ns * exact_factor(step);
-        const bool wide = step.to == Slot::result && request_.wide;
-        return points * (wide ? wide_pass_ns : pass_ns) * memory_factor(step);
+        if (exact_) return points * pass_ns * exact_factor(step, direct_first);
+        const bool wide_out = step.to == Slot::result && request_.wide;
+        const bool wide_in = direct_first && request_.wide;
+        const double base_ns = (wide_in && wide_out) ? wide_pass_ns * 1.45 : (wide_in || wide_out) ? wide_pass_ns : pass_ns;
+        return points * base_ns * memory_factor(step, direct_first);
     }
     // Bands of the current schedule: extent, and points per step of it in the caller's rows.
     uint64_t band_extent() const {
@@ -635,15 +658,29 @@ private:
 
     double cost(uint32_t bands) const {
         double hidden = 0, exposed = 0, hidden_steps = 0, exposed_steps = 0;
-        for (const Step& step : steps_) {
-            (step.hidden ? hidden : exposed) += step_cost(step);
+        for (size_t i = 0; i < steps_.size(); ++i) {
+            const Step& step = steps_[i];
+            (step.hidden ? hidden : exposed) += step_cost(i);
             (step.hidden ? hidden_steps : exposed_steps) += 1;
         }
         const double start = exact_ ? exact_dispatch_ns : dispatch_ns;
-        if (band_ == no_band) return load_cost(rows_ * in_row_) + hidden + exposed + start * (hidden_steps + exposed_steps);
+        if (band_ == no_band)
+            return (request_.direct ? 0.0 : load_cost(rows_ * in_row_)) + hidden + exposed + start * (hidden_steps + exposed_steps);
         const double load = load_cost(std::max<uint64_t>(1, band_extent() / bands * band_inner()));
-        const double band_work = exact_ ? 1.1 * hidden / bands + dispatch_ns * hidden_steps + exact_band_ns
-                                        : hidden / bands + dispatch_ns * (hidden_steps + 1);
+        // Multi-pass independent-row batches stay L2/SLC-resident when each band
+        // fits inside the 48 MiB SLC (<= 32 MiB staged bytes per band).
+        double slc_scale = 1.0;
+        if (band_ >= 0 && band_ < static_cast<int32_t>(first_row_digit_) &&
+            digits_[static_cast<size_t>(band_)].axis < 0 && hidden_steps >= 2) {
+            const uint64_t total_staged_bytes = rows_ * row_work_ * 8;
+            if (total_staged_bytes > (uint64_t{64} << 20)) {
+                const uint64_t band_bytes = total_staged_bytes / bands;
+                slc_scale = band_bytes <= (uint64_t{16} << 20) ? 0.65
+                          : band_bytes <= (uint64_t{32} << 20) ? 0.72 : 1.0;
+            }
+        }
+        const double band_work = exact_ ? 1.1 * hidden * slc_scale / bands + dispatch_ns * hidden_steps + exact_band_ns
+                                        : hidden * slc_scale / bands + dispatch_ns * (hidden_steps + 1);
         return std::max(load + band_work, load / bands + bands * band_work) + exposed + start * exposed_steps;
     }
 
@@ -670,7 +707,8 @@ private:
             const int32_t paired = pair_digit();
             if (exact_ && real_ && !long_real_ && (paired < 0 || digits_[static_cast<size_t>(paired)].extent % 2)) return;
             const int32_t count = static_cast<int32_t>(digits_.size());
-            for (int32_t band = no_band; band <= count; ++band) {
+            const int32_t band_limit = request_.direct ? no_band : count;
+            for (int32_t band = no_band; band <= band_limit; ++band) {
                 if (tuning_ && tuning_->band_digit >= no_band && band != tuning_->band_digit) continue;
                 if (long_real_ && band != no_band) continue; // columns of a real row are not neighbours of whole points
                 const bool row_digit = band >= static_cast<int32_t>(first_row_digit_) && band < count;
@@ -679,7 +717,11 @@ private:
                 if (row_digit && request_.transform == Transform::c2r) continue;
                 schedule(band);
                 if (band >= 0 && !steps_.front().hidden) continue; // nothing gained
-                for (uint32_t bands = band == no_band ? 1 : 2; bands <= (band == no_band ? 1u : 16u); bands *= 2) {
+                const uint32_t max_bands =
+                    band == no_band ? 1u
+                    : (band < static_cast<int32_t>(first_row_digit_) && digits_[static_cast<size_t>(band)].axis < 0 &&
+                       rows_ * row_work_ * 8 >= (uint64_t{256} << 20)) ? 32u : 16u;
+                for (uint32_t bands = band == no_band ? 1 : 2; bands <= max_bands; bands *= 2) {
                     if (tuning_ && tuning_->bands && band != no_band && bands != tuning_->bands) continue;
                     if (bands > band_extent() / (band >= 0 && band == paired ? 2 : 1)) break;
                     const double ns = cost(bands);
@@ -917,10 +959,12 @@ private:
         const bool first = own.position == 0, final = own.weight == 1;
         const bool real_rows = real_ && own.axis == last_axis(), pairs = real_rows && !long_real_;
         const bool forward = request_.transform == Transform::r2c;
+        const bool direct_first = request_.direct && index == 0;
         Pass pass;
         pass.exact = true;
         pass.source = step.from;
         pass.target = step.to;
+        pass.direct_in = direct_first;
         pass.last = step.to == Slot::result;
         if (final) pass.ends = static_cast<int32_t>(&axis - exact_->data());
 
@@ -944,7 +988,7 @@ private:
         p.after = wrap(own.weight);
         p.period = wrap(axis.length / start);
         p.length = static_cast<sm_i32>(axis.length);
-        p.in_step = wrap(own.stride[from]);
+        p.in_step = wrap(direct_first ? own.loaded : own.stride[from]);
         p.out_step = wrap(own.stride[to]);
         p.key_step = wrap(own.weight);
         if (final && axis.divides) pass.flags |= SM_FFT_PASS_DIVIDE;
@@ -974,7 +1018,7 @@ private:
             loop.extent = d.extent;
             loop.count = banded ? end - begin : d.extent;
             loop.granule = banded ? granule : d.extent;
-            loop.in = row_digit && keyed_in ? 0u : wrap(d.stride[from]);
+            loop.in = row_digit && keyed_in ? 0u : wrap(direct_first ? d.loaded : d.stride[from]);
             loop.out = row_digit && keyed_out ? 0u : wrap(d.stride[to]);
             if (d.axis >= 0 && d.axis == own.axis && d.weight < own.weight) loop.point = wrap(d.weight);
             if (row_digit && final) loop.mirror = wrap(d.stride[static_cast<size_t>(Slot::result)]);
@@ -1031,9 +1075,11 @@ private:
         const bool rows = request_.last && points_ > 1;
         const bool row_step = step.digit < 0 || step.digit >= static_cast<int32_t>(first_row_digit_);
         const bool single_row = rows && digits_.size() - first_row_digit_ == 1;
+        const bool direct_first = request_.direct && index == 0;
         Pass pass;
         pass.source = step.from;
         pass.target = step.to;
+        pass.direct_in = direct_first;
         pass.last = step.to == Slot::result;
         MSFFTPassParams& p = pass.params;
         p.split_z = 1;
@@ -1055,7 +1101,7 @@ private:
             loop.extent = d.extent;
             loop.count = banded ? end - begin : d.extent;
             loop.granule = banded ? granule : d.extent;
-            loop.in = wrap(d.stride[from]);
+            loop.in = wrap(direct_first ? d.loaded : d.stride[from]);
             loop.out = wrap(d.stride[to]);
             if (step.digit >= 0) {
                 const Digit& own = digits_[static_cast<size_t>(step.digit)];
@@ -1090,16 +1136,20 @@ private:
             return dispatch(out, pass, std::move(loops), 0, 0);
         }
         const Digit& d = digits_[static_cast<size_t>(step.digit)];
-        p.in_step = wrap(d.stride[from]);
+        const uint64_t in_stride = direct_first ? d.loaded : d.stride[from];
+        p.in_step = wrap(in_stride);
         p.out_step = wrap(d.stride[to]);
         p.period = wrap(d.weight * d.extent);
         if (d.weight > 1 && d.axis >= 0) pass.flags |= SM_FFT_PASS_TWIDDLE;
         if (p.in_step == 1) pass.flags |= SM_FFT_PASS_ROWS;
         if (index_of_merge() == static_cast<int64_t>(index)) {
-            pass.in_kind = SM_FFT_IN_HERMITIAN;
+            pass.in_kind = direct_first && request_.wide ? SM_FFT_IN_HERMITIAN_C128 : SM_FFT_IN_HERMITIAN;
             p.key_step = wrap(d.weight);
             // Element H of a row: the start of the slab after the last.
-            p.mirror.base += wrap((d.extent - 1) * d.stride[from] + d.weight);
+            p.mirror.base += wrap((d.extent - 1) * in_stride + d.weight);
+        } else if (direct_first) {
+            if (request_.wide) pass.in_kind = request_.packed ? SM_FFT_IN_C128 : SM_FFT_IN_F64;
+            else if (!request_.packed) pass.in_kind = SM_FFT_IN_F32;
         }
         if (transform == Transform::r2c && row_step && single_row) pass.flags |= SM_FFT_PASS_HALF;
         return dispatch(out, pass, std::move(loops), static_cast<uint32_t>(d.extent), columns_for(step));
@@ -1115,7 +1165,12 @@ private:
 
     std::shared_ptr<const Plan> emit() {
         auto plan = std::make_shared<Plan>();
-        plan->staging_points = staging_points_;
+        const bool uses_staging =
+            !request_.direct ||
+            std::any_of(steps_.begin(), steps_.end(), [](const Step& s) { return s.to == Slot::staging; }) ||
+            std::any_of(steps_.begin() + 1, steps_.end(), [](const Step& s) { return s.from == Slot::staging; });
+        plan->uses_staging = uses_staging;
+        plan->staging_points = uses_staging ? staging_points_ : 0;
         const bool scratch = std::any_of(steps_.begin(), steps_.end(), [](const Step& s) { return s.to == Slot::scratch; });
         plan->scratch_points = scratch ? scratch_points_ : 0;
         plan->result_points = result_points_;
@@ -1125,7 +1180,8 @@ private:
             plan->axes = *exact_;
             plan->description = "exact ";
         }
-        if (staging_points_ >= max_points || scratch_points_ >= max_points || result_points_ >= max_points) return nullptr;
+        if ((uses_staging && staging_points_ >= max_points) || scratch_points_ >= max_points || result_points_ >= max_points)
+            return nullptr;
 
         // Where the points go.
         Load& load = plan->load;

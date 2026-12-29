@@ -310,7 +310,8 @@ def threaded(reference, kind, x, arguments, why, workers, plan, *, is_nd):
         for axis, length in zip(axes, lengths):
             shape[axis] = length
         threads = _exact.workers(x, kind, shape, axes, limit)
-        if 4 * threads < 3 * limit and not overwrite_x and _exact.by_passes_applies(x, kind, shape, axes):
+        if not overwrite_x and _exact.by_passes_applies(x, kind, shape, axes) and (
+                4 * threads < 3 * limit or _exact.wants_transpose(x, kind, shape, axes)):
             return "SciPy pass by pass", lambda: _exact.by_passes(x, kind, shape, axes, code, limit)
     if threads < 2:
         return None

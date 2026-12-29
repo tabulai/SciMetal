@@ -25,7 +25,8 @@ import numpy as np
 import scipy
 import scipy.fft
 
-from .. import _native
+from .. import _config, _native
+from . import _native_fft
 from ._native_fft import C2R, FORWARD, R2C
 
 try:
@@ -127,6 +128,38 @@ def by_passes_applies(x, kind, shape, axes):
     return tuple(shape) == x.shape
 
 
+def _should_transpose(shape, axis):
+    """Whether GPU uint4 transpose + contiguous axis=-1 beats strided DTLB thrashing."""
+    if axis == len(shape) - 1:
+        return False
+    if _config.get_device() == "cpu" or not _native.has_metal():
+        return False
+    batch = math.prod(shape[:axis])
+    rows = shape[axis]
+    cols = math.prod(shape[axis + 1:])
+    # Require batch == 1 or even cols so duccfft's 2-row SIMD pairing is bit-identical.
+    if batch > 65535 or (batch > 1 and cols % 2 != 0):
+        return False
+    return rows >= 1024 and cols >= 512 and batch * rows * cols >= (1 << 20)
+
+
+def wants_transpose(x, kind, shape, axes):
+    """Whether any pass in ``by_passes`` benefits from bit-exact GPU transpose."""
+    if _config.get_device() == "cpu" or not _native.has_metal():
+        return False
+    if kind in (R2C, C2R):
+        half = list(shape)
+        half[axes[-1]] = half[axes[-1]] // 2 + 1
+        return any(_should_transpose(half, axis) for axis in axes[:-1])
+    return any(_should_transpose(shape, axis) for axis in axes)
+
+
+def _alloc(shape, dtype, use_pool):
+    if use_pool and math.prod(shape) >= (1 << 18):
+        return _native_fft.exact_alloc(shape, dtype)
+    return np.empty(shape, dtype)
+
+
 def by_passes(x, kind, shape, axes, norm, limit):
     """SciPy's n-D transform, pass by pass. ``norm`` is SciPy's code (0 none, 1 ortho, 2 full)."""
     x = np.asarray(x)
@@ -136,22 +169,36 @@ def by_passes(x, kind, shape, axes, norm, limit):
     scale = {0: None, 1: 1.0 / math.sqrt(size), 2: 1.0 / size}[norm]
     last, half = axes[-1], list(shape)
     half[last] = half[last] // 2 + 1
+    use_pool = _config.get_device() != "cpu" and _native.has_metal()
 
     def complex_pass(source, target, axis):
+        if _should_transpose(source.shape, axis):
+            batch = math.prod(source.shape[:axis])
+            rows = source.shape[axis]
+            cols = math.prod(source.shape[axis + 1:])
+            tshape = (cols, rows) if batch == 1 else (batch, cols, rows)
+            tmp = _alloc(tshape, np.complex128, True)
+            if _native_fft.exact_transpose_c128(source, tmp, batch, rows, cols):
+                t_axis = len(tshape) - 1
+                _pass(lambda a, b, count: _core.c2c(a, (t_axis,), forward, 0, b, count), tmp, tmp, t_axis, limit)
+                if _native_fft.exact_transpose_c128(tmp, target, batch, cols, rows):
+                    return
+                target[...] = np.swapaxes(tmp.reshape(batch, cols, rows), 1, 2).reshape(target.shape)
+                return
         _pass(lambda a, b, count: _core.c2c(a, (axis,), forward, 0, b, count), source, target, axis, limit)
 
     if kind == R2C:
-        result = np.empty(half, np.complex128)
+        result = _alloc(half, np.complex128, use_pool)
         _pass(lambda a, b, count: _core.r2c(a, (last,), forward, 0, b, count), x, result, last, limit)
         _scale(result, scale)
         for axis in axes[:-1]:
             complex_pass(result, result, axis)
     elif kind == C2R:
-        spectrum, work = x, np.empty(half, np.complex128) if len(axes) > 1 else None
+        spectrum, work = x, _alloc(half, np.complex128, use_pool) if len(axes) > 1 else None
         for axis in axes[:-1]:
             complex_pass(spectrum, work, axis)
             spectrum = work
-        result = np.empty(shape, np.float64)
+        result = _alloc(shape, np.float64, use_pool)
         _pass(lambda a, b, count: _core.c2r(a, (last,), shape[last], forward, 0, b, count), spectrum, result, last, limit)
         _scale(result, scale)
     else:
@@ -160,7 +207,7 @@ def by_passes(x, kind, shape, axes, norm, limit):
         if contiguous in order:
             at = order.index(contiguous)
             order[0], order[at] = order[at], order[0]
-        result = np.empty(shape, np.complex128)
+        result = _alloc(shape, np.complex128, use_pool)
         for position, axis in enumerate(order):
             complex_pass(result if position else x, result, axis)
             if position == 0:
@@ -183,7 +230,9 @@ def _pass(run, source, target, axis, limit):
 
 def _scale(values, factor):
     if factor is not None:
-        values = values.view(np.float64)
+        view = values.view(np.float64)
+        if view.flags.c_contiguous and view.size >= 65536 and _native_fft.exact_scale_f64(view, factor):
+            return
         # SciPy normalizes inside its FFT kernel, outside NumPy's errstate.
         with np.errstate(all="ignore"):
-            np.multiply(values, factor, out=values)
+            np.multiply(view, factor, out=view)
