@@ -16,6 +16,9 @@
 #endif
 
 #include <algorithm>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <chrono>
 #include <cmath>
 #include <iterator>
@@ -1098,4 +1101,81 @@ uint64_t sm_fft_auto_min_points(void) {
         }
     }();
     return points;
+}
+
+extern "C" {
+sm_status sm_fft_exact_alloc(sm_context* context, uint32_t dtype, uint32_t ndim, const uint64_t* shape,
+                             sm_array_result* out);
+sm_status sm_fft_exact_transpose_c128(sm_context* context, const void* src, void* dst, uint64_t batch,
+                                      uint64_t rows, uint64_t cols);
+sm_status sm_fft_exact_scale_f64(void* data, uint64_t count, double factor);
+}
+
+sm_status sm_fft_exact_alloc(sm_context* context, uint32_t dtype, uint32_t ndim, const uint64_t* shape,
+                             sm_array_result* out) {
+    return sm::detail::api(context, [&] {
+        if (!out) throw Error(SM_EINVAL, "null output");
+        const array::Shape checked = fft::checked_shape(dtype, ndim, shape);
+        const uint64_t bytes = checked.elements * array::dtype_size(dtype);
+        sm::detail::BufferPtr buf = array::allocate(context, bytes);
+        array::publish(out, std::move(buf), dtype, checked);
+    });
+}
+
+sm_status sm_fft_exact_transpose_c128(sm_context* context, const void* src, void* dst, uint64_t batch,
+                                      uint64_t rows, uint64_t cols) {
+#if defined(SM_ENABLE_METAL)
+    return sm::detail::api(context, [&] {
+        if (!src || !dst || src == dst) throw Error(SM_EINVAL, "invalid transpose pointers");
+        if (!batch || !rows || !cols) return;
+        if (sm::detail::storage_kind(context) != SM_BUFFER_METAL)
+            throw Error(SM_ENOTSUP, "GPU transpose requires Metal storage");
+        uint64_t elems = 0, bytes = 0;
+        if (sm_checked_mul(batch, rows, &elems) != SM_OK || sm_checked_mul(elems, cols, &elems) != SM_OK ||
+            sm_checked_mul(elems, 16u, &bytes) != SM_OK)
+            throw Error(SM_EOVERFLOW, "transpose byte size overflows");
+        sm::detail::BufferPtr dst_buf = sm::detail::find_owned(context, dst, bytes);
+        if (!dst_buf) throw Error(SM_ENOTSUP, "transpose destination is not an owned Metal buffer");
+        sm::detail::BufferPtr src_buf = sm::detail::find_owned(context, src, bytes);
+        if (!src_buf) {
+            src_buf = sm::detail::allocate_scratch(context, bytes, sm::detail::Fill::scratch);
+            uint8_t* staged = sm::detail::mutable_data(src_buf.get());
+            const auto* raw = static_cast<const uint8_t*>(src);
+            constexpr uint64_t chunk = uint64_t{256} << 10;
+            sm::detail::parallel::parallel_for(bytes, chunk, [&](unsigned, uint64_t begin, uint64_t end) {
+                std::memcpy(staged + begin, raw + begin, static_cast<size_t>(end - begin));
+            });
+        }
+        fft::stream::transpose_c128(context, src_buf.get(), dst_buf.get(), batch, rows, cols);
+    });
+#else
+    (void)context;
+    (void)src;
+    (void)dst;
+    (void)batch;
+    (void)rows;
+    (void)cols;
+    return SM_ENOTSUP;
+#endif
+}
+
+sm_status sm_fft_exact_scale_f64(void* data, uint64_t count, double factor) {
+    if (!count) return SM_OK;
+    if (!data) return SM_EINVAL;
+    auto* p = static_cast<double*>(data);
+    constexpr uint64_t chunk = 32768; // 256 KiB per task
+    sm::detail::parallel::parallel_for(count, chunk, [&](unsigned, uint64_t begin, uint64_t end) {
+        uint64_t i = begin;
+#if defined(__aarch64__)
+        const float64x2_t vf = vdupq_n_f64(factor);
+        for (; i + 8 <= end; i += 8) {
+            vst1q_f64(p + i + 0, vmulq_f64(vld1q_f64(p + i + 0), vf));
+            vst1q_f64(p + i + 2, vmulq_f64(vld1q_f64(p + i + 2), vf));
+            vst1q_f64(p + i + 4, vmulq_f64(vld1q_f64(p + i + 4), vf));
+            vst1q_f64(p + i + 6, vmulq_f64(vld1q_f64(p + i + 6), vf));
+        }
+#endif
+        for (; i < end; ++i) p[i] *= factor;
+    });
+    return SM_OK;
 }

@@ -104,6 +104,10 @@ struct MSFFTPassParams {
 #define SM_FFT_IN_SPECTRUM 3u    // ... half the spectrum of one
 #define SM_FFT_IN_REAL_PAIR 4u   // ... two rows of float samples
 #define SM_FFT_IN_SPECTRUM_PAIR 5u // ... half the spectra of two rows
+#define SM_FFT_IN_C128 6u        // direct wide input: double2 bit patterns -> float2 + peak tracking
+#define SM_FFT_IN_F64 7u         // direct wide input: double real samples -> float2(x, 0) + peak tracking
+#define SM_FFT_IN_F32 8u         // direct input: float real samples -> float2(x, 0)
+#define SM_FFT_IN_HERMITIAN_C128 9u // direct wide input: double2 Hermitian spectrum -> packed float2 + peak tracking
 
 #define SM_FFT_OUT_C64 0u        // float2
 #define SM_FFT_OUT_C128 1u       // double2 bit patterns
@@ -137,8 +141,15 @@ struct MSFFTPassParams {
 #define SM_FFT_SPLIT_THREADS 256u
 #define SM_FFT_SPLIT_GROUP 1024u
 
+struct MSFFTTransposeParams {
+    sm_u32 rows;
+    sm_u32 cols;
+    sm_u32 reserved0;
+    sm_u32 reserved1;
+};
+
 #ifndef __METAL_VERSION__
-static_assert(sizeof(MSFFTForm) == 28 && sizeof(MSFFTPassParams) == 208,
+static_assert(sizeof(MSFFTForm) == 28 && sizeof(MSFFTPassParams) == 208 && sizeof(MSFFTTransposeParams) == 16,
               "kernel parameter layouts changed: update fft_pass.h and kernels together");
 #endif
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import threading
 
 import numpy as np
@@ -53,6 +54,17 @@ def library() -> ctypes.CDLL:
                     ctypes.POINTER(PlanInfo)]
                 lib.sm_fft_auto_min_points.argtypes = []
                 lib.sm_fft_auto_min_points.restype = ctypes.c_uint64
+                if hasattr(lib, "sm_fft_exact_alloc"):
+                    lib.sm_fft_exact_alloc.argtypes = [
+                        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(_native.ArrayResult)]
+                if hasattr(lib, "sm_fft_exact_transpose_c128"):
+                    lib.sm_fft_exact_transpose_c128.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64]
+                if hasattr(lib, "sm_fft_exact_scale_f64"):
+                    lib.sm_fft_exact_scale_f64.argtypes = [
+                        ctypes.c_void_p, ctypes.c_uint64, ctypes.c_double]
                 _lib = lib
     return _lib
 
@@ -65,13 +77,18 @@ def auto_min_points() -> int:
     return _auto_min_points
 
 
-def options(kind: int, norm: int, axes, n: int = 0, host_threads: int = 1, asked_threads: int = 0) -> Options:
-    threads = max(1, min(int(host_threads), (1 << 32) - 1))
+@functools.lru_cache(maxsize=256)
+def _cached_options(kind: int, norm: int, axes: tuple[int, ...], n: int, threads: int, asked_threads: int) -> Options:
     result = Options(struct_size=ctypes.sizeof(Options), abi_version=SM_FFT_ABI_VERSION, kind=kind,
                      norm=norm, axis_count=len(axes), host_threads=threads, n=n, asked_threads=asked_threads)
     for index, axis in enumerate(axes):
         result.axes[index] = axis
     return result
+
+
+def options(kind: int, norm: int, axes, n: int = 0, host_threads: int = 1, asked_threads: int = 0) -> Options:
+    threads = max(1, min(int(host_threads), (1 << 32) - 1))
+    return _cached_options(int(kind), int(norm), tuple(int(a) for a in axes), int(n), threads, int(asked_threads))
 
 
 def transform(x: np.ndarray, fft_options: Options, function: str) -> np.ndarray:
@@ -103,3 +120,46 @@ def plan(dtype, shape, fft_options: Options, prepare: bool = False) -> PlanInfo:
     _native.check(lib.sm_fft_plan(_native.context(), code, len(shape), extents, ctypes.byref(fft_options),
                                   ctypes.byref(route), int(prepare), ctypes.byref(info)))
     return info
+
+
+def exact_alloc(shape, dtype) -> np.ndarray:
+    """Allocate a pooled native buffer (Metal-backed when available) as a writeable NumPy array."""
+    try:
+        lib = library()
+        code = _native.native_dtype(dtype)
+        if code is None or not hasattr(lib, "sm_fft_exact_alloc") or not 1 <= len(shape) <= _native.SM_MAX_NDIM:
+            return np.empty(shape, dtype)
+        extents = (ctypes.c_uint64 * len(shape))(*shape)
+        result = _native.ArrayResult()
+        status = lib.sm_fft_exact_alloc(_native.context(), code, len(shape), extents, ctypes.byref(result))
+        if status != _native.SM_OK:
+            return np.empty(shape, dtype)
+        return _native.to_numpy(result)
+    except Exception:
+        return np.empty(shape, dtype)
+
+
+def exact_transpose_c128(src: np.ndarray, dst: np.ndarray, batch: int, rows: int, cols: int) -> bool:
+    """Bit-exact GPU uint4 tiled transpose of (batch, rows, cols) complex128 into Metal-owned dst."""
+    try:
+        lib = library()
+        if not hasattr(lib, "sm_fft_exact_transpose_c128"):
+            return False
+        src_ptr = src.__array_interface__["data"][0]
+        dst_ptr = dst.__array_interface__["data"][0]
+        status = lib.sm_fft_exact_transpose_c128(_native.context(), src_ptr, dst_ptr, batch, rows, cols)
+        return status == _native.SM_OK
+    except Exception:
+        return False
+
+
+def exact_scale_f64(values: np.ndarray, factor: float) -> bool:
+    """IEEE-754 bit-exact multi-core NEON scaling of a C-contiguous float64 buffer in place."""
+    try:
+        lib = library()
+        if not hasattr(lib, "sm_fft_exact_scale_f64"):
+            return False
+        ptr = values.__array_interface__["data"][0]
+        return lib.sm_fft_exact_scale_f64(ptr, values.size, float(factor)) == _native.SM_OK
+    except Exception:
+        return False

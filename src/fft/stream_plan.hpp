@@ -52,6 +52,7 @@ struct Request {
     bool last = false;             // the last axis is transformed ...
     uint64_t n = 0;                // ... to this length (the real side's); otherwise its extent
     bool exact = false;            // to the last bit as the older engine
+    bool direct = false;           // Pass 0 reads directly from caller's unpadded input buffer (no bands)
     bool operator==(const Request&) const = default;
 };
 
@@ -83,6 +84,7 @@ struct Pass {
     Slot source = Slot::staging, target = Slot::staging;
     uint32_t groups[3] = {1, 1, 1};
     MSFFTPassParams params{};
+    bool direct_in = false;        // reads directly from caller's input buffer instead of `source`
     bool last = false;             // stores the result: takes the call's scale
     int32_t ends = -1;             // exact plans: the axis (in Plan::axes) that this pass completes
 };
@@ -112,6 +114,7 @@ struct Plan {
     std::vector<Band> bands;
     std::vector<Pass> rest;        // after all bands
     uint64_t staging_points = 0, scratch_points = 0, result_points = 0; // float2 or double2
+    bool uses_staging = true;
     uint32_t passes = 0;           // over the data, a banded pass counting once
     Exact axes;                    // of an exact plan
     std::string description;
