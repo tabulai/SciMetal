@@ -303,15 +303,29 @@ static inline void fconv_store(thread const float2* x, device float* dst, int i,
     if (inside && !reversed && !complex_data) {
         if (widen_out) {
             device uint2* at = (device uint2*)dst + i;
-            SM_UNROLL for (int q = 0; q < 16; ++q) {
-                if (n + q * int(legs) >= lead) at[q * leg] = fconv_widen_u2(x[q].x);
-                if (n + q * int(legs) + int(points) >= lead) at[q * leg + m] = fconv_widen_u2(x[q].y);
+            if (lead <= int(points)) {
+                SM_UNROLL for (int q = 0; q < 16; ++q) {
+                    if (n + q * int(legs) >= lead) at[q * leg] = fconv_widen_u2(x[q].x);
+                    at[q * leg + m] = fconv_widen_u2(x[q].y);
+                }
+            } else {
+                SM_UNROLL for (int q = 0; q < 16; ++q) {
+                    if (n + q * int(legs) >= lead) at[q * leg] = fconv_widen_u2(x[q].x);
+                    if (n + q * int(legs) + int(points) >= lead) at[q * leg + m] = fconv_widen_u2(x[q].y);
+                }
             }
         } else {
             device float* at = dst + i;
-            SM_UNROLL for (int q = 0; q < 16; ++q) {
-                if (n + q * int(legs) >= lead) at[q * leg] = x[q].x;
-                if (n + q * int(legs) + int(points) >= lead) at[q * leg + m] = x[q].y;
+            if (lead <= int(points)) {
+                SM_UNROLL for (int q = 0; q < 16; ++q) {
+                    if (n + q * int(legs) >= lead) at[q * leg] = x[q].x;
+                    at[q * leg + m] = x[q].y;
+                }
+            } else {
+                SM_UNROLL for (int q = 0; q < 16; ++q) {
+                    if (n + q * int(legs) >= lead) at[q * leg] = x[q].x;
+                    if (n + q * int(legs) + int(points) >= lead) at[q * leg + m] = x[q].y;
+                }
             }
         }
         return;
@@ -350,7 +364,7 @@ SM_FCONV_KERNEL void sm_fconv_line_spectrum(constant SMFusedLineParams& p [[buff
 }
 
 SM_FCONV_KERNEL void sm_fconv_line(constant SMFusedLineParams& p [[buffer(0)]], device const float* src [[buffer(1)]],
-                                   device const float2* spectrum [[buffer(2)]], device float* dst [[buffer(3)]],
+                                   constant float2* spectrum [[buffer(2)]], device float* dst [[buffer(3)]],
                                    constant float2* tables [[buffer(4)]], uint g [[threadgroup_position_in_grid]],
                                    uint t [[thread_index_in_threadgroup]]) {
     threadgroup float group[SM_FCONV_POINTS];
@@ -362,8 +376,24 @@ SM_FCONV_KERNEL void sm_fconv_line(constant SMFusedLineParams& p [[buffer(0)]], 
     fconv_shift(x, p.edge_in);
     fconv_forward(x, group, t, outer, inner, !complex_data);
     SM_GROUP_BARRIER;
-    device const float2* bins = spectrum + thread_bin(t);
-    SM_UNROLL for (uint s = 0; s < 16; ++s) x[s] = fconv_mul(x[s], bins[bin_of(s)]);
+    constant float2* bins = spectrum + thread_bin(t);
+    if (log_w == 1u) {
+        SM_UNROLL for (uint k = 0; k < 8; ++k) {
+            const float2 b = bins[k];
+            x[2 * k] = fconv_mul(x[2 * k], b);
+            x[2 * k + 1] = fconv_mul(x[2 * k + 1], b);
+        }
+    } else if (log_w == 2u) {
+        SM_UNROLL for (uint k = 0; k < 4; ++k) {
+            const float2 b = bins[k];
+            x[4 * k] = fconv_mul(x[4 * k], b);
+            x[4 * k + 1] = fconv_mul(x[4 * k + 1], b);
+            x[4 * k + 2] = fconv_mul(x[4 * k + 2], b);
+            x[4 * k + 3] = fconv_mul(x[4 * k + 3], b);
+        }
+    } else {
+        SM_UNROLL for (uint s = 0; s < 16; ++s) x[s] = fconv_mul(x[s], bins[bin_of(s)]);
+    }
     fconv_inverse(x, group, t, outer, inner, !complex_data);
     SM_UNROLL for (uint q = 0; q < 16; ++q) x[q] = fconv_mul_conj(x[q], fconv_pair(p.edge_out, q));
     fconv_store(x, dst, start - p.lead, int(legs), int(points), n, p.lead, p.out_count, p.reverse != 0);
@@ -414,19 +444,46 @@ SM_FCONV_KERNEL void sm_fconv_rows(constant SMFusedRowsParams& p [[buffer(0)]], 
                                         : (odd ? SM_FCONV_TABLE_REAL_ODD : SM_FCONV_TABLE_REAL_EVEN);
         fconv_forward(x, group, t, tables + table, tables + SM_FCONV_TABLE_INNER, true);
     } else {
-        fconv_load(x, line, p.first + int(g.x) * p.step + int(t >> log_w), int(legs), int(points), count, reversed);
+        const int blk_in = p.first + int(g.x) * p.step;
+        if (!inside && !reversed && !complex_data && !short_in && live && blk_in >= 0 && blk_in + 2 * int(points) <= count) {
+            device const float* at = line + blk_in + int(t >> log_w);
+            SM_UNROLL for (int q = 0; q < 16; ++q) x[q] = float2(at[q * int(legs)], at[q * int(legs) + int(points)]);
+        } else {
+            fconv_load(x, line, blk_in + int(t >> log_w), int(legs), int(points), count, reversed);
+        }
         fconv_shift(x, p.edge);
         fconv_forward(x, group, t, tables + SM_FCONV_SAMPLE_TABLE, tables + SM_FCONV_TABLE_INNER, !complex_data);
     }
     const uint r = row0 + thread_lane(t);
     device float2* out = dst + tile_at(r, g.x * points + thread_bin(t), p.tile_stride);
-    SM_UNROLL for (uint s = 0; s < 16; ++s)
-        if (r + lane_of(s) < uint(p.rows)) out[tile_at(lane_of(s), bin_of(s), p.tile_stride)] = x[s];
+    if (log_w <= 3u && tile_rows >= log_w && tile_cols >= 1u && r + (1u << log_w) <= uint(p.rows)) {
+        const uint lanes_w = 1u << log_w;
+        const uint pairs = 8u >> log_w;
+        SM_UNROLL for (uint lane = 0; lane < lanes_w; ++lane) {
+            SM_UNROLL for (uint k = 0; k < pairs; ++k) {
+                const uint b2 = 2u * k;
+                const uint s0 = (b2 << log_w) | lane;
+                const uint off = ((b2 >> tile_cols) << (tile_rows + tile_cols)) + (lane << tile_cols) +
+                                 (b2 & ((1u << tile_cols) - 1u));
+                *(device float4*)(out + off) = float4(x[s0], x[s0 + lanes_w]);
+            }
+        }
+    } else {
+        SM_UNROLL for (uint s = 0; s < 16; ++s)
+            if (r + lane_of(s) < uint(p.rows)) out[tile_at(lane_of(s), bin_of(s), p.tile_stride)] = x[s];
+    }
 }
 
 // The product's value in row r of the result and a column of its spectrum.
 static inline float2 fconv_unfold(constant SMFusedRowsParams& p, device const float2* src, uint r, uint column) {
-    const uint full = r + uint(p.first_row), at = tile_at(full & (SM_FCONV_POINTS - 1u), column, p.tile_stride);
+    const uint full = r + uint(p.first_row), rb = full & (SM_FCONV_POINTS - 1u);
+    if (fold == 2u && tile_cols == 0u) {
+        const uint base = (rb >> tile_rows) * (2u * p.tile_stride) + (column << (tile_rows + 1u)) +
+                          (rb & ((1u << tile_rows) - 1u));
+        const float2 a = src[base], b = src[base + (1u << tile_rows)];
+        return full >= SM_FCONV_POINTS ? (a - b) : (a + b);
+    }
+    const uint at = tile_at(rb, column, p.tile_stride);
     const uint turns = (full / SM_FCONV_POINTS) * (4u / fold);
     float2 sum = src[at];
     SM_UNROLL for (uint u = 1; u < fold; ++u) sum += fconv_quarter_turns<true>(src[u * p.fold_offset + at], (u * turns) & 3u);
@@ -448,16 +505,33 @@ SM_FCONV_KERNEL void sm_fconv_rows_inverse(constant SMFusedRowsParams& p [[buffe
     if (fold == 2u && log_w == 0u && tile_cols == 0u && p.first_row == 0) {
         if (r >= uint(p.rows)) return;
         const bool sub = r >= SM_FCONV_POINTS;
-        const uint base_at = tile_at(r & (SM_FCONV_POINTS - 1u), column, p.tile_stride);
+        const uint rb = r & (SM_FCONV_POINTS - 1u);
+        const uint base_at = (rb >> tile_rows) * (2u * p.tile_stride) + (column << (tile_rows + 1u)) +
+                             (rb & ((1u << tile_rows) - 1u));
         device const float2* src0 = src + base_at;
-        device const float2* src1 = src0 + p.fold_offset;
+        device const float2* src1 = src0 + (1u << tile_rows);
         SM_UNROLL for (uint s = 0; s < 16; ++s) {
-            const float2 a = src0[s << tile_rows], b = src1[s << tile_rows];
+            const float2 a = src0[s << (tile_rows + 1u)], b = src1[s << (tile_rows + 1u)];
             x[s] = sub ? (a - b) : (a + b);
         }
     } else if (fold > 1) {
         SM_UNROLL for (uint s = 0; s < 16; ++s)
             x[s] = r + lane_of(s) < uint(p.rows) ? fconv_unfold(p, src, r + lane_of(s), column + bin_of(s)) : float2(0.0f);
+    } else if (log_w <= 3u && tile_rows >= log_w && tile_cols >= 1u && r + (1u << log_w) <= uint(p.rows)) {
+        device const float2* in = src + tile_at(r, column, p.tile_stride);
+        const uint lanes_w = 1u << log_w;
+        const uint pairs = 8u >> log_w;
+        SM_UNROLL for (uint lane = 0; lane < lanes_w; ++lane) {
+            SM_UNROLL for (uint k = 0; k < pairs; ++k) {
+                const uint b2 = 2u * k;
+                const uint s0 = (b2 << log_w) | lane;
+                const uint off = ((b2 >> tile_cols) << (tile_rows + tile_cols)) + (lane << tile_cols) +
+                                 (b2 & ((1u << tile_cols) - 1u));
+                const float4 v = *(device const float4*)(in + off);
+                x[s0] = v.xy;
+                x[s0 + lanes_w] = v.zw;
+            }
+        }
     } else {
         device const float2* in = src + tile_at(r, column, p.tile_stride);
         SM_UNROLL for (uint s = 0; s < 16; ++s)
@@ -486,6 +560,25 @@ SM_FCONV_KERNEL void sm_fconv_rows_inverse(constant SMFusedRowsParams& p [[buffe
         }
         return;
     }
+    const int blk_out = p.first + int(g.x) * p.step;
+    if (!complex_data && p.reverse == 0u && p.lead <= int(points) &&
+        blk_out + p.lead >= 0 && blk_out + 2 * int(points) <= p.cols) {
+        const int i = blk_out + n;
+        if (widen_out) {
+            device uint2* at = (device uint2*)(dst + base * words) + i;
+            SM_UNROLL for (int q = 0; q < 16; ++q) {
+                if (n + q * int(legs) >= p.lead) at[q * int(legs)] = fconv_widen_u2(x[q].x);
+                at[q * int(legs) + int(points)] = fconv_widen_u2(x[q].y);
+            }
+        } else {
+            device float* at = dst + base * words + i;
+            SM_UNROLL for (int q = 0; q < 16; ++q) {
+                if (n + q * int(legs) >= p.lead) at[q * int(legs)] = x[q].x;
+                at[q * int(legs) + int(points)] = x[q].y;
+            }
+        }
+        return;
+    }
     if (!complex_data && p.reverse == 0u && p.lead == 0 && g.x == 0u &&
         p.first <= 0 && p.first + int(legs) >= 0 && p.first + int(points) <= p.cols && p.cols <= int(points)) {
         const int i = p.first + n;
@@ -504,6 +597,85 @@ SM_FCONV_KERNEL void sm_fconv_rows_inverse(constant SMFusedRowsParams& p [[buffe
     }
     fconv_store(x, dst + base * words, p.first + int(g.x) * p.step + n, int(legs), int(points), n, p.lead, p.cols,
                 p.reverse != 0);
+}
+
+// Paired fold==2 inverse rows: loads src0 & src1 ONCE per (r, r+4096) pair,
+// halving strided product_ global reads and threadgroup count.
+SM_FCONV_KERNEL void sm_fconv_rows_inverse_fold2_pair(constant SMFusedRowsParams& p [[buffer(0)]],
+                                                      device const float2* src [[buffer(1)]],
+                                                      device float* dst [[buffer(2)]],
+                                                      constant float2* tables [[buffer(3)]],
+                                                      uint g [[threadgroup_position_in_grid]],
+                                                      uint t [[thread_index_in_threadgroup]]) {
+    threadgroup float group[SM_FCONV_POINTS];
+    const uint r = g + p.first_group;
+    if (r >= uint(p.rows)) return;
+    const uint column = thread_bin(t);
+    const uint base_at = (r >> tile_rows) * (2u * p.tile_stride) + (column << (tile_rows + 1u)) +
+                         (r & ((1u << tile_rows) - 1u));
+    device const float2* src0 = src + base_at;
+    device const float2* src1 = src0 + (1u << tile_rows);
+    float2 x[16], y[16];
+    SM_UNROLL for (uint s = 0; s < 16; ++s) {
+        const float2 a = src0[s << (tile_rows + 1u)], b = src1[s << (tile_rows + 1u)];
+        x[s] = a + b;
+        y[s] = a - b;
+    }
+    constant float2* outer = tables + SM_FCONV_SAMPLE_TABLE;
+    constant float2* inner = tables + SM_FCONV_TABLE_INNER;
+    const uint words = (complex_data ? 2u : 1u) * (widen_out ? 2u : 1u);
+    const int n = int(t);
+
+    fconv_inverse(x, group, t, outer, inner, !complex_data);
+    SM_UNROLL for (uint q = 0; q < 16; ++q) x[q] = fconv_mul_conj(x[q], fconv_pair(p.edge, q));
+    {
+        const uint base = r * uint(p.cols);
+        if (inside && !complex_data && p.reverse == 0u) {
+            const int i = p.first + n;
+            if (widen_out) {
+                device uint2* at = (device uint2*)(dst + base * words) + i;
+                SM_UNROLL for (int q = 0; q < 16; ++q) {
+                    at[q * int(legs)] = fconv_widen_u2(x[q].x);
+                    if (i + q * int(legs) + int(points) < p.cols) at[q * int(legs) + int(points)] = fconv_widen_u2(x[q].y);
+                }
+            } else {
+                device float* at = dst + base * words + i;
+                SM_UNROLL for (int q = 0; q < 16; ++q) {
+                    at[q * int(legs)] = x[q].x;
+                    if (i + q * int(legs) + int(points) < p.cols) at[q * int(legs) + int(points)] = x[q].y;
+                }
+            }
+        } else {
+            fconv_store(x, dst + base * words, p.first + n, int(legs), int(points), n, p.lead, p.cols, p.reverse != 0);
+        }
+    }
+
+    const uint r_hi = r + SM_FCONV_POINTS;
+    if (r_hi >= uint(p.rows)) return;
+    SM_GROUP_BARRIER;
+    fconv_inverse(y, group, t, outer, inner, !complex_data);
+    SM_UNROLL for (uint q = 0; q < 16; ++q) y[q] = fconv_mul_conj(y[q], fconv_pair(p.edge, q));
+    {
+        const uint base = r_hi * uint(p.cols);
+        if (inside && !complex_data && p.reverse == 0u) {
+            const int i = p.first + n;
+            if (widen_out) {
+                device uint2* at = (device uint2*)(dst + base * words) + i;
+                SM_UNROLL for (int q = 0; q < 16; ++q) {
+                    at[q * int(legs)] = fconv_widen_u2(y[q].x);
+                    if (i + q * int(legs) + int(points) < p.cols) at[q * int(legs) + int(points)] = fconv_widen_u2(y[q].y);
+                }
+            } else {
+                device float* at = dst + base * words + i;
+                SM_UNROLL for (int q = 0; q < 16; ++q) {
+                    at[q * int(legs)] = y[q].x;
+                    if (i + q * int(legs) + int(points) < p.cols) at[q * int(legs) + int(points)] = y[q].y;
+                }
+            }
+        } else {
+            fconv_store(y, dst + base * words, p.first + n, int(legs), int(points), n, p.lead, p.cols, p.reverse != 0);
+        }
+    }
 }
 
 // Rows of 8192 points. One group transforms the even samples and then the odd
@@ -591,8 +763,8 @@ SM_FCONV_KERNEL void sm_fconv_cols_spectrum(constant SMFusedColsParams& p [[buff
     if (fold > 1) fconv_fold(x, p, src, n, column, p.rows2, p.tile_stride2, u);
     fconv_forward(x, group, t, outer, tables + SM_FCONV_TABLE_INNER, u != 0);
     const uint spec_g = fold > 1 ? (col_g * fold + blk_g) : col_g;
-    device float4* out4 = (device float4*)(dst + (spec_g * SM_FCONV_POINTS + 16 * t));
-    SM_UNROLL for (uint s = 0; s < 8; ++s) out4[s] = float4(x[2 * s], x[2 * s + 1]);
+    device float4* out4 = (device float4*)(dst + spec_g * SM_FCONV_POINTS);
+    SM_UNROLL for (uint s = 0; s < 8; ++s) out4[s * SM_FCONV_THREADS + t] = float4(x[2 * s], x[2 * s + 1]);
 }
 
 SM_FCONV_KERNEL void sm_fconv_cols(constant SMFusedColsParams& p [[buffer(0)]], device const float2* first [[buffer(1)]],
@@ -600,8 +772,8 @@ SM_FCONV_KERNEL void sm_fconv_cols(constant SMFusedColsParams& p [[buffer(0)]], 
                                    constant float2* tables [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
                                    uint t [[thread_index_in_threadgroup]]) {
     threadgroup float group[SM_FCONV_POINTS];
-    const uint col_g = fold > 1 ? g.y : g.x;
-    const uint blk_g = fold > 1 ? g.x : g.y;
+    const uint col_g = (fold > 1 || kernel_source == SM_FCONV_KERNEL_STORED) ? g.y : g.x;
+    const uint blk_g = (fold > 1 || kernel_source == SM_FCONV_KERNEL_STORED) ? g.x : g.y;
     const uint u = fold > 1 ? blk_g * (4u / fold) : 0u;
     constant float2* outer = tables + (u == 0 ? SM_FCONV_TABLE_PLAIN : u == 1 ? SM_FCONV_TABLE_QUARTER : u == 2 ? SM_FCONV_TABLE_ODD : SM_FCONV_TABLE_REAL);
     constant float2* inner = tables + SM_FCONV_TABLE_INNER;
@@ -622,18 +794,34 @@ SM_FCONV_KERNEL void sm_fconv_cols(constant SMFusedColsParams& p [[buffer(0)]], 
         SM_UNROLL for (uint s = 0; s < 16; ++s) x[s] = fconv_mul(x[s], y[s]);
     } else {
         const uint spec_g = fold > 1 ? ((col_g % p.kernel_groups) * fold + blk_g) : (col_g % p.kernel_groups);
-        device const float4* bins4 = (device const float4*)(second + (spec_g * SM_FCONV_POINTS + 16 * t));
+        device const float4* bins4 = (device const float4*)(second + spec_g * SM_FCONV_POINTS);
         SM_UNROLL for (uint s = 0; s < 8; ++s) {
-            const float4 b = bins4[s];
+            const float4 b = bins4[s * SM_FCONV_THREADS + t];
             x[2 * s] = fconv_mul(x[2 * s], b.xy);
             x[2 * s + 1] = fconv_mul(x[2 * s + 1], b.zw);
         }
     }
     fconv_inverse(x, group, t, outer, inner, u != 0);
+    if (fold == 2u && tile_cols == 0u) {
+        if (u != 0) SM_UNROLL for (uint q = 0; q < 16; ++q) x[q] = fconv_mul_conj(x[q], fconv_pair(p.edge_fold[u - 1u], q));
+        const uint pair_stride = 2u * p.tile_stride_out;
+        const uint base = (uint(n) >> tile_rows) * pair_stride + (column << (tile_rows + 1u)) +
+                          (blk_g << tile_rows) + (uint(n) & ((1u << tile_rows) - 1u));
+        device float2* out = dst + base;
+        const uint q_step = (legs >> tile_rows) * pair_stride;
+        SM_UNROLL for (uint q = 0; q < 16; ++q) out[q * q_step] = x[q];
+        return;
+    }
     if (fold > 1) {
         if (u != 0) SM_UNROLL for (uint q = 0; q < 16; ++q) x[q] = fconv_mul_conj(x[q], fconv_pair(p.edge_fold[u - 1u], q));
         device float2* out = dst + (blk_g * p.fold_offset + tile_at(uint(n), column, p.tile_stride_out));
         SM_UNROLL for (uint q = 0; q < 16; ++q) out[q * ((legs >> tile_rows) * p.tile_stride_out)] = x[q];
+        return;
+    }
+    if (blk_g == 0u && p.first_block == 0u && p.lead == int(legs) && p.out_rows == int(15u * legs) && legs >= (1u << tile_rows)) {
+        device float2* out = dst + tile_at(uint(n), column, p.tile_stride_out);
+        const uint q_step = (legs >> tile_rows) * p.tile_stride_out;
+        SM_UNROLL for (uint q = 1; q < 16; ++q) out[(q - 1u) * q_step] = x[q];
         return;
     }
     const int o = start - p.lead;
