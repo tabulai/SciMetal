@@ -415,6 +415,16 @@ def test_precision_policies():
 def test_device_policies_and_the_crossover():
     if not _native.has_metal():
         pytest.skip("requires Metal GPU build")
+    from scimetal.fft import _basic
+
+    def default_plan(values):
+        # With workers=None the caller requests SciPy's default of one, but
+        # the timed alternative uses the threads available for this shape.
+        kind = _native_fft.FORWARD
+        options = _native_fft.options(kind, 0, [values.ndim - 1],
+                                      host_threads=_basic._useful_threads(values, kind), asked_threads=1)
+        return _native_fft.plan(values.dtype, values.shape, options)
+
     floor = _native_fft.auto_min_points()
     assert 1 << 12 < floor < 1 << 19
     x = random((1024, 4096), np.complex64)
@@ -434,20 +444,23 @@ def test_device_policies_and_the_crossover():
                     result = mfft.fft(y)
                     route = scimetal.last_route()
                     assert error(result, reference("fft", y)) < (TOLERANCE if route.engine == "gpu" else 1e-6)
-                    plan = _native_fft.plan(y.dtype, y.shape, _native_fft.options(_native_fft.FORWARD, 0, [y.ndim - 1]))
-                    assert (route.engine == "gpu") == (plan.status == 0)
+                    plan = default_plan(y)
+                    assert (route.engine == "gpu") == (plan.status == _native.SM_OK)
                     if y.size < floor:
                         assert route.engine == "scipy"
             # One long transform crosses over with fewer points than many short rows do.
             long_plan = _native_fft.plan(np.complex64, (1 << 18,), _native_fft.options(_native_fft.FORWARD, 0, [0]))
             short_plan = _native_fft.plan(np.complex64, (1 << 14, 16), _native_fft.options(_native_fft.FORWARD, 0, [1]))
             assert long_plan.status == 0 and short_plan.status != 0
-            # SciPy threaded over a batch is a stronger alternative: the crossover moves up.
-            # So does our own fallback, unless the caller asks for a single thread.
+            # Explicit worker counts straddle the crossover. The default can
+            # land on either side depending on the host's performance cores.
             batch = random((128, 4096), np.complex64)
             check("fft", batch, workers=1)
-            assert "crossover" in declined("fft", batch).reason
             assert "crossover" in declined("fft", batch, workers=16).reason
+            if default_plan(batch).status == _native.SM_OK:
+                check("fft", batch)
+            else:
+                assert "crossover" in declined("fft", batch).reason
         with scimetal.device("gpu"):
             check("fft", random((2, 8), np.complex64))         # forced: any size
 

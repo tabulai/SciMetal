@@ -501,24 +501,42 @@ def test_cores_and_gpu_agree_bit_for_bit(gpu, single_sums, dtype, output, shape)
         a.flat[rng.integers(0, a.size, 6)] = [np.nan, np.inf, -np.inf, 1e-30, -1e-30, -0.0]
     else:
         a = rng.integers(0, 200, shape).astype(dtype)
-    on_cores = 0
+    # A large call may put every row on the GPU on a smaller or busy Mac.
+    # With single_sums, a short batch of wide rows uses the float32 CPU
+    # kernels. Forcing device("cpu") instead would accumulate in float64.
+    small_shape = (128, 128) if a.ndim == 2 else (4, 32, 128)
+    sample = rng.integers(0, 200, small_shape).astype(dtype)
+    weights = rng.random(9) / 9
+    with scimetal.precision("fast"):
+        with scimetal.device("auto"):
+            cores = mn.correlate1d(sample, weights, output=output)
+            route = scimetal.last_route()
+            assert (route.engine, route.compute_dtype) == ("cpu", "float32"), route
+        with scimetal.device("gpu"):
+            metal = mn.correlate1d(sample, weights, output=output)
+            route = scimetal.last_route()
+            assert (route.engine, route.compute_dtype) == ("gpu", "float32"), route
+    assert_identical(cores, metal, "single-precision correlate1d on CPU and GPU")
+
+    compared = 0
     for name, args, kwargs in single_precision_calls(len(shape)):
         for mode, cval in (("reflect", 0.0), ("constant", 0.0), ("constant", 1.5), ("wrap", 0.0)):
-            with scimetal.precision("fast"), np.errstate(all="ignore"):
+            with scimetal.precision("fast"), scimetal.device("auto"), np.errstate(all="ignore"):
                 ours = getattr(mn, name)(a, *args, mode=mode, cval=cval, output=output, **kwargs)
                 route = scimetal.last_route()
                 if route.compute_dtype != "float32":
                     continue  # too little work: still double precision
-                on_cores += route.engine == "cpu"
                 with scimetal.device("gpu"):
                     alone = getattr(mn, name)(a, *args, mode=mode, cval=cval, output=output, **kwargs)
-                    assert scimetal.last_route().engine == "gpu"
+                    route = scimetal.last_route()
+                    assert (route.engine, route.compute_dtype) == ("gpu", "float32"), route
             context = f"{name} {args} {kwargs} {mode} {cval}"
             np.testing.assert_array_equal(ours, alone, err_msg=context)  # NaN equals NaN here
             if ours.dtype.kind == "f":
                 finite = ~np.isnan(ours)
                 assert np.array_equal(np.signbit(ours[finite]), np.signbit(alone[finite])), context
-    assert on_cores  # else this compared the GPU with itself
+            compared += 1
+    assert compared
 
 
 def test_mid_sized_integer_images_keep_scipys_integers(gpu):
