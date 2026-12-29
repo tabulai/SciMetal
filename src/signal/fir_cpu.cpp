@@ -41,16 +41,16 @@ template <> struct Neon<double> {
     static Vector fused_scalar(Vector sum, Vector x, double w) noexcept { return vfmaq_n_f64(sum, x, w); }
 };
 
-// Taps [first, last) of Blocks * width consecutive outputs, whose samples for
+// Taps [0, last) of Blocks * width consecutive outputs, whose samples for
 // these taps all exist; x is the first output's sample for tap 0. Goes on from
 // the sums in `out` if some taps came before.
 template <class T, int64_t Blocks>
-inline void add_taps(const T* __restrict x, const T* __restrict w, int64_t first, int64_t last, bool started, T* __restrict out) noexcept {
+inline void add_taps(const T* __restrict x, const T* __restrict w, int64_t last, bool started, T* __restrict out) noexcept {
     using N = Neon<T>;
     typename N::Vector sum[Blocks];
 #pragma clang loop unroll(full)
     for (int64_t b = 0; b < Blocks; ++b) sum[b] = started ? N::load(out + b * N::width) : N::zero();
-    int64_t k = first;
+    int64_t k = 0;
     const auto tap = [&]<int Lane>(typename N::Vector weights, const T* at) __attribute__((always_inline)) {
 #pragma clang loop unroll(full)
         for (int64_t b = 0; b < Blocks; ++b) sum[b] = N::template fused<Lane>(sum[b], N::load(at + b * N::width), weights);
@@ -72,9 +72,10 @@ inline void add_taps(const T* __restrict x, const T* __restrict w, int64_t first
     for (int64_t b = 0; b < Blocks; ++b) N::store(out + b * N::width, sum[b]);
 }
 
-// The same for one tap and the outputs [begin, end) of a block.
-template <class T> inline void add_tap(const T* x, T weight, int64_t begin, int64_t end, T* out) noexcept {
+// The same for one tap and a contiguous span of outputs.
+template <class T> inline void add_tap(const T* x, T weight, int64_t end, T* out) noexcept {
     using N = Neon<T>;
+    int64_t begin = 0;
     for (; begin + N::width <= end; begin += N::width)
         N::store(out + begin, N::fused_scalar(N::load(out + begin), N::load(x + begin), weight));
     for (; begin < end; ++begin) out[begin] = fused(x[begin], weight, out[begin]);
@@ -102,7 +103,7 @@ inline int64_t blocked_outputs(const Fir& fir, const T* x, const T* w, T* out, i
         const int64_t at = c + fir.start; // the first output's sample for tap 0
         const int64_t first = std::max<int64_t>(0, -at), last = std::min(fir.taps, fir.input - at - (size - 1));
         if (first == 0 && last == fir.taps) {
-            add_taps<T, Blocks>(x + at, w, 0, last, false, out + c);
+            add_taps<T, Blocks>(x + at, w, last, false, out + c);
             continue;
         }
         if (first >= last) {
@@ -111,9 +112,14 @@ inline int64_t blocked_outputs(const Fir& fir, const T* x, const T* w, T* out, i
         }
         const int64_t earliest = std::max<int64_t>(0, first - (size - 1)), latest = std::min(fir.taps, fir.input - at);
         std::fill(out + c, out + c + size, T{0});
-        for (int64_t k = earliest; k < first; ++k) add_tap(x + (at + k), w[k], -(at + k), size, out + c);
-        add_taps<T, Blocks>(x + at, w, first, last, true, out + c);
-        for (int64_t k = last; k < latest; ++k) add_tap(x + (at + k), w[k], 0, fir.input - at - k, out + c);
+        // At the left edge, shift the output rather than forming a pointer
+        // before x. The first common tap starts at the first in-bounds sample.
+        for (int64_t k = earliest; k < first; ++k) {
+            const int64_t skip = -(at + k);
+            add_tap(x, w[k], size - skip, out + c + skip);
+        }
+        add_taps<T, Blocks>(x + (at + first), w + first, last - first, true, out + c);
+        for (int64_t k = last; k < latest; ++k) add_tap(x + (at + k), w[k], fir.input - at - k, out + c);
     }
     return c;
 }
