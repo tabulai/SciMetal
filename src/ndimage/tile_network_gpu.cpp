@@ -615,8 +615,13 @@ std::optional<bool> run_banded_in_place(sm_context* context, const NetworkFilter
     }
     if (!abort_bad && !boxes.empty()) {
         edges = load_boxes(context, input, boxes, native, constant);
+        const bool cval_neg0 =
+            !native && filter.mode == SM_NDIMAGE_CONSTANT && filter.cval == 0.0f && std::signbit(filter.cval);
+        const bool border_neg0 = total_scan.has_neg_zero || cval_neg0;
+        const bool border_nf =
+            total_scan.has_nonfinite || (!native && filter.mode == SM_NDIMAGE_CONSTANT && !std::isfinite(filter.cval));
         MTL::ComputePipelineState* const pso =
-            (!native && (total_scan.has_neg_zero || total_scan.has_nonfinite)) ? kernel.get_exact() : kernel.pipeline;
+            (!native && (border_neg0 || border_nf)) ? kernel.get_exact() : kernel.pipeline;
         auto border = std::make_unique<gpu::Batch>(context);
         int64_t offset = 0;
         for (const ExtendedLayout& box : boxes) {
@@ -624,7 +629,7 @@ std::optional<bool> run_banded_in_place(sm_context* context, const NetworkFilter
             encode(context, *border, pso,
                    region(box.first, box.count, box_row, box_plane,
                           offset - box.first[0] * box_plane - box.first[1] * box_row - box.first[2],
-                          total_scan.has_neg_zero),
+                          border_neg0),
                    edges.get(), output, mixed);
             offset += box.elements();
         }
