@@ -64,10 +64,68 @@ struct SMDenseTileParams {
     sm_u32 reserved;
 };
 
+// Strict bit-exact 2-D dense correlation kernels (Engine A DF + zero-sync FP64 fixup, Engine B exact FP64).
+#define SM_DENSE_STRICT_MAX_FIXUPS 262144u
+
+struct SMDenseStrictDFTap {
+    sm_i32 dy;
+    sm_i32 dx;
+    float w_hi;
+    float w_lo;
+};
+
+struct SMDenseStrictW64Tap {
+    sm_i32 coord_y;
+    sm_i32 coord_x;
+    sm_u32 mh;
+    sm_u32 ml;
+    sm_i32 exp;
+    sm_u32 sign;
+    sm_u32 pad0;
+    sm_u32 pad1;
+};
+
+struct SMDenseStrictFixupHeader {
+    sm_u32 count;
+    sm_u32 overflow;
+    sm_u32 pad0;
+    sm_u32 pad1;
+};
+
+struct SMDenseStrictParams {
+    sm_u32 out_h;
+    sm_u32 out_w;
+    sm_u32 in_h;
+    sm_u32 in_w;
+    sm_u32 mode_y;
+    sm_u32 mode_x;
+    sm_u32 first_row;
+    sm_u32 end_row;
+    sm_u32 win_h;
+    sm_u32 win_w;
+    sm_i32 start_y;
+    sm_i32 start_x;
+    sm_u32 num_taps;
+    sm_u32 max_fixups;
+    float cval_hi;
+    float cval_lo;
+    float norm;
+    float slack_coeff;
+    float slack_floor;
+    float cval_mag;
+    sm_u32 cval_bits[2];
+    sm_u32 pad0;
+    sm_u32 pad1;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(SMDenseTileChunk) == 16, "SMDenseTileChunk layout changed: update dense_tile.metal with it");
 static_assert(sizeof(SMDenseTileTap) == 8, "SMDenseTileTap layout changed: update dense_tile.metal with it");
 static_assert(sizeof(SMDenseTileParams) == 80, "SMDenseTileParams layout changed: update dense_tile.metal with it");
+static_assert(sizeof(SMDenseStrictDFTap) == 16, "SMDenseStrictDFTap size mismatch");
+static_assert(sizeof(SMDenseStrictW64Tap) == 32, "SMDenseStrictW64Tap size mismatch");
+static_assert(sizeof(SMDenseStrictFixupHeader) == 16, "SMDenseStrictFixupHeader size mismatch");
+static_assert(sizeof(SMDenseStrictParams) == 96, "SMDenseStrictParams size mismatch");
 #endif
 
 #endif // SM_DENSE_TILE_KERNELS_H

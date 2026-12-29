@@ -114,4 +114,64 @@ struct SMNdimageFir2DParams {
 static_assert(sizeof(SMNdimageFir2DParams) == 88, "SMNdimageFir2DParams layout changed: update fir_kernels.h and fir.metal together");
 #endif
 
+// Strict bit-exact Metal kernels:
+//   - Engine A (f32/u8/i8/u16/i16): verified double-float (DF) + zero-sync exact FP64 GPU fixup
+//   - Engine B (f64): branchless exact IEEE-754 binary64 (uint2)
+#define SM_FIR_STRICT_MAX_FIXUPS 262144u
+#define SM_FIR_STRICT_MAX_SLOTS  8u
+
+struct SMNdimageFirDFWeight {
+    float hi;
+    float lo;
+};
+
+struct SMNdimageFirW64 {
+    sm_u32 lo;
+    sm_u32 hi;
+    sm_u32 mh;
+    sm_u32 ml;
+    sm_i32 exp;
+    sm_u32 sign;
+};
+
+struct SMNdimageFixupHeader {
+    sm_u32 count;
+    sm_u32 overflow;
+    sm_u32 pad0;
+    sm_u32 pad1;
+};
+
+struct SMNdimageFirStrictParams {
+    sm_u32 length;        // axis length
+    sm_u32 stride;        // elements between consecutive positions along axis (1 for rows)
+    sm_u32 width;         // columns: inner; rows: length
+    sm_u32 first;         // columns: first pos; rows: first line
+    sm_u32 end;           // columns: end pos; rows: end line
+    sm_u32 first_z;       // columns: first outer block
+    sm_u32 taps;          // window length
+    sm_u32 before;        // origin offset
+    sm_u32 mode;          // boundary mode (0..4)
+    sm_u32 w_off[2];      // weight offsets (in DF / W64 elements)
+    sm_u32 pass_slot;     // fixup slot index (0..7)
+    sm_u32 skip[4];       // element offsets for a, b, d, e
+    float cval_hi;
+    float cval_lo;
+    float cval2_hi;
+    float cval2_lo;
+    float norm[2];
+    float slack_coeff[2];
+    float slack_floor;
+    float cval_mag;
+    sm_u32 max_fixups;
+    sm_u32 source_stride; // columns: stride of input a (may include gap for thick planes); else == stride
+    sm_u32 cval_bits[4];  // exact IEEE-754 uint2 bits of cval (0,1) and cval2 (2,3)
+};
+
+#ifndef __METAL_VERSION__
+static_assert(sizeof(SMNdimageFirDFWeight) == 8, "SMNdimageFirDFWeight size mismatch");
+static_assert(sizeof(SMNdimageFirW64) == 24, "SMNdimageFirW64 size mismatch");
+static_assert(sizeof(SMNdimageFixupHeader) == 16, "SMNdimageFixupHeader size mismatch");
+static_assert(sizeof(SMNdimageFirStrictParams) == 128, "SMNdimageFirStrictParams size mismatch");
+#endif
+
 #endif // SM_NDIMAGE_FIR_KERNELS_H

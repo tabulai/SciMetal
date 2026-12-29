@@ -9,6 +9,7 @@
 // that; earlier ones, if the order matters, run on whatever is loaded.
 #include "filters_gpu_fir.hpp"
 #include "filters_cpu_fir.hpp"
+#include "filters_cpu_fused.hpp"
 #include "core/device_io.hpp"
 #include "runtime/metal_compute.hpp"
 #include "kernels/sm_kernels.h"
@@ -99,9 +100,15 @@ uint32_t stage_variant(const Stage& stage) noexcept {
         const bool two_src = stage.form == SM_FIR_FORM_MERGE || stage.form == SM_FIR_FORM_NORM || stage.form == SM_FIR_FORM_SQUARES;
         return two_src ? 1u : 2u;
     }
-    // TG column kernel beats sm_ndimage_fir_columns on thick 3-D Z-axis (stride >= 65536),
-    // while sm_ndimage_fir_columns (K=8) wins on normal 2-D/Y columns!
-    if (taps <= 33 && stage.f->inner >= thick_row) return 3u;
+    // TG column kernel (8 KiB TG, zero register spills) wins on 3-D Z-axis (stride >= 65536),
+    // on dual-filter stages (SPLIT/MERGE/NORM/SQUARES where K=8 spills heavily: 1.37x faster on glap/ggm!),
+    // and on medium 2-D columns (17..33 taps).
+    if (taps <= 33 && (stage.f->inner >= thick_row ||
+                       (stage.f->inner >= 32 && (stage.form == SM_FIR_FORM_SPLIT || stage.form == SM_FIR_FORM_MERGE ||
+                                                 stage.form == SM_FIR_FORM_NORM || stage.form == SM_FIR_FORM_SQUARES ||
+                                                 taps >= 17)))) {
+        return 3u;
+    }
     return 0u;
 }
 
@@ -130,7 +137,7 @@ MTL::ComputePipelineState* pipeline(const Stage& stage, uint32_t src_type, uint3
     return state;
 }
 
-enum class Fuse2D : uint8_t { None = 0, One = 1, Dual = 2, Add = 3 };
+enum class Fuse2D : uint8_t { None = 0, One = 1, Dual = 2, Add = 3, Tile9 = 4, Tile17 = 5 };
 
 Fuse2D can_fuse_2d(const Program& program, size_t i) noexcept {
     if (i + 1 >= program.stages.size()) return Fuse2D::None;
@@ -144,12 +151,11 @@ Fuse2D can_fuse_2d(const Program& program, size_t i) noexcept {
         if (s0.e >= first_temporary && (sj.a == s0.e || sj.b == s0.e)) return Fuse2D::None;
     }
     if (s0.form == SM_FIR_FORM_ONE && s1.form == SM_FIR_FORM_ONE && s1.a == s0.d) {
-        // On 2-D, single-pass sep wins for tiny stencils (<= 5 taps: sobel/prewitt) on large planes, while >= 7 taps
-        // already fit their single band temporary in SLC so 2-pass columns(K=8)+rows_tg wins.
-        // On 3-D (stages >= 3), fusing Y+X eliminates t1 (32 MiB) from the SLC, winning up to 17 taps!
         if (s0.f->length * s1.f->length < (uint64_t{1} << 16)) return Fuse2D::None;
-        const uint64_t limit = program.stages.size() >= 3 ? 17 : 5;
-        return (s0.f->size <= limit && s1.f->size <= limit) ? Fuse2D::One : Fuse2D::None;
+        if (s0.f->size <= 5 && s1.f->size <= 5) return Fuse2D::One;
+        if (s0.f->size <= 9 && s1.f->size <= 9) return Fuse2D::Tile9;
+        if (s0.f->size <= 17 && s1.f->size <= 17) return Fuse2D::Tile17;
+        return Fuse2D::None;
     }
     if (s0.form == SM_FIR_FORM_SPLIT && (s1.form == SM_FIR_FORM_MERGE || s1.form == SM_FIR_FORM_NORM) &&
         ((s1.a == s0.d && s1.b == s0.e) || (s1.a == s0.e && s1.b == s0.d)) &&
@@ -167,16 +173,20 @@ Fuse2D can_fuse_2d(const Program& program, size_t i) noexcept {
 }
 
 MTL::ComputePipelineState* pipeline_2d(Fuse2D mode, const Stage& s0, const Stage& s1, uint32_t src_type, uint32_t dst_type) {
-    if (mode == Fuse2D::One) {
-        static std::atomic<MTL::ComputePipelineState*> known_sep[3][3][SM_FIR_TYPES][SM_FIR_TYPES] = {};
+    if (mode == Fuse2D::One || mode == Fuse2D::Tile9 || mode == Fuse2D::Tile17) {
+        static std::atomic<MTL::ComputePipelineState*> known_sep[3][3][3][SM_FIR_TYPES][SM_FIR_TYPES] = {};
+        const uint32_t kind_idx = mode == Fuse2D::One ? 0u : mode == Fuse2D::Tile9 ? 1u : 2u;
         const uint32_t ky1 = kind_of(s0.f), kx1 = kind_of(s1.f);
-        auto& slot = known_sep[ky1][kx1][src_type][dst_type];
+        auto& slot = known_sep[kind_idx][ky1][kx1][src_type][dst_type];
         if (auto* state = slot.load(std::memory_order_acquire)) return state;
         gpu::Specialization special;
-        special.key = "sep k=" + std::to_string(ky1) + std::to_string(kx1) + " s=" + std::to_string(src_type) + " d=" + std::to_string(dst_type);
+        static constexpr const char* kTag[3] = {"sep", "tile9", "tile17"};
+        static constexpr const char* kKern[3] = {"sm_ndimage_fir_2d_sep", "sm_ndimage_fir_2d_tile9", "sm_ndimage_fir_2d_tile17"};
+        special.key = std::string(kTag[kind_idx]) + " k=" + std::to_string(ky1) + std::to_string(kx1) + " s=" +
+                      std::to_string(src_type) + " d=" + std::to_string(dst_type);
         special.constants = {gpu::Constant::of(0, ky1), gpu::Constant::of(3, dst_type), gpu::Constant::of(4, src_type),
                              gpu::Constant::of(5, kx1)};
-        auto* state = gpu::resolve_pipeline("sm_ndimage_fir_2d_sep", &special);
+        auto* state = gpu::resolve_pipeline(kKern[kind_idx], &special);
         slot.store(state, std::memory_order_release);
         return state;
     }
@@ -414,6 +424,7 @@ public:
         }
         return busy;
     }
+    bool used_flag() const noexcept { return signaled_; }
     void drop() { batches_.clear(); }
     BufferPtr take_result() { return std::move(result_); }
     const sm_buffer* result_buffer() const noexcept { return result_.get(); }
@@ -580,8 +591,8 @@ private:
         const gpu::Binding bindings[3] = {gpu::bind(buf_a, context_), gpu::bind(buf_d, context_), gpu::bind(weights_.get(), context_)};
         const uint32_t st = s0.a == source_slot ? src_type_ : SM_FIR_TYPE_F32;
         const uint32_t dt = s1.d == result_slot ? dst_type_ : SM_FIR_TYPE_F32;
-        const uint64_t tile_w = mode == Fuse2D::Add ? 32 : 128;
-        const uint64_t tile_h = mode == Fuse2D::Add ? 64 : mode == Fuse2D::One ? 16 : 8;
+        const uint64_t tile_w = mode == Fuse2D::Add ? 32 : (mode == Fuse2D::Tile9 || mode == Fuse2D::Tile17) ? 64 : 128;
+        const uint64_t tile_h = mode == Fuse2D::Add ? 64 : mode == Fuse2D::Tile17 ? 32 : (mode == Fuse2D::One || mode == Fuse2D::Tile9) ? 16 : 8;
         gpu::Grid grid;
         grid.threads[0] = 32;
         grid.threads[1] = 8;
@@ -683,13 +694,13 @@ struct Balance {
     static constexpr double margin_ns = 100e3;
 
     static std::atomic<float>& pace() {
-        static std::atomic<float> value{1.3f};
+        static std::atomic<float> value{1.0f};
         return value;
     }
     static void observe(double nominal_ns, double busy_ns) {
         if (!(nominal_ns > 0.0) || !(busy_ns > 0.0)) return;
         const float before = pace().load(std::memory_order_relaxed);
-        const float now = static_cast<float>(std::clamp(busy_ns / (start_ns + nominal_ns), 0.5, 8.0));
+        const float now = static_cast<float>(std::clamp(busy_ns / (start_ns + nominal_ns), 0.7, 3.0));
         pace().store(before + (now - before) * 0.25f, std::memory_order_relaxed);
     }
     static double gpu_cost(const Program& program) {
@@ -702,24 +713,30 @@ struct Balance {
         return cost;
     }
     struct Division { double part, nanoseconds; };
-    static Division divide(double elements, double load, double lanes, const Program& program) {
-        double gpu = 0.0;
+    static Division divide(double elements, double load, double lanes, const Program& program, uint32_t out_dtype) {
+        double gpu = out_dtype == SM_FLOAT64 ? 22.0 : 0.0;
         for (size_t i = 0; i < program.stages.size();) {
             const Fuse2D f2d = i >= program.pivot ? can_fuse_2d(program, i) : Fuse2D::None;
             if (f2d != Fuse2D::None) {
                 const double tsum = static_cast<double>(program.stages[i].f->size + program.stages[i + 1].f->size);
-                gpu += f2d == Fuse2D::Add ? 28.0 : f2d == Fuse2D::Dual ? (34.0 + 0.70 * tsum) : (24.0 + 0.50 * tsum);
+                gpu += f2d == Fuse2D::Add ? 24.0
+                     : f2d == Fuse2D::Dual ? (28.0 + 0.55 * tsum)
+                     : f2d == Fuse2D::Tile9 ? (26.0 + 0.65 * tsum)
+                     : f2d == Fuse2D::Tile17 ? (30.0 + 0.75 * tsum)
+                                             : (20.0 + 0.45 * tsum);
                 i += 2;
                 continue;
             }
             const Stage& stage = program.stages[i++];
-            const bool rows_tg = program.stages.size() >= 2 && stage.f->inner == 1 && stage.f->size <= 129 && stage.f->length >= 64;
-            const double per = program.stages.size() >= 3 ? 20.0 : rows_tg ? 24.0 : stage.g ? 25.0 : 34.0;
-            const double slope = rows_tg ? 0.24 : 0.36;
+            const uint32_t v = stage_variant(stage);
+            const bool rows_tg = v == 5u || v == 6u;
+            const bool cols_tg = v == 3u || v == 4u;
+            const double per = program.stages.size() >= 3 ? 28.0 : (rows_tg || cols_tg) ? 14.0 : stage.g ? 18.0 : 22.0;
+            const double slope = (rows_tg || cols_tg) ? 0.22 : 0.32;
             for (const Pass* filter : {stage.f, stage.g})
                 if (filter) gpu += per + slope * std::max(9.0, static_cast<double>(filter->size));
         }
-        gpu *= std::max(1.0, static_cast<double>(pace().load(std::memory_order_relaxed)) / 1.6);
+        gpu *= std::max(1.0, static_cast<double>(pace().load(std::memory_order_relaxed)));
         const double crowding = parallel::Crowding::factor();
         lanes *= 1.05 * crowding;
         load *= crowding;
@@ -817,7 +834,7 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
     const double slower = 16.0 / static_cast<double>(lanes);
     Balance::Division division{1.0, 0.0};
     if (filter)
-        division = Balance::divide(static_cast<double>(elements), load_cost * slower, filter->cost() * slower, program);
+        division = Balance::divide(static_cast<double>(elements), load_cost * slower, filter->cost() * slower, program, call.out_dtype);
     if (separable && !Runner::wants_gap(program, rows) &&
         (!filter || Balance::in_place(static_cast<double>(elements), call.input.dtype, Balance::gpu_cost(program)) < division.nanoseconds)) {
         if (BufferPtr owned = find_owned(context, call.input.data, elements * array::dtype_size(call.input.dtype)))
@@ -883,7 +900,7 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
         return BufferPtr{};
     }
     const uint64_t busy = runner.wait();
-    Balance::observe(nominal_ns, static_cast<double>(busy));
+    if (!runner.used_flag()) Balance::observe(nominal_ns, static_cast<double>(busy));
     trace_mark("waited");
     operation.complete();
     if (direct_dst) return runner.take_result();
@@ -914,5 +931,612 @@ BufferPtr run_gpu_fir(sm_context* context, const CompositePlan& plan, const sm_a
     refusal.clear();
     if (!build(plan, rows, program)) return BufferPtr{};
     return run({context, plan.shape, input, check, refusal, plan.out_dtype, /*dense_safe=*/false, engine}, program, rows);
+}
+
+namespace {
+SMNdimageFirDFWeight pack_df_w(double w) noexcept {
+    const float hi = static_cast<float>(w);
+    const float lo = static_cast<float>(w - static_cast<double>(hi));
+    return {hi, lo};
+}
+
+SMNdimageFirW64 pack_w64(double w) noexcept {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &w, 8);
+    SMNdimageFirW64 out{};
+    out.sign = static_cast<uint32_t>((bits >> 32) & 0x80000000u);
+    const int32_t exp = static_cast<int32_t>((bits >> 52) & 0x7FFu);
+    out.exp = exp;
+    if (exp != 0) {
+        out.mh = static_cast<uint32_t>(((bits >> 32) & 0xFFFFFu) | 0x100000u);
+        out.ml = static_cast<uint32_t>(bits & 0xFFFFFFFFu);
+    }
+    return out;
+}
+
+void pack_double_bits(double v, uint32_t& lo, uint32_t& hi) noexcept {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, 8);
+    lo = static_cast<uint32_t>(bits & 0xFFFFFFFFu);
+    hi = static_cast<uint32_t>(bits >> 32);
+}
+
+bool valid_fp64_scalar(double v) noexcept {
+    if (!std::isfinite(v)) return false;
+    const double a = std::fabs(v);
+    return a == 0.0 || (a >= 0x1p-1020 && a <= 0x1p+1000);
+}
+
+bool pass_strict_ok(const Pass& p, bool is_f64, double& out_norm) noexcept {
+    if (p.kind != SM_NDIMAGE_CORRELATE || p.size < 1 || p.size > p.length || p.length > SM_NDIMAGE_GPU_MAX_EXTENT)
+        return false;
+    const bool is_rows = p.inner == 1;
+    const uint64_t max_taps = is_f64 ? (is_rows ? 97u : 81u) : (is_rows ? 129u : 93u);
+    if (p.size > max_taps) return false;
+    if (p.mode == SM_NDIMAGE_CONSTANT) {
+        if (!std::isfinite(p.cval)) return false;
+        if (is_f64) {
+            if (!valid_fp64_scalar(p.cval)) return false;
+        } else {
+            if (static_cast<double>(static_cast<float>(p.cval)) != p.cval || std::fabs(p.cval) > 1e14) return false;
+        }
+    }
+    double norm = 0.0;
+    for (uint64_t j = 0; j < p.size; ++j) {
+        const double w = p.weights[j];
+        if (!valid_fp64_scalar(w)) return false;
+        norm += std::fabs(w);
+    }
+    if (!std::isfinite(norm) || norm > 1e14) return false;
+    out_norm = norm;
+    return true;
+}
+
+uint32_t fp64_fmode_of(const Pass& p) noexcept {
+    if (p.symmetry == Symmetry::none) return 1u;
+    const uint64_t half_t = p.size / 2;
+    const uint64_t unfused = half_t >= 10 ? (half_t & ~uint64_t{7}) : 0;
+    if (unfused == 0) return 1u;
+    if (unfused == half_t) return 0u;
+    return 2u;
+}
+
+bool strict_same_window(const Pass& x, const Pass& y) noexcept {
+    return x.size == y.size && x.before == y.before && x.mode == y.mode && x.length == y.length &&
+           x.inner == y.inner && x.outer == y.outer;
+}
+
+bool build_strict_plan(const Plan& plan, const Rows& rows, Program& program) {
+    if (plan.passes.empty() || plan.passes.size() > SM_FIR_STRICT_MAX_SLOTS) return false;
+    for (size_t i = 0; i < plan.passes.size(); ++i) {
+        const Pass& p = plan.passes[i];
+        if (p.kind != SM_NDIMAGE_CORRELATE || p.size > p.length) return false;
+        if (i == 0) {
+            if (!rows.along(p) && !rows.within(p)) return false;
+        } else {
+            if (!rows.within(p)) return false;
+        }
+    }
+    program.pivot = 0;
+    for (size_t i = 0; i < plan.passes.size(); ++i) {
+        Stage st;
+        st.form = SM_FIR_FORM_ONE;
+        st.f = &plan.passes[i];
+        if (i > 0) st.a = st.b = program.stages[i - 1].d;
+        if (i + 1 < plan.passes.size()) st.d = st.e = first_temporary + static_cast<int>(i % 2);
+        program.stages.push_back(st);
+    }
+    return true;
+}
+
+bool build_strict_composite(const CompositePlan& plan, const Rows& rows, Program& program, bool is_f64) {
+    const bool norm = plan.combine_op == SM_NDIMAGE_COMBINE_SQRT_SUM_SQ;
+    if (plan.shape.ndim != 2 || plan.chains.size() != 2) return false;
+    if (!norm && plan.combine_op != SM_NDIMAGE_COMBINE_SUM) return false;
+    if (is_f64 && norm) return false;
+    if (plan.chains[0].size() != 2 || plan.chains[1].size() != 2) return false;
+    const Pass& d0 = plan.chains[0][0];
+    const Pass& g1 = plan.chains[0][1];
+    const Pass& g0 = plan.chains[1][0];
+    const Pass& d1 = plan.chains[1][1];
+    if (!rows.along(d0) || !rows.along(g0) || g1.inner != 1 || d1.inner != 1) return false;
+    if (!strict_same_window(d0, g0) || !strict_same_window(g1, d1)) return false;
+    if (std::memcmp(&d0.cval, &g0.cval, sizeof(double)) != 0) return false;
+    if (d0.symmetry == Symmetry::none || g0.symmetry == Symmetry::none ||
+        g1.symmetry == Symmetry::none || d1.symmetry == Symmetry::none)
+        return false;
+    constexpr int t0 = first_temporary, t1 = first_temporary + 1;
+    program.pivot = 0;
+    program.stages.push_back({SM_FIR_FORM_SPLIT, &g0, &d0, source_slot, source_slot, t0, t1});
+    program.stages.push_back({norm ? SM_FIR_FORM_NORM : SM_FIR_FORM_MERGE, &g1, &d1, t1, t0, result_slot, result_slot});
+    return true;
+}
+
+MTL::ComputePipelineState* strict_df_pipeline(bool is_rows, uint32_t taps, uint32_t form, uint32_t k0, uint32_t k1,
+                                              uint32_t src_type, uint32_t dst_type) {
+    static std::atomic<MTL::ComputePipelineState*> known[4][SM_FIR_FORMS][3][3][SM_FIR_TYPES][SM_FIR_TYPES] = {};
+    const uint32_t v = is_rows ? (taps <= 65u ? 0u : 1u) : (taps <= 33u ? 2u : 3u);
+    auto& slot = known[v][form][k0][k1][src_type][dst_type];
+    if (auto* st = slot.load(std::memory_order_acquire)) return st;
+    static constexpr const char* kNames[4] = {
+        "sm_ndimage_fir_rows_df192",
+        "sm_ndimage_fir_rows_df256",
+        "sm_ndimage_fir_cols_df64",
+        "sm_ndimage_fir_cols_df124",
+    };
+    gpu::Specialization sp;
+    sp.key = "sdf f=" + std::to_string(form) + " k=" + std::to_string(k0) + std::to_string(k1) +
+             " s=" + std::to_string(src_type) + " d=" + std::to_string(dst_type);
+    sp.constants = {gpu::Constant::of(0, k0), gpu::Constant::of(1, k1), gpu::Constant::of(2, form),
+                    gpu::Constant::of(3, dst_type), gpu::Constant::of(4, src_type)};
+    auto* st = gpu::resolve_pipeline(kNames[v], &sp);
+    slot.store(st, std::memory_order_release);
+    return st;
+}
+
+MTL::ComputePipelineState* strict_fixup_pipeline(bool is_rows, uint32_t form, uint32_t k0, uint32_t k1,
+                                                 uint32_t src_type, uint32_t dst_type) {
+    static std::atomic<MTL::ComputePipelineState*> known[2][SM_FIR_FORMS][3][3][SM_FIR_TYPES][SM_FIR_TYPES] = {};
+    const uint32_t r = is_rows ? 1u : 0u;
+    auto& slot = known[r][form][k0][k1][src_type][dst_type];
+    if (auto* st = slot.load(std::memory_order_acquire)) return st;
+    gpu::Specialization sp;
+    sp.key = "sfix r=" + std::to_string(r) + " f=" + std::to_string(form) + " k=" + std::to_string(k0) +
+             std::to_string(k1) + " s=" + std::to_string(src_type) + " d=" + std::to_string(dst_type);
+    sp.constants = {gpu::Constant::of(0, k0), gpu::Constant::of(1, k1), gpu::Constant::of(2, form),
+                    gpu::Constant::of(3, dst_type), gpu::Constant::of(4, src_type), gpu::Constant::of(5, r)};
+    auto* st = gpu::resolve_pipeline("sm_ndimage_fir_fixup_fp64", &sp);
+    slot.store(st, std::memory_order_release);
+    return st;
+}
+
+MTL::ComputePipelineState* strict_fp64_pipeline(bool is_rows, uint32_t form, uint32_t k0, uint32_t k1, uint32_t fmode) {
+    static std::atomic<MTL::ComputePipelineState*> known[2][SM_FIR_FORMS][3][3][3] = {};
+    const uint32_t r = is_rows ? 1u : 0u;
+    auto& slot = known[r][form][k0][k1][fmode];
+    if (auto* st = slot.load(std::memory_order_acquire)) return st;
+    gpu::Specialization sp;
+    sp.key = "sf64 f=" + std::to_string(form) + " k=" + std::to_string(k0) + std::to_string(k1) +
+             " m=" + std::to_string(fmode);
+    sp.constants = {gpu::Constant::of(0, k0), gpu::Constant::of(1, k1), gpu::Constant::of(2, form),
+                    gpu::Constant::of(5, fmode)};
+    auto* st = gpu::resolve_pipeline(is_rows ? "sm_ndimage_fir_rows_fp64" : "sm_ndimage_fir_cols_fp64", &sp);
+    slot.store(st, std::memory_order_release);
+    return st;
+}
+
+template <class CpuRangeFn>
+BufferPtr run_strict_impl(sm_context* context, const array::Shape& shape, const sm_array& input, uint32_t out_dtype,
+                          const Program& program, const Rows& rows, bool can_cpu_range, CpuRangeFn&& run_cpu_range) {
+    const uint64_t elements = shape.elements;
+    if (elements < (uint64_t{1} << 19) || elements > INT32_MAX || program.stages.empty() ||
+        program.stages.size() > SM_FIR_STRICT_MAX_SLOTS)
+        return BufferPtr{};
+
+    const bool is_f64 = input.dtype == SM_FLOAT64 && out_dtype == SM_FLOAT64;
+    const uint32_t in_code = fir_src_type_of(input.dtype);
+    const uint32_t out_src_code = fir_src_type_of(out_dtype);
+    const uint32_t out_dst_code = fir_dst_type_of(out_dtype, false);
+    const bool is_df = !is_f64 && in_code != SM_FIR_TYPES && out_src_code != SM_FIR_TYPES &&
+                       out_dst_code != SM_FIR_TYPES && out_dtype != SM_FLOAT64 &&
+                       out_dtype != SM_INT32 && out_dtype != SM_UINT32;
+    if (!is_f64 && !is_df) return BufferPtr{};
+
+    uint64_t max_taps = 0;
+    uint64_t total_ops = 0;
+    double gpu_ps_per_elem = 0.0;
+    double cpu_ps_per_elem = 0.0;
+    std::vector<const Pass*> unique_passes;
+    std::vector<double> unique_norms;
+    const auto register_pass = [&](const Pass* p) -> bool {
+        if (!p) return true;
+        for (const Pass* known : unique_passes)
+            if (known == p) return true;
+        double norm = 0.0;
+        if (!pass_strict_ok(*p, is_f64, norm)) return false;
+        unique_passes.push_back(p);
+        unique_norms.push_back(norm);
+        return true;
+    };
+    const auto norm_of = [&](const Pass* p) -> double {
+        for (size_t i = 0; i < unique_passes.size(); ++i)
+            if (unique_passes[i] == p) return unique_norms[i];
+        return 1.0;
+    };
+
+    for (const Stage& st : program.stages) {
+        if (!register_pass(st.f) || !register_pass(st.g)) return BufferPtr{};
+        if (st.f) max_taps = std::max(max_taps, st.f->size);
+        if (st.g) max_taps = std::max(max_taps, st.g->size);
+        const auto ops_of = [](const Pass* p) -> uint64_t {
+            if (!p) return 0;
+            return p->symmetry == Symmetry::none ? p->size : p->size / 2 + 1;
+        };
+        const uint64_t stage_ops = ops_of(st.f) + ops_of(st.g);
+        total_ops += stage_ops;
+        const bool is_rows = st.f->inner == 1;
+        const bool is_dual = st.form == SM_FIR_FORM_SPLIT || st.form == SM_FIR_FORM_MERGE || st.form == SM_FIR_FORM_NORM;
+        if (is_f64) {
+            // Calibrated M1 Ultra branchless binary64 rates vs 16P CPU NEON.
+            const uint32_t fm = fp64_fmode_of(*st.f);
+            const double per_op_gpu = fm == 0u ? 40.0 : fm == 1u ? 38.0 : 45.0;
+            gpu_ps_per_elem += (is_rows ? 45.0 : 65.0) + per_op_gpu * static_cast<double>(stage_ops);
+            cpu_ps_per_elem += (is_rows ? 15.0 : 30.0) + (fm == 1u ? 7.2 : 9.8) * static_cast<double>(stage_ops);
+        } else {
+            // Calibrated M1 Ultra DF TG-shared rates vs 16P CPU NEON.
+            const bool byte_int = (input.dtype == SM_UINT8 || input.dtype == SM_INT8) &&
+                                  (out_dtype == SM_UINT8 || out_dtype == SM_INT8);
+            const bool wide_cols = !is_rows && st.f->size > 33;
+            const double stage_base = program.stages.size() >= 3 ? 38.0 : is_dual ? 65.0 : (is_rows ? 28.0 : 34.0);
+            const double per_op_gpu = is_dual ? 3.2 : wide_cols ? 4.2 : 1.9;
+            gpu_ps_per_elem += stage_base + per_op_gpu * static_cast<double>(stage_ops);
+            cpu_ps_per_elem += byte_int ? (28.0 + 2.5 * static_cast<double>(stage_ops))
+                                        : (32.0 + 6.8 * static_cast<double>(stage_ops));
+        }
+    }
+    if (max_taps < 5) return BufferPtr{};
+    uint64_t total_work = 0;
+    if (sm_checked_mul(elements, total_ops, &total_work) != SM_OK) total_work = UINT64_MAX;
+    if (total_work < (is_f64 ? (uint64_t{200} << 20) : (uint64_t{80} << 20))) return BufferPtr{};
+
+    const uint64_t in_es = array::dtype_size(input.dtype);
+    const uint64_t out_es = array::dtype_size(out_dtype);
+    const Stage& stage0 = program.stages[0];
+    const bool along0 = rows.along(*stage0.f);
+    const uint64_t below0 = along0 ? (stage0.f->size - 1 - stage0.f->before) : 0;
+    const uint64_t before0 = along0 ? stage0.f->before : 0;
+    const bool use_gap = along0 && rows.elements >= thick_row && rows.elements % (thick_row / 4) == 0 &&
+                         (stage0.form == SM_FIR_FORM_ONE || stage0.form == SM_FIR_FORM_SPLIT) &&
+                         std::all_of(program.stages.begin() + 1, program.stages.end(),
+                                     [](const Stage& s) { return s.a != source_slot && s.b != source_slot; });
+    const uint64_t src_row_elems = rows.elements + (use_gap ? row_gap : 0);
+
+    BufferPtr owned_src;
+    if (!use_gap) owned_src = find_owned(context, input.data, elements * in_es);
+
+    // Choose optimal hetero split [0, gpu_rows) on GPU + [gpu_rows, rows.count) on CPU.
+    const double crowding = parallel::Crowding::factor();
+    const double elems_k = static_cast<double>(elements) * 1e-3;
+    const double copy_ps = owned_src ? 0.0 : (in_es == 8 ? 22.0 : in_es == 4 ? 12.0 : in_es == 2 ? 6.0 : 4.0) * crowding;
+    const double cpu_ns = elems_k * cpu_ps_per_elem * crowding;
+    const double gpu_ns = elems_k * gpu_ps_per_elem;
+    const double copy_ns = elems_k * copy_ps;
+    constexpr double wakeup_ns = 320e3;
+
+    uint64_t gpu_rows = rows.count;
+    if (can_cpu_range && rows.count >= 64) {
+        const double raw_g = (cpu_ns - wakeup_ns) / std::max(1.0, cpu_ns + gpu_ns + copy_ns);
+        const double g_max = is_f64 ? 0.28 : 0.85;
+        const double g = std::clamp(raw_g, 0.0, g_max);
+        if (g < (is_f64 ? 0.10 : 0.18)) return BufferPtr{};
+        gpu_rows = static_cast<uint64_t>(std::llround(g * static_cast<double>(rows.count)));
+        gpu_rows = (gpu_rows / row_step) * row_step;
+        if (gpu_rows == 0) return BufferPtr{};
+        if (gpu_rows > rows.count) gpu_rows = rows.count;
+    } else if (is_f64) {
+        // Pure GPU exact FP64 is slower than 16P CPU; only run Engine B heterogeneously!
+        return BufferPtr{};
+    }
+
+    const bool wrap_along = along0 && stage0.f->mode == SM_NDIMAGE_WRAP;
+    const uint64_t gpu_in_rows =
+        (gpu_rows == rows.count || wrap_along) ? rows.count
+                                               : std::min(rows.count, std::max(gpu_rows + below0, before0 + 1));
+
+    // Resolve all needed pipelines up front.
+    for (const Stage& st : program.stages) {
+        const bool is_rows = st.f->inner == 1;
+        const uint32_t k0 = kind_of(st.f), k1 = kind_of(st.g ? st.g : st.f);
+        if (is_f64) {
+            (void)strict_fp64_pipeline(is_rows, st.form, k0, k1, fp64_fmode_of(*st.f));
+        } else {
+            const uint32_t stype = st.a == source_slot ? in_code : out_src_code;
+            (void)strict_df_pipeline(is_rows, static_cast<uint32_t>(st.f->size), st.form, k0, k1, stype, out_dst_code);
+            (void)strict_fixup_pipeline(is_rows, st.form, k0, k1, stype, out_dst_code);
+        }
+    }
+
+    GpuOperationScope operation(context, true);
+    gpu::doorbell();
+
+    // Allocate output + grab host pointer before committing GPU batch so CPU can run concurrently!
+    BufferPtr result = array::allocate(context, elements * out_es);
+    uint8_t* const result_ptr = mutable_data(result.get());
+
+    // Prepare GPU input buffer (zero-copy if already resident without gap, else fast parallel copy of [0, gpu_in_rows)).
+    BufferPtr src_scratch;
+    const sm_buffer* gpu_src = owned_src.get();
+    if (!gpu_src) {
+        src_scratch = allocate_scratch(context, gpu_in_rows * src_row_elems * in_es, Fill::scratch);
+        uint8_t* const dst_s = mutable_data(src_scratch.get());
+        const uint8_t* const src_s = static_cast<const uint8_t*>(input.data);
+        if (!use_gap) {
+            const uint64_t copy_bytes = gpu_in_rows * rows.elements * in_es;
+            parallel::parallel_ranges(copy_bytes, uint64_t{1} << 18, 64, [&](unsigned, uint64_t b, uint64_t e) {
+                std::memcpy(dst_s + b, src_s + b, e - b);
+            });
+        } else {
+            const uint64_t row_bytes = rows.elements * in_es;
+            const uint64_t dst_stride_bytes = src_row_elems * in_es;
+            parallel::parallel_ranges(gpu_in_rows, 1, 1, [&](unsigned, uint64_t r0, uint64_t r1) {
+                for (uint64_t r = r0; r < r1; ++r)
+                    std::memcpy(dst_s + r * dst_stride_bytes, src_s + r * row_bytes, row_bytes);
+            });
+        }
+        gpu_src = src_scratch.get();
+    }
+
+    // Pack weights (DF + W64 for Engine A; W64 only for Engine B).
+    uint32_t total_w = 0;
+    std::vector<std::pair<const Pass*, uint32_t>> w_offsets;
+    for (const Pass* p : unique_passes) {
+        w_offsets.push_back({p, total_w});
+        total_w += static_cast<uint32_t>(p->size);
+    }
+    const auto woff_of = [&](const Pass* p) -> uint32_t {
+        for (const auto& [kp, off] : w_offsets)
+            if (kp == p) return off;
+        return 0u;
+    };
+    BufferPtr df_w_buf, w64_buf;
+    if (is_df) {
+        df_w_buf = allocate_scratch(context, std::max<uint32_t>(1, total_w) * sizeof(SMNdimageFirDFWeight), Fill::scratch);
+        auto* dfw = reinterpret_cast<SMNdimageFirDFWeight*>(mutable_data(df_w_buf.get()));
+        for (size_t i = 0; i < unique_passes.size(); ++i) {
+            const Pass* p = unique_passes[i];
+            const uint32_t off = w_offsets[i].second;
+            for (uint64_t j = 0; j < p->size; ++j) dfw[off + j] = pack_df_w(p->weights[j]);
+        }
+    }
+    w64_buf = allocate_scratch(context, std::max<uint32_t>(1, total_w) * sizeof(SMNdimageFirW64), Fill::scratch);
+    {
+        auto* w64 = reinterpret_cast<SMNdimageFirW64*>(mutable_data(w64_buf.get()));
+        for (size_t i = 0; i < unique_passes.size(); ++i) {
+            const Pass* p = unique_passes[i];
+            const uint32_t off = w_offsets[i].second;
+            for (uint64_t j = 0; j < p->size; ++j) w64[off + j] = pack_w64(p->weights[j]);
+        }
+    }
+
+    // Fixup header (zeroed) + fixup coord buffer (Engine A only).
+    const size_t num_slots = program.stages.size();
+    BufferPtr fixup_hdr_buf = allocate_scratch(context, SM_FIR_STRICT_MAX_SLOTS * sizeof(SMNdimageFixupHeader), Fill::unfilled);
+    auto* fixup_hdr_ptr = reinterpret_cast<SMNdimageFixupHeader*>(mutable_data(fixup_hdr_buf.get()));
+    std::memset(fixup_hdr_ptr, 0, SM_FIR_STRICT_MAX_SLOTS * sizeof(SMNdimageFixupHeader));
+    BufferPtr fixup_coords_buf;
+    if (is_df) {
+        fixup_coords_buf = allocate_scratch(context, num_slots * SM_FIR_STRICT_MAX_FIXUPS * 8u, Fill::scratch);
+    }
+
+    // Choose SLC-resident band size for multi-stage 3-D volumes (e.g. 512^3).
+    uint64_t band_rows = gpu_rows;
+    const uint64_t plane_bytes = rows.elements * out_es;
+    if (program.stages.size() >= 2 && plane_bytes >= (uint64_t{1} << 18)) {
+        const uint64_t target = std::max<uint64_t>(16, (uint64_t{32} << 20) / plane_bytes);
+        band_rows = std::min(gpu_rows, (target >= 32) ? (target & ~uint64_t{31}) : uint64_t{16});
+    }
+
+    std::array<BufferPtr, max_temporaries> temps;
+    for (const Stage& st : program.stages) {
+        for (int slot : {st.d, st.e}) {
+            if (slot < first_temporary) continue;
+            BufferPtr& tb = temps[static_cast<size_t>(slot - first_temporary)];
+            if (!tb) tb = allocate_scratch(context, band_rows * rows.elements * out_es, Fill::scratch);
+        }
+    }
+
+    const bool use_flag = fir_can_wait_flag();
+    BufferPtr flag_buf;
+    volatile uint32_t* flag_ptr = nullptr;
+    uint32_t ticket = 0;
+    if (use_flag) {
+        ticket = next_fir_ticket();
+        flag_buf = allocate_scratch(context, 128, Fill::unfilled);
+        flag_ptr = reinterpret_cast<volatile uint32_t*>(mutable_data(flag_buf.get()));
+        *flag_ptr = 0;
+    }
+
+    // Encode all bands into one GPU command buffer and commit immediately.
+    const auto slack_terms = [](const Pass& pp) -> double {
+        return static_cast<double>(pp.symmetry == Symmetry::none ? pp.size : pp.size / 2 + 1);
+    };
+    gpu::Batch batch(context);
+    if (use_flag) batch.keep_resources();
+    for (uint64_t b0 = 0; b0 < gpu_rows; b0 += band_rows) {
+        const uint64_t b1 = std::min(gpu_rows, b0 + band_rows);
+        if (is_df && b0 > 0) {
+            static MTL::ComputePipelineState* const rst_pso = gpu::resolve_pipeline("sm_ndimage_fir_reset_counts");
+            const uint32_t dummy[2] = {0, 0};
+            const gpu::Binding hb = gpu::bind(fixup_hdr_buf.get(), context);
+            batch.dispatch(rst_pso, dummy, sizeof(dummy), &hb, 1, gpu::Grid{{1, 1, 1}, {32, 1, 1}});
+        }
+        for (size_t si = 0; si < program.stages.size(); ++si) {
+            const Stage& st = program.stages[si];
+            const Pass& f = *st.f;
+            const Pass* g = st.g;
+            const bool is_rows = f.inner == 1;
+            const bool along = rows.along(f);
+            const uint64_t first_block = b0 * (f.outer / rows.count);
+            const uint64_t blocks = (b1 - b0) * (f.outer / rows.count);
+
+            SMNdimageFirStrictParams p{};
+            p.length = static_cast<uint32_t>(f.length);
+            p.stride = static_cast<uint32_t>(f.inner);
+            p.source_stride = (st.a == source_slot && along) ? static_cast<uint32_t>(src_row_elems) : p.stride;
+            p.taps = static_cast<uint32_t>(f.size);
+            p.before = static_cast<uint32_t>(f.before);
+            p.mode = f.mode;
+            p.w_off[0] = woff_of(&f);
+            p.w_off[1] = woff_of(g ? g : &f);
+            p.pass_slot = static_cast<uint32_t>(si);
+            p.cval_hi = static_cast<float>(f.cval);
+            p.cval_lo = static_cast<float>(f.cval - static_cast<double>(p.cval_hi));
+            p.cval2_hi = static_cast<float>(g ? g->cval : f.cval);
+            p.cval2_lo = static_cast<float>((g ? g->cval : f.cval) - static_cast<double>(p.cval2_hi));
+            pack_double_bits(f.cval, p.cval_bits[0], p.cval_bits[1]);
+            pack_double_bits(g ? g->cval : f.cval, p.cval_bits[2], p.cval_bits[3]);
+            const double n0 = norm_of(&f), n1 = norm_of(g ? g : &f);
+            p.norm[0] = static_cast<float>(n0);
+            p.norm[1] = static_cast<float>(n1);
+            p.slack_coeff[0] = static_cast<float>((8.0 * slack_terms(f) + 16.0) * 0x1p-48 * n0);
+            p.slack_coeff[1] = static_cast<float>((8.0 * slack_terms(g ? *g : f) + 16.0) * 0x1p-48 * n1);
+            p.slack_floor = 0x1p-115f;
+            const double cm0 = f.mode == SM_NDIMAGE_CONSTANT ? std::fabs(f.cval) : 0.0;
+            const double cm1 = (g && g->mode == SM_NDIMAGE_CONSTANT) ? std::fabs(g->cval) : 0.0;
+            p.cval_mag = static_cast<float>(std::max(cm0, cm1));
+            p.max_fixups = SM_FIR_STRICT_MAX_FIXUPS;
+
+            gpu::Grid grid{};
+            if (is_rows) {
+                p.width = p.length;
+                p.first = static_cast<uint32_t>(first_block);
+                p.end = static_cast<uint32_t>(first_block + blocks);
+                if (is_f64) {
+                    grid.threads[0] = 64; grid.threads[1] = 4; grid.threads[2] = 1;
+                    grid.groups[0] = (f.length + 63) / 64;
+                    grid.groups[1] = (blocks + 3) / 4;
+                    grid.groups[2] = 1;
+                } else {
+                    grid.threads[0] = 32; grid.threads[1] = 8; grid.threads[2] = 1;
+                    grid.groups[0] = (f.length + 127) / 128;
+                    grid.groups[1] = (blocks + 7) / 8;
+                    grid.groups[2] = 1;
+                }
+            } else {
+                p.width = p.stride;
+                p.first = along ? static_cast<uint32_t>(b0) : 0u;
+                p.end = along ? static_cast<uint32_t>(b1) : p.length;
+                p.first_z = along ? 0u : static_cast<uint32_t>(first_block);
+                if (is_f64) {
+                    grid.threads[0] = 16; grid.threads[1] = 16; grid.threads[2] = 1;
+                    grid.groups[0] = (f.inner + 15) / 16;
+                    grid.groups[1] = (p.end - p.first + 15) / 16;
+                    grid.groups[2] = along ? 1 : blocks;
+                } else {
+                    grid.threads[0] = 32; grid.threads[1] = 8; grid.threads[2] = 1;
+                    grid.groups[0] = (f.inner + 31) / 32;
+                    grid.groups[1] = (p.end - p.first + 31) / 32;
+                    grid.groups[2] = along ? 1 : blocks;
+                }
+            }
+
+            const int slots[4] = {st.a, st.b, st.d, st.e};
+            const sm_buffer* bufs[4] = {};
+            for (int i = 0; i < 4; ++i) {
+                if (slots[i] == source_slot) {
+                    bufs[i] = gpu_src;
+                } else if (slots[i] >= first_temporary) {
+                    p.skip[i] = static_cast<uint32_t>(b0 * rows.elements);
+                    bufs[i] = temps[static_cast<size_t>(slots[i] - first_temporary)].get();
+                } else {
+                    bufs[i] = result.get();
+                }
+            }
+            const uint32_t k0 = kind_of(st.f), k1 = kind_of(st.g ? st.g : st.f);
+            if (is_f64) {
+                const gpu::Binding binds[6] = {
+                    gpu::bind(bufs[0], context), gpu::bind(bufs[1], context),
+                    gpu::bind(bufs[2], context), gpu::bind(bufs[3], context),
+                    gpu::bind(w64_buf.get(), context), gpu::bind(fixup_hdr_buf.get(), context),
+                };
+                batch.dispatch(strict_fp64_pipeline(is_rows, st.form, k0, k1, fp64_fmode_of(f)),
+                               &p, sizeof(p), binds, 6, grid);
+            } else {
+                const uint32_t stype = st.a == source_slot ? in_code : out_src_code;
+                const gpu::Binding binds_df[7] = {
+                    gpu::bind(bufs[0], context), gpu::bind(bufs[1], context),
+                    gpu::bind(bufs[2], context), gpu::bind(bufs[3], context),
+                    gpu::bind(df_w_buf.get(), context), gpu::bind(fixup_hdr_buf.get(), context),
+                    gpu::bind(fixup_coords_buf.get(), context),
+                };
+                batch.dispatch(strict_df_pipeline(is_rows, p.taps, st.form, k0, k1, stype, out_dst_code),
+                               &p, sizeof(p), binds_df, 7, grid);
+                const gpu::Binding binds_fix[7] = {
+                    gpu::bind(bufs[0], context), gpu::bind(bufs[1], context),
+                    gpu::bind(bufs[2], context), gpu::bind(bufs[3], context),
+                    gpu::bind(w64_buf.get(), context), gpu::bind(fixup_hdr_buf.get(), context),
+                    gpu::bind(fixup_coords_buf.get(), context),
+                };
+                batch.dispatch(strict_fixup_pipeline(is_rows, st.form, k0, k1, stype, out_dst_code),
+                               &p, sizeof(p), binds_fix, 7, gpu::Grid{{64, 1, 1}, {128, 1, 1}});
+            }
+        }
+    }
+    if (use_flag) {
+        static MTL::ComputePipelineState* const sig_pso = gpu::resolve_pipeline("sm_gate_signal");
+        const SMGateParams gp{ticket, 0};
+        const gpu::Binding gb = gpu::bind(flag_buf.get(), context);
+        batch.dispatch(sig_pso, &gp, sizeof(gp), &gb, 1, gpu::Grid{{1, 1, 1}, {1, 1, 1}});
+    }
+    batch.commit();
+
+    // Concurrently execute CPU exact engine on [gpu_rows, rows.count)!
+    bool cpu_tail_ok = true;
+    if (gpu_rows < rows.count) {
+        cpu_tail_ok = run_cpu_range(result_ptr, gpu_rows, rows.count);
+    }
+
+    if (use_flag) {
+        batch.wait_flag(flag_ptr, ticket);
+#if defined(__aarch64__)
+        __builtin_arm_dmb(0xF);
+#endif
+    } else {
+        batch.wait();
+    }
+
+    bool overflow = false;
+    for (size_t s = 0; s < num_slots; ++s) {
+        if (fixup_hdr_ptr[s].overflow != 0u) {
+            overflow = true;
+            break;
+        }
+    }
+    if (!cpu_tail_ok) return BufferPtr{};
+    if (overflow) {
+        if (!can_cpu_range || !run_cpu_range(result_ptr, 0, gpu_rows)) return BufferPtr{};
+    }
+    operation.complete();
+    return result;
+}
+} // namespace
+
+BufferPtr run_strict_linear(sm_context* context, const Plan& plan, const sm_array& input) {
+    const uint32_t out_dtype = plan.out_dtype ? plan.out_dtype : plan.dtype;
+    const Rows rows(plan.shape);
+    Program program;
+    if (!build_strict_plan(plan, rows, program)) return BufferPtr{};
+    const size_t stages = fused_stages(plan.shape, plan.passes);
+    const bool can_range = stages > 0 && plan.shape.ndim >= 2 && plan.shape.dims[0] == rows.count;
+    return run_strict_impl(context, plan.shape, input, out_dtype, program, rows, can_range,
+                           [&](void* out_ptr, uint64_t r0, uint64_t r1) -> bool {
+                               if (!can_range) return false;
+                               BufferPtr sub_scratch;
+                               if (stages > 1) {
+                                   const uint64_t sub_bytes = (r1 - r0) * rows.elements * array::dtype_size(out_dtype);
+                                   sub_scratch = allocate_scratch(context, sub_bytes, Fill::scratch);
+                               }
+                               run_fused_range(plan.shape, plan.passes, plan.dtype, out_dtype, input.data, out_ptr,
+                                               sub_scratch ? mutable_data(sub_scratch.get()) : nullptr, r0, r1);
+                               return true;
+                           });
+}
+
+BufferPtr run_strict_linear_composite(sm_context* context, const CompositePlan& plan, const sm_array& input) {
+    const bool is_f64 = input.dtype == SM_FLOAT64 && plan.out_dtype == SM_FLOAT64;
+    const Rows rows(plan.shape);
+    Program program;
+    if (!build_strict_composite(plan, rows, program, is_f64)) return BufferPtr{};
+    const bool is_norm = plan.combine_op == SM_NDIMAGE_COMBINE_SQRT_SUM_SQ;
+    const std::vector<Combine> combine = is_norm ? std::vector<Combine>{Combine::square, Combine::square_add_sqrt}
+                                                 : std::vector<Combine>{Combine::write, Combine::add};
+    const bool can_range = plan.shape.ndim == 2 && plan.shape.dims[0] == rows.count;
+    return run_strict_impl(context, plan.shape, input, plan.out_dtype, program, rows, can_range,
+                           [&](void* out_ptr, uint64_t r0, uint64_t r1) -> bool {
+                               if (!can_range) return false;
+                               return run_fused_composite_range(plan.shape, plan.chains, combine, plan.in_dtype,
+                                                                plan.out_dtype, input.data, out_ptr,
+                                                                [](size_t) -> void* { return nullptr; }, r0, r1);
+                           });
 }
 } // namespace sm::detail::ndimage

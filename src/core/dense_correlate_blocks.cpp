@@ -356,7 +356,115 @@ void kernel_2rows(const std::vector<Run<T>>& runs, const T* const* rows, int64_t
     }
 }
 template<class T>
-using Kernel2 = void (*)(const std::vector<Run<T>>&, const T* const*, int64_t, int64_t, void*, void*) noexcept;
+using Kernel2 = bool (*)(const std::vector<Run<T>>&, const T* const*, int64_t, int64_t, void*, void*) noexcept;
+
+// Wrap void kernel_2rows into bool-returning Kernel2 (always finite for non-grouped).
+template<class T, class Sink, int Fixed>
+bool kernel_2rows_wrap(const std::vector<Run<T>>& runs, const T* const* rows, int64_t column, int64_t count,
+                       void* target0, void* target1) noexcept {
+    kernel_2rows<T, Sink, Fixed>(runs, rows, column, count, target0, target1);
+    return true;
+}
+
+// 2-row vertically fused grouped-4 FIR micro-step (exact SciPy signal.convolve2d / correlate2d order!).
+// Evaluates 8 vectors x 2 rows = 16 accumulators with shared L1 loads (zero register spills!).
+template<class T, int Dir, bool Dual, int Vecs>
+SM_INLINE void fir_run_2rows(const T* x, const T* w0, typename Simd<T>::V* s0,
+                             const T* w1, typename Simd<T>::V* s1, uint32_t width) noexcept {
+    using S = Simd<T>;
+    using V = typename S::V;
+    uint32_t left = width;
+    for (; left >= 4; left -= 4, x += 4 * Dir, w0 += 4, w1 += 4) {
+        const V wa0 = S::load(w0);
+        const V wa2 = S::N == 2 ? S::load(w0 + 2) : wa0;
+        const V wb0 = Dual ? S::load(w1) : wa0;
+        const V wb2 = Dual ? (S::N == 2 ? S::load(w1 + 2) : wb0) : wa2;
+        for (int i = 0; i < Vecs; ++i) {
+            const T* p = x + i * S::N;
+            const V v1 = S::load(p + Dir);
+            V g0 = S::template mul<1>(v1, wa0);
+            V g1 = Dual ? S::template mul<1>(v1, wb0) : g0;
+            const V v0 = S::load(p);
+            g0 = S::template fma<0>(g0, v0, wa0);
+            if constexpr (Dual) g1 = S::template fma<0>(g1, v0, wb0);
+            const V v2 = S::load(p + 2 * Dir);
+            g0 = S::template fma<2 % S::N>(g0, v2, wa2);
+            if constexpr (Dual) g1 = S::template fma<2 % S::N>(g1, v2, wb2);
+            const V v3 = S::load(p + 3 * Dir);
+            g0 = S::template fma<3 % S::N>(g0, v3, wa2);
+            if constexpr (Dual) g1 = S::template fma<3 % S::N>(g1, v3, wb2);
+            s0[i] = S::add(s0[i], g0);
+            if constexpr (Dual) s1[i] = S::add(s1[i], g1);
+        }
+    }
+    if (left > 0) {
+        const V wa0 = S::load(w0);
+        const V wa2 = (S::N == 2 && left > 2) ? S::load(w0 + 2) : wa0;
+        const V wb0 = Dual ? S::load(w1) : wa0;
+        const V wb2 = Dual ? ((S::N == 2 && left > 2) ? S::load(w1 + 2) : wb0) : wa2;
+        for (int i = 0; i < Vecs; ++i) {
+            const T* p = x + i * S::N;
+            const V v0 = S::load(p);
+            s0[i] = S::template fma<0>(s0[i], v0, wa0);
+            if constexpr (Dual) s1[i] = S::template fma<0>(s1[i], v0, wb0);
+            if (left > 1) {
+                const V v1 = S::load(p + Dir);
+                s0[i] = S::template fma<1>(s0[i], v1, wa0);
+                if constexpr (Dual) s1[i] = S::template fma<1>(s1[i], v1, wb0);
+            }
+            if (left > 2) {
+                const V v2 = S::load(p + 2 * Dir);
+                s0[i] = S::template fma<2 % S::N>(s0[i], v2, wa2);
+                if constexpr (Dual) s1[i] = S::template fma<2 % S::N>(s1[i], v2, wb2);
+            }
+        }
+    }
+}
+
+template<class T, class Sink, int Dir>
+bool kernel_fir_2rows(const std::vector<Run<T>>& runs, const T* const* rows, int64_t column, int64_t count,
+                      void* target0, void* target1) noexcept {
+    using S = Simd<T>;
+    using V = typename S::V;
+    constexpr int64_t four = 4 * S::N;
+    constexpr int64_t eight = 8 * S::N;
+    auto* out0 = static_cast<typename Sink::Type*>(target0);
+    auto* out1 = static_cast<typename Sink::Type*>(target1);
+    const size_t H = runs.size();
+    const uint32_t rw = runs[0].count;
+    V invalid = S::zero();
+    for (; count >= eight; count -= eight, column += eight, out0 += eight, out1 += eight) {
+        V s0[8], s1[8];
+        for (int i = 0; i < 8; ++i) s0[i] = s1[i] = S::zero();
+        fir_run_2rows<T, Dir, false, 8>(rows[0] + column, runs[0].weights, s0, nullptr, nullptr, rw);
+        for (size_t r = 1; r < H; ++r)
+            fir_run_2rows<T, Dir, true, 8>(rows[r] + column, runs[r].weights, s0, runs[r - 1].weights, s1, rw);
+        fir_run_2rows<T, Dir, false, 8>(rows[H] + column, runs[H - 1].weights, s1, nullptr, nullptr, rw);
+        Sink::put(out0, s0[0], s0[1], s0[2], s0[3]);
+        Sink::put(out0 + four, s0[4], s0[5], s0[6], s0[7]);
+        Sink::put(out1, s1[0], s1[1], s1[2], s1[3]);
+        Sink::put(out1 + four, s1[4], s1[5], s1[6], s1[7]);
+        for (int i = 0; i < 8; ++i) {
+            invalid = S::template fma<0>(invalid, s0[i], S::zero());
+            invalid = S::template fma<0>(invalid, s1[i], S::zero());
+        }
+    }
+    if (count >= four) {
+        V s0[4], s1[4];
+        for (int i = 0; i < 4; ++i) s0[i] = s1[i] = S::zero();
+        fir_run_2rows<T, Dir, false, 4>(rows[0] + column, runs[0].weights, s0, nullptr, nullptr, rw);
+        for (size_t r = 1; r < H; ++r)
+            fir_run_2rows<T, Dir, true, 4>(rows[r] + column, runs[r].weights, s0, runs[r - 1].weights, s1, rw);
+        fir_run_2rows<T, Dir, false, 4>(rows[H] + column, runs[H - 1].weights, s1, nullptr, nullptr, rw);
+        Sink::put(out0, s0[0], s0[1], s0[2], s0[3]);
+        Sink::put(out1, s1[0], s1[1], s1[2], s1[3]);
+        for (int i = 0; i < 4; ++i) {
+            invalid = S::template fma<0>(invalid, s0[i], S::zero());
+            invalid = S::template fma<0>(invalid, s1[i], S::zero());
+        }
+    }
+    return !S::any_nan(invalid);
+}
 
 // ---- the work -------------------------------------------------------------------
 // Rows of taps with the same offsets along all axes but the last two read
@@ -389,6 +497,7 @@ struct Stage {
     Kernel2<T> plain2 = nullptr; // 2-row vertically fused kernels (when consecutive 2-D stencil)
     Kernel2<T> into2 = nullptr;
     bool two_rows = false;
+    bool two_rows_rev = false; // true for grouped Dir == -1 (convolve2d)
     RowOps in, out;
     bool grouped = false;
     const uint8_t* source = nullptr;
@@ -570,23 +679,32 @@ private:
             for (; y + 1 < y1; y += 2, out += 2 * out_row_bytes) {
                 fill(0, y + g_high);
                 fill(0, y + g_high + 1);
-                for (size_t r = 0; r <= H; ++r)
-                    starts_[r] = table_[entry(0, y + g_low + static_cast<int64_t>(r))] + col_off;
+                if (st_.two_rows_rev) {
+                    for (size_t r = 0; r <= H; ++r)
+                        starts_[r] = table_[entry(0, y + 1 + g_high - static_cast<int64_t>(r))] + col_off;
+                } else {
+                    for (size_t r = 0; r <= H; ++r)
+                        starts_[r] = table_[entry(0, y + g_low + static_cast<int64_t>(r))] + col_off;
+                }
                 uint8_t* out1 = out + out_row_bytes;
+                uint8_t* dst_a = st_.two_rows_rev ? out1 : out;
+                uint8_t* dst_b = st_.two_rows_rev ? out : out1;
+                bool finite = true;
                 if (st_.into2) {
                     const int64_t whole = whole_units<T>(count);
-                    if (whole) st_.into2(st_.runs, starts_, tile.begin, whole, out, out1);
+                    if (whole) finite = st_.into2(st_.runs, starts_, tile.begin, whole, dst_a, dst_b);
                     if (whole < count) {
-                        st_.plain2(st_.runs, starts_, tile.begin + whole, unit<T>, values_, values_ + val_stride);
-                        store_from(values_, out + static_cast<size_t>(whole) * st_.out.size, count - whole);
-                        store_from(values_ + val_stride, out1 + static_cast<size_t>(whole) * st_.out.size, count - whole);
+                        finite &= st_.plain2(st_.runs, starts_, tile.begin + whole, unit<T>, values_, values_ + val_stride);
+                        store_from(values_, dst_a + static_cast<size_t>(whole) * st_.out.size, count - whole);
+                        store_from(values_ + val_stride, dst_b + static_cast<size_t>(whole) * st_.out.size, count - whole);
                     }
                 } else {
                     const int64_t padded = whole_units<T>(count + unit<T> - 1);
-                    st_.plain2(st_.runs, starts_, tile.begin, padded, values_, values_ + val_stride);
-                    store_from(values_, out, count);
-                    store_from(values_ + val_stride, out1, count);
+                    finite = st_.plain2(st_.runs, starts_, tile.begin, padded, values_, values_ + val_stride);
+                    store_from(values_, dst_a, count);
+                    store_from(values_ + val_stride, dst_b, count);
                 }
+                if (!finite) throw Error(SM_ENOTSUP, "strict FIR delegates nonfinite results to SciPy");
             }
         }
         for (; y < y1; ++y, out += out_row_bytes) {
@@ -642,18 +760,25 @@ void set_kernels(Stage<T>& st, uint32_t out_dtype, bool stream) {
                 st.into = stream ? &kernel<T, cpu::FloatsStreamed, Grouped, Dir, KFixed>
                                  : &kernel<T, cpu::Floats, Grouped, Dir, KFixed>;
         if constexpr (!Grouped && Dir == 1) {
-            st.plain2 = &kernel_2rows<T, cpu::Doubles, Fixed>;
+            st.plain2 = &kernel_2rows_wrap<T, cpu::Doubles, Fixed>;
             if (out_dtype == SM_FLOAT64)
-                st.into2 = stream ? &kernel_2rows<T, cpu::DoublesStreamed, Fixed> : st.plain2;
+                st.into2 = stream ? &kernel_2rows_wrap<T, cpu::DoublesStreamed, Fixed> : st.plain2;
             else if (out_dtype == SM_FLOAT32)
-                st.into2 = stream ? &kernel_2rows<T, cpu::FloatsStreamed, Fixed> : &kernel_2rows<T, cpu::Floats, Fixed>;
+                st.into2 = stream ? &kernel_2rows_wrap<T, cpu::FloatsStreamed, Fixed> : &kernel_2rows_wrap<T, cpu::Floats, Fixed>;
+        } else if constexpr (Grouped) {
+            st.plain2 = &kernel_fir_2rows<T, cpu::Doubles, Dir>;
+            if (out_dtype == SM_FLOAT64)
+                st.into2 = stream ? &kernel_fir_2rows<T, cpu::DoublesStreamed, Dir> : st.plain2;
         }
     } else {
         st.plain = &kernel<T, FloatRow, Grouped, Dir, KFixed>;
         st.into = stream ? &kernel<T, FloatRowStreamed, Grouped, Dir, KFixed> : st.plain;
         if constexpr (!Grouped && Dir == 1) {
-            st.plain2 = &kernel_2rows<T, FloatRow, Fixed>;
-            st.into2 = stream ? &kernel_2rows<T, FloatRowStreamed, Fixed> : st.plain2;
+            st.plain2 = &kernel_2rows_wrap<T, FloatRow, Fixed>;
+            st.into2 = stream ? &kernel_2rows_wrap<T, FloatRowStreamed, Fixed> : st.plain2;
+        } else if constexpr (Grouped) {
+            st.plain2 = &kernel_fir_2rows<T, FloatRow, Dir>;
+            st.into2 = stream ? &kernel_fir_2rows<T, FloatRowStreamed, Dir> : st.plain2;
         }
     }
 }
@@ -674,7 +799,8 @@ void choose_kernels(Stage<T>& st, uint32_t out_dtype, bool stream) {
 
 // The taps' runs are in place: the rest of the stage, and the sweep.
 template<class T>
-bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* output, void (*enter_lane)()) {
+bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* output, void (*enter_lane)(),
+               uint64_t row_begin = 0, uint64_t row_end = UINT64_MAX) {
     const uint32_t ndim = spec.out_shape.ndim;
     st.spec = &spec;
     st.source = static_cast<const uint8_t*>(input);
@@ -691,22 +817,25 @@ bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* o
     for (int32_t d = static_cast<int32_t>(ndim) - 2; d >= 0; --d)
         st.stride[d] = st.stride[d + 1] * static_cast<int64_t>(spec.in_shape.dims[d + 1]);
     const bool can_two_rows =
-        !st.grouped && st.plain2 && st.groups.size() == 1 && st.lines == 1 &&
+        st.plain2 && st.groups.size() == 1 && st.lines == 1 &&
         st.runs.size() >= 2 && static_cast<int64_t>(st.runs.size()) == st.groups[0].span() &&
         st.rows >= 2;
     if (can_two_rows) {
-        bool ok = true;
+        bool ok_fwd = true, ok_rev = st.grouped;
         const int64_t col0 = st.runs[0].column;
-        const int64_t low0 = st.groups[0].low;
+        const int64_t low0 = st.groups[0].low, high0 = st.groups[0].high;
         const uint32_t cnt0 = st.runs[0].count;
         for (size_t r = 0; r < st.runs.size(); ++r) {
             if (st.runs[r].row != r || st.runs[r].column != col0 || st.runs[r].count != cnt0 ||
-                st.tap_rows[r].group != 0 || st.tap_rows[r].row != low0 + static_cast<int64_t>(r)) {
-                ok = false;
+                st.tap_rows[r].group != 0) {
+                ok_fwd = ok_rev = false;
                 break;
             }
+            if (st.tap_rows[r].row != low0 + static_cast<int64_t>(r)) ok_fwd = false;
+            if (st.tap_rows[r].row != high0 - static_cast<int64_t>(r)) ok_rev = false;
         }
-        st.two_rows = ok;
+        st.two_rows = ok_fwd || ok_rev;
+        st.two_rows_rev = !ok_fwd && ok_rev;
     }
     const size_t extra_slot = st.two_rows ? 1 : 0;
     for (Group& group : st.groups) {
@@ -728,15 +857,19 @@ bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* o
     if (st.entries * static_cast<size_t>(st.widest + st.most - st.least) > size_t{1} << 27) return false;
     st.prefetch_rows = cpu::rows_ahead(st.widest * static_cast<int64_t>(st.in.size));
 
+    const uint64_t r0 = row_end == UINT64_MAX ? 0 : row_begin;
+    const uint64_t r1 = row_end == UINT64_MAX ? static_cast<uint64_t>(st.rows) : std::min<uint64_t>(row_end, static_cast<uint64_t>(st.rows));
+    if (r0 >= r1) return true;
+    const uint64_t sections = spec.out_shape.elements / static_cast<uint64_t>(st.rows) / static_cast<uint64_t>(st.columns);
     uint64_t work = 0, taps = 0;
     for (const Run<T>& run : st.runs) taps += run.count;
-    if (sm_checked_mul(spec.out_shape.elements, taps, &work) != SM_OK) work = UINT64_MAX;
+    if (sm_checked_mul(sections * (r1 - r0) * static_cast<uint64_t>(st.columns), taps, &work) != SM_OK) work = UINT64_MAX;
     const unsigned lanes =
         static_cast<unsigned>(std::clamp<uint64_t>(work / min_work_per_lane, 1, parallel::hardware_lanes()));
     cpu::Grid grid;
-    grid.rows = static_cast<uint64_t>(st.rows);
+    grid.rows = r1 - r0;
     grid.columns = st.columns;
-    grid.sections = spec.out_shape.elements / grid.rows / static_cast<uint64_t>(st.columns);
+    grid.sections = sections;
     grid.tiles = st.tiles.size();
     grid.operations = taps;
     grid.neighbours = st.entries > st.groups.size();
@@ -747,7 +880,7 @@ bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* o
         for (cpu::Schedule::Block block; schedule.next(block);) {
             for (uint64_t at = block.begin; at < block.end;) {
                 const uint64_t row = at % grid.rows, last = std::min(row + (block.end - at), grid.rows);
-                lane.run(at / grid.rows, static_cast<int64_t>(row), static_cast<int64_t>(last), block.k0, block.k1);
+                lane.run(at / grid.rows, static_cast<int64_t>(r0 + row), static_cast<int64_t>(r0 + last), block.k0, block.k1);
                 at += last - row;
             }
         }
@@ -756,7 +889,8 @@ bool run_stage(Stage<T>& st, const StencilSpec& spec, const void* input, void* o
 }
 
 template<class T>
-bool run_taps(const StencilSpec& spec, const TapTable& table, const void* input, void* output) {
+bool run_taps(const StencilSpec& spec, const TapTable& table, const void* input, void* output,
+              uint64_t row_begin = 0, uint64_t row_end = UINT64_MAX) {
     Stage<T> st;
     StencilSpec view = spec;  // the arrays as the lanes see them
     const uint32_t last = spec.out_shape.ndim - 1;
@@ -815,7 +949,7 @@ bool run_taps(const StencilSpec& spec, const TapTable& table, const void* input,
         return false;
     const bool stream = spec.out_shape.elements * array::dtype_size(spec.out_dtype) >= cpu::least_streamed;
     choose_kernels<T, false, 1>(st, spec.out_dtype, stream);
-    return run_stage(st, view, input, output, nullptr);
+    return run_stage(st, view, input, output, nullptr, row_begin, row_end);
 }
 // ---- Bounded float32 NEON exact-rounding engine for 2-D u8/i8 strict dense ----
 struct ByteDenseRun {
@@ -1002,12 +1136,16 @@ SM_INLINE void load_u8i8_to_f32(const uint8_t* raw, float* dst, size_t n) noexce
 }
 
 template<class InT, class OutT>
-bool run_byte_dense_strict_impl(const StencilSpec& spec, const TapTable& table, const void* input, void* output) {
+bool run_byte_dense_strict_impl(const StencilSpec& spec, const TapTable& table, const void* input, void* output,
+                                uint64_t row_begin = 0, uint64_t row_end = UINT64_MAX) {
     const int64_t H = static_cast<int64_t>(spec.out_shape.dims[0]);
     const int64_t W = static_cast<int64_t>(spec.out_shape.dims[1]);
     const int64_t in_H = static_cast<int64_t>(spec.in_shape.dims[0]);
     const int64_t in_W = static_cast<int64_t>(spec.in_shape.dims[1]);
     if (H < 4 || W < 32) return false;
+    const uint64_t r0 = row_end == UINT64_MAX ? 0 : row_begin;
+    const uint64_t r1 = row_end == UINT64_MAX ? static_cast<uint64_t>(H) : std::min<uint64_t>(row_end, static_cast<uint64_t>(H));
+    if (r0 >= r1) return true;
 
     double max_in = std::is_same_v<InT, int8_t> ? 128.0 : 255.0;
     const bool has_const = spec.mode[0] == Constant || spec.mode[1] == Constant;
@@ -1073,10 +1211,10 @@ bool run_byte_dense_strict_impl(const StencilSpec& spec, const TapTable& table, 
     const int64_t prefetch_rows = cpu::rows_ahead(widest);
 
     uint64_t work = 0;
-    if (sm_checked_mul(spec.out_shape.elements, static_cast<uint64_t>(K), &work) != SM_OK) work = UINT64_MAX;
+    if (sm_checked_mul((r1 - r0) * static_cast<uint64_t>(W), static_cast<uint64_t>(K), &work) != SM_OK) work = UINT64_MAX;
     const unsigned lanes = static_cast<unsigned>(std::clamp<uint64_t>(work / min_work_per_lane, 1, parallel::hardware_lanes()));
     cpu::Grid grid;
-    grid.rows = static_cast<uint64_t>(H);
+    grid.rows = r1 - r0;
     grid.columns = W;
     grid.sections = 1;
     grid.tiles = tiles.size();
@@ -1114,7 +1252,7 @@ bool run_byte_dense_strict_impl(const StencilSpec& spec, const TapTable& table, 
         std::vector<const float*> win_p(ring_rows);
 
         for (cpu::Schedule::Block block; schedule.next(block);) {
-            const int64_t y0 = static_cast<int64_t>(block.begin), y1 = static_cast<int64_t>(block.end);
+            const int64_t y0 = static_cast<int64_t>(r0 + block.begin), y1 = static_cast<int64_t>(r0 + block.end);
             for (size_t k = block.k0; k < block.k1; ++k) {
                 const Tile& tl = tiles[k];
                 const int64_t from = tl.begin + low_x, to = tl.end + high_x;
@@ -1542,7 +1680,7 @@ void run_single_rows_sink(const StencilSpec& spec, const TapTable& table, const 
     const bool track_f64 = report != nullptr && spec.in_dtype == SM_FLOAT64;
     const bool track_f32 = report != nullptr && spec.in_dtype == SM_FLOAT32;
     const bool track_any = track_f64 || track_f32;
-    const bool direct_f32 = spec.in_dtype == SM_FLOAT32 && report == nullptr;
+    const bool direct_f32 = spec.in_dtype == SM_FLOAT32;
 
     using K2Fn = void (*)(const std::vector<ByteDenseRun>&, const float* const*, int64_t, int64_t, void*, void*) noexcept;
     const K2Fn k2 = fixed_w == 3 ? &single_kernel_2rows<Sink, 3>
@@ -1627,7 +1765,46 @@ void run_single_rows_sink(const StencilSpec& spec, const TapTable& table, const 
                         if (l < r) cpu::prefetch(src_base + (static_cast<size_t>(ry + prefetch_rows) * static_cast<size_t>(in_W) + static_cast<size_t>(l)) * in_es,
                                                  static_cast<size_t>(r - l) * in_es);
                     }
-                    if (use_direct) { table_p[sl] = reinterpret_cast<const float*>(row); return; }
+                    if (use_direct) {
+                        const float* fp = reinterpret_cast<const float*>(row);
+                        if (track_f32) {
+                            // Read-only NEON peak/nonfinite scan directly from source (zero ring copies!).
+                            const float* scan = fp + from;
+                            const size_t len = static_cast<size_t>(to - from);
+                            uint32x4_t vmax_f = vdupq_n_u32(0), vnf = vdupq_n_u32(0);
+                            const uint32x4_t exp_m = vdupq_n_u32(0x7F800000u), abs_m = vdupq_n_u32(0x7FFFFFFFu);
+                            size_t i = 0;
+                            for (; i + 16 <= len; i += 16) {
+                                const uint32x4_t u0 = vandq_u32(vreinterpretq_u32_f32(vld1q_f32(scan + i)), abs_m);
+                                const uint32x4_t u1 = vandq_u32(vreinterpretq_u32_f32(vld1q_f32(scan + i + 4)), abs_m);
+                                const uint32x4_t u2 = vandq_u32(vreinterpretq_u32_f32(vld1q_f32(scan + i + 8)), abs_m);
+                                const uint32x4_t u3 = vandq_u32(vreinterpretq_u32_f32(vld1q_f32(scan + i + 12)), abs_m);
+                                const uint32x4_t nf0 = vcgeq_u32(u0, exp_m), nf1 = vcgeq_u32(u1, exp_m);
+                                const uint32x4_t nf2 = vcgeq_u32(u2, exp_m), nf3 = vcgeq_u32(u3, exp_m);
+                                vnf = vorrq_u32(vnf, vorrq_u32(vorrq_u32(nf0, nf1), vorrq_u32(nf2, nf3)));
+                                vmax_f = vmaxq_u32(vmax_f, vmaxq_u32(vmaxq_u32(vbicq_u32(u0, nf0), vbicq_u32(u1, nf1)),
+                                                                     vmaxq_u32(vbicq_u32(u2, nf2), vbicq_u32(u3, nf3))));
+                            }
+                            for (; i + 4 <= len; i += 4) {
+                                const uint32x4_t u = vandq_u32(vreinterpretq_u32_f32(vld1q_f32(scan + i)), abs_m);
+                                const uint32x4_t nf = vcgeq_u32(u, exp_m);
+                                vnf = vorrq_u32(vnf, nf);
+                                vmax_f = vmaxq_u32(vmax_f, vbicq_u32(u, nf));
+                            }
+                            const uint32_t mf32 = vmaxvq_u32(vmax_f);
+                            float fmax = 0.0f;
+                            std::memcpy(&fmax, &mf32, 4);
+                            const double dmax = static_cast<double>(fmax);
+                            uint64_t dbits = 0;
+                            std::memcpy(&dbits, &dmax, 8);
+                            if (dbits > pk.max_finite_bits) pk.max_finite_bits = dbits;
+                            if (dbits > pk.max_mag_bits) pk.max_mag_bits = dbits;
+                            if (vmaxvq_u32(vnf) != 0) pk.has_nonfinite = true;
+                            for (; i < len; ++i) track_scalar_f32(scan[i], pk);
+                        }
+                        table_p[sl] = fp;
+                        return;
+                    }
                     float* dst_r = ring + sl * pitch;
                     int64_t p = from;
                     for (; p < std::min<int64_t>(to, 0); ++p) {
@@ -1717,24 +1894,30 @@ void run_single_rows_sink(const StencilSpec& spec, const TapTable& table, const 
 } // namespace
 
 bool run_blocks(const StencilSpec& spec, const TapTable& table, const void* input, void* output) {
+    return run_blocks_rows(spec, table, input, output, 0, UINT64_MAX);
+}
+
+bool run_blocks_rows(const StencilSpec& spec, const TapTable& table, const void* input, void* output,
+                     uint64_t row_begin, uint64_t row_end) {
     if (!spec.in_shape.elements || !spec.out_shape.elements || table.taps.empty() || table.is_complex_weights ||
         !array::is_real(spec.in_dtype) || !array::is_real(spec.out_dtype))
         return false;
+    if (row_end != UINT64_MAX && spec.out_shape.ndim != 2) return false;
     // Taps that skip the outside rather than read a constant there.
     if (spec.omit_oob && !table.all_interior) return false;
     if (spec.cpu_accum == AccumMode::InputDtype && spec.in_dtype == SM_FLOAT32 && spec.out_dtype == SM_FLOAT32)
-        return run_taps<float>(spec, table, input, output);
+        return run_taps<float>(spec, table, input, output, row_begin, row_end);
     if (spec.cpu_accum == AccumMode::Double && spec.in_shape.ndim == 2 &&
         (spec.in_dtype == SM_UINT8 || spec.in_dtype == SM_INT8) &&
         (spec.out_dtype == SM_UINT8 || spec.out_dtype == SM_INT8)) {
         const bool ok = spec.in_dtype == SM_UINT8
-                            ? (spec.out_dtype == SM_UINT8 ? run_byte_dense_strict_impl<uint8_t, uint8_t>(spec, table, input, output)
-                                                          : run_byte_dense_strict_impl<uint8_t, int8_t>(spec, table, input, output))
-                            : (spec.out_dtype == SM_UINT8 ? run_byte_dense_strict_impl<int8_t, uint8_t>(spec, table, input, output)
-                                                          : run_byte_dense_strict_impl<int8_t, int8_t>(spec, table, input, output));
+                            ? (spec.out_dtype == SM_UINT8 ? run_byte_dense_strict_impl<uint8_t, uint8_t>(spec, table, input, output, row_begin, row_end)
+                                                          : run_byte_dense_strict_impl<uint8_t, int8_t>(spec, table, input, output, row_begin, row_end))
+                            : (spec.out_dtype == SM_UINT8 ? run_byte_dense_strict_impl<int8_t, uint8_t>(spec, table, input, output, row_begin, row_end)
+                                                          : run_byte_dense_strict_impl<int8_t, int8_t>(spec, table, input, output, row_begin, row_end));
         if (ok) return true;
     }
-    return run_taps<double>(spec, table, input, output);
+    return run_taps<double>(spec, table, input, output, row_begin, row_end);
 }
 
 bool run_single_rows(const StencilSpec& spec, const TapTable& table, const void* input, void* output,
@@ -1848,6 +2031,7 @@ bool run_fir_blocks(const StencilSpec& spec, const void* input, void* output, bo
 }
 #else
 bool run_blocks(const StencilSpec&, const TapTable&, const void*, void*) { return false; }
+bool run_blocks_rows(const StencilSpec&, const TapTable&, const void*, void*, uint64_t, uint64_t) { return false; }
 bool run_single_rows(const StencilSpec&, const TapTable&, const void*, void*, uint64_t, uint64_t, array::ConvertReport*) { return false; }
 bool run_fir_blocks(const StencilSpec&, const void*, void*, bool, void (*)()) { return false; }
 #endif

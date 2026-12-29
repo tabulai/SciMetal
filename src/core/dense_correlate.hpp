@@ -108,6 +108,9 @@ inline int64_t extend(int64_t position, int64_t length, uint32_t mode) noexcept 
 // all taps (dense_correlate_blocks.cpp). Same results as the general engine;
 // false, with nothing written, when it leaves the case to that engine.
 bool run_blocks(const StencilSpec& spec, const TapTable& taps, const void* input, void* output);
+// Evaluates exact double-precision output rows [row_begin, row_end) of a 2-D dense real correlation.
+bool run_blocks_rows(const StencilSpec& spec, const TapTable& taps, const void* input, void* output,
+                     uint64_t row_begin, uint64_t row_end);
 // Fast single-precision CPU NEON 2-row fused engine evaluating output rows [row_begin, row_end)
 // of a 2-D dense real correlation in exact GPU raster FMA order (from -0.0f, FTZ).
 // Direct typed loads/stores with optional ConvertReport tracking; returns false if unsupported.
@@ -135,5 +138,9 @@ BufferPtr encode_gpu(sm_context* ctx, gpu::Batch& batch, const StencilSpec& spec
 // Full standalone GPU run with A5 overflow guard rails.
 BufferPtr run_gpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps,
                   const sm_array& input, bool allow_cpu_fallback, std::string& overflow_reason);
+
+// Strict bit-exact heterogeneous GPU+CPU 2-D dense engine (Engine A DF + FP64 fixup for
+// float32/u8/i8/u16/i16; Engine B branchless exact FP64 for float64). Returns null if unsupported.
+BufferPtr run_strict_gpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps, const sm_array& input);
 
 } // namespace sm::detail::dense_correlate
