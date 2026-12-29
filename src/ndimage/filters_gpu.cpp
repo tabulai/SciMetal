@@ -428,7 +428,8 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
                 for (uint64_t x = 0; x < L; ++x) {
                     for (uint64_t j = 0; j < pass.size; ++j) {
                         const double wj = pass.kind == SM_NDIMAGE_UNIFORM ? uni_w : pass.weights[j];
-                        const int64_t q = extend(static_cast<int64_t>(x) - before + static_cast<int64_t>(j), n, pass.mode);
+                        const int64_t p = static_cast<int64_t>(x) - before + static_cast<int64_t>(j);
+                        const int64_t q = (p >= 0 && p < n) ? p : extend(p, n, pass.mode);
                         if (q < 0) bias_d[x] += wj * pass.cval;
                         else mat_d[static_cast<size_t>(q) * L + x] += wj;
                     }
