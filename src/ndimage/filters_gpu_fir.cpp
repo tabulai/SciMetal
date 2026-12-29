@@ -11,13 +11,16 @@
 #include "filters_cpu_fir.hpp"
 #include "core/device_io.hpp"
 #include "runtime/metal_compute.hpp"
+#include "kernels/sm_kernels.h"
 #include "sm/detail/parallel.hpp"
+#include "sm/detail/storage.hpp"
 #include "sm/detail/trace.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -26,6 +29,26 @@
 namespace sm::detail::ndimage {
 using namespace fir;
 namespace {
+bool fir_can_wait_flag() noexcept {
+    static const bool ok = []() noexcept {
+        const char* val = std::getenv("MTL_SHADER_VALIDATION");
+        if (val && *val && std::strcmp(val, "0") != 0) return false;
+        const char* dbg = std::getenv("MTL_DEBUG_LAYER");
+        if (dbg && *dbg && std::strcmp(dbg, "0") != 0) return false;
+        const char* sync = std::getenv("SCIMETAL_GPU_SYNC");
+        if (sync && std::strcmp(sync, "wait") == 0) return false;
+        const char* tr = std::getenv("SCIMETAL_GPU_TRACE");
+        if (tr && *tr && std::strcmp(tr, "0") != 0) return false;
+        return true;
+    }();
+    return ok;
+}
+uint32_t next_fir_ticket() noexcept {
+    static std::atomic<uint32_t> seq{1};
+    uint32_t t = seq.fetch_add(1, std::memory_order_relaxed);
+    if (!t) t = seq.fetch_add(1, std::memory_order_relaxed);
+    return t;
+}
 constexpr uint64_t block_rows = 8; // that a thread of the column kernel computes
 constexpr uint64_t row_step = 32;  // bands start at multiples of this: whole groups of threads
 
@@ -243,11 +266,18 @@ public:
             if (wants_gap(program, rows)) source_row_ += row_gap;
             const uint64_t src_bytes = rows.count * source_row_ * src_elem_bytes_;
             stream_source_ = src_bytes >= (uint64_t{64} << 20);
-            source_ = array::allocate(context, src_bytes);
+            source_ = allocate_scratch(context, src_bytes, Fill::scratch);
             source_data_ = mutable_data(source_.get());
         }
         result_ = array::allocate(context, (share ? rows.count : roomy(limit)) * rows.elements * dst_elem_bytes_);
         result_data_ = mutable_data(result_.get());
+        use_flag_ = fir_can_wait_flag() && rows.count * rows.elements >= (uint64_t{1} << 18);
+        if (use_flag_) {
+            ticket_ = next_fir_ticket();
+            flag_buf_ = allocate_scratch(context, 128, Fill::unfilled);
+            flag_ptr_ = reinterpret_cast<volatile uint32_t*>(mutable_data(flag_buf_.get()));
+            *flag_ptr_ = 0;
+        }
     }
 
     static bool wants_gap(const Program& program, const Rows& rows) {
@@ -315,7 +345,7 @@ public:
                 if (temporary.buffer) continue;
                 temporary.whole = out_idx < program_.pivot;
                 const uint64_t count = !temporary.whole ? band_rows_ : wraps() ? rows_.count : loads();
-                temporary.buffer = array::allocate(context_, roomy(count) * rows_.elements * sizeof(float));
+                temporary.buffer = allocate_scratch(context_, roomy(count) * rows_.elements * sizeof(float), Fill::scratch);
             }
             i += f2d != Fuse2D::None ? 2 : 1;
         }
@@ -325,7 +355,15 @@ public:
         const uint64_t end = reach(loaded);
         if (!end) return;
         auto batch = std::make_unique<gpu::Batch>(context_);
+        if (use_flag_) batch->keep_resources();
         advance(*batch, loaded);
+        if (use_flag_ && end == limit_) {
+            static MTL::ComputePipelineState* const sig_pso = gpu::resolve_pipeline("sm_gate_signal");
+            const SMGateParams gp{ticket_, 0};
+            const gpu::Binding gb = gpu::bind(flag_buf_.get(), context_);
+            batch->dispatch(sig_pso, &gp, sizeof(gp), &gb, 1, gpu::Grid{{1, 1, 1}, {1, 1, 1}});
+            signaled_ = true;
+        }
         batch->commit();
         batches_.push_back(std::move(batch));
     }
@@ -355,6 +393,20 @@ public:
     }
     uint64_t wait() {
         uint64_t busy = 0;
+        if (signaled_ && !batches_.empty()) {
+            gpu::Batch::Timing timing;
+            batches_.back()->wait_flag(flag_ptr_, ticket_, &timing);
+#if defined(__aarch64__)
+            __builtin_arm_dmb(0xF);
+#endif
+            busy += timing.gpu_ns;
+            for (size_t i = 0; i + 1 < batches_.size(); ++i) {
+                gpu::Batch::Timing t2;
+                batches_[i]->wait_flag(flag_ptr_, ticket_, &t2);
+                busy += t2.gpu_ns;
+            }
+            return busy;
+        }
         for (auto& batch : batches_) {
             gpu::Batch::Timing timing;
             batch->wait(&timing);
@@ -387,7 +439,7 @@ private:
             total += pass->size + 2 * SM_FIR_WEIGHT_PADDING;
         };
         for (const Stage& stage : program_.stages) add(stage.f), add(stage.g);
-        weights_ = array::allocate(context_, total * sizeof(float));
+        weights_ = allocate_scratch(context_, total * sizeof(float), Fill::scratch);
         float* const all = reinterpret_cast<float*>(mutable_data(weights_.get()));
         std::fill_n(all, total, 0.0f);
         uint64_t at = SM_FIR_WEIGHT_PADDING;
@@ -562,6 +614,10 @@ private:
     };
     std::array<Temporary, max_temporaries> temporaries_;
     std::vector<std::pair<const Pass*, uint32_t>> offsets_;
+    bool use_flag_ = false, signaled_ = false;
+    uint32_t ticket_ = 0;
+    BufferPtr flag_buf_;
+    volatile uint32_t* flag_ptr_ = nullptr;
     std::vector<std::unique_ptr<gpu::Batch>> batches_;
 };
 
@@ -620,10 +676,11 @@ private:
 };
 
 struct Balance {
-    static constexpr double lead_ns = 545e3;
-    static constexpr double start_ns = 80e3;
-    static constexpr double round_trip_ns = 350e3;
-    static constexpr double margin_ns = 150e3;
+    static constexpr double lead_ns = 340e3;
+    static constexpr double lead_row1d_ns = 545e3;
+    static constexpr double start_ns = 60e3;
+    static constexpr double round_trip_ns = 180e3;
+    static constexpr double margin_ns = 100e3;
 
     static std::atomic<float>& pace() {
         static std::atomic<float> value{1.3f};
@@ -667,8 +724,9 @@ struct Balance {
         lanes *= 1.05 * crowding;
         load *= crowding;
         const double n = elements * 1e-3;
-        const double part = std::clamp((lanes - lead_ns / n) / (gpu + lanes - load), 0.0, 1.0);
-        const double alone = n * lanes, divided = std::max(lead_ns + n * gpu * part, n * (load * part + lanes * (1.0 - part)));
+        const double lead = (program.stages.size() == 1 && program.stages[0].f->inner == 1) ? lead_row1d_ns : lead_ns;
+        const double part = std::clamp((lanes - lead / n) / (gpu + lanes - load), 0.0, 1.0);
+        const double alone = n * lanes, divided = std::max(lead + n * gpu * part, n * (load * part + lanes * (1.0 - part)));
         return divided + margin_ns < alone ? Division{part, divided} : Division{0.0, alone};
     }
     static double in_place(double elements, uint32_t dtype, double gpu) {

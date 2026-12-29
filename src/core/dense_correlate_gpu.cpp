@@ -4,13 +4,17 @@
 #include "dense_tile.hpp"
 #include "device_io.hpp"
 #include "runtime/metal_compute.hpp"
+#include "kernels/sm_kernels.h"
 #include "sm/detail/parallel.hpp"
+#include "sm/detail/storage.hpp"
 #include "sm/detail/trace.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -20,6 +24,26 @@
 
 namespace sm::detail::dense_correlate {
 namespace {
+bool dense_can_wait_flag() noexcept {
+    static const bool ok = []() noexcept {
+        const char* val = std::getenv("MTL_SHADER_VALIDATION");
+        if (val && *val && std::strcmp(val, "0") != 0) return false;
+        const char* dbg = std::getenv("MTL_DEBUG_LAYER");
+        if (dbg && *dbg && std::strcmp(dbg, "0") != 0) return false;
+        const char* sync = std::getenv("SCIMETAL_GPU_SYNC");
+        if (sync && std::strcmp(sync, "wait") == 0) return false;
+        const char* tr = std::getenv("SCIMETAL_GPU_TRACE");
+        if (tr && *tr && std::strcmp(tr, "0") != 0) return false;
+        return true;
+    }();
+    return ok;
+}
+uint32_t next_dense_ticket() noexcept {
+    static std::atomic<uint32_t> seq{1};
+    uint32_t t = seq.fetch_add(1, std::memory_order_relaxed);
+    if (!t) t = seq.fetch_add(1, std::memory_order_relaxed);
+    return t;
+}
 
 constexpr double float32_overflow_threshold = 0x1.ffffffp127;
 // Cap tap-elements so one command buffer does not hold the GPU too long.
@@ -261,6 +285,17 @@ BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TapTable& ta
     if (raw) source = find_owned(ctx, input.data, in_bytes);
     else if (array::is_small_int(input.dtype) || find_owned(ctx, input.data, in_bytes))
         direct = std::make_unique<gpu::Input>(ctx, input, spec.in_shape, /*raw_bool=*/true);
+    const bool use_flag = dense_can_wait_flag() && spec.out_shape.elements >= (uint64_t{1} << 18);
+    BufferPtr flag_buf;
+    volatile uint32_t* flag_ptr = nullptr;
+    uint32_t ticket = 0;
+    if (use_flag) {
+        ticket = next_dense_ticket();
+        flag_buf = allocate_scratch(ctx, 128, Fill::unfilled);
+        flag_ptr = reinterpret_cast<volatile uint32_t*>(mutable_data(flag_buf.get()));
+        *flag_ptr = 0;
+    }
+    bool signaled = false;
     std::vector<std::unique_ptr<gpu::Batch>> batches; // after the buffers they bind
     const auto store = [&](gpu::Batch& batch) {
         if (cast)
@@ -268,7 +303,27 @@ BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TapTable& ta
     };
     const auto begin_batch = [&]() -> gpu::Batch& {
         batches.push_back(std::make_unique<gpu::Batch>(ctx));
+        if (use_flag) batches.back()->keep_resources();
         return *batches.back();
+    };
+    const auto signal_done = [&](gpu::Batch& batch) {
+        if (!use_flag) return;
+        static MTL::ComputePipelineState* const sig_pso = gpu::resolve_pipeline("sm_gate_signal");
+        const SMGateParams gp{ticket, 0};
+        const gpu::Binding gb = gpu::bind(flag_buf.get(), ctx);
+        batch.dispatch(sig_pso, &gp, sizeof(gp), &gb, 1, gpu::Grid{{1, 1, 1}, {1, 1, 1}});
+        signaled = true;
+    };
+    const auto wait_batches = [&] {
+        if (signaled && !batches.empty()) {
+            batches.back()->wait_flag(flag_ptr, ticket);
+#if defined(__aarch64__)
+            __builtin_arm_dmb(0xF);
+#endif
+            for (size_t i = 0; i + 1 < batches.size(); ++i) batches[i]->wait_flag(flag_ptr, ticket);
+        } else {
+            for (auto& batch : batches) batch->wait();
+        }
     };
 
     // Axis 0 in input rows `in_rows` and output rows `rows`. Output rows whose
@@ -344,6 +399,7 @@ BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TapTable& ta
                     if (end <= next_row) return;
                     gpu::Batch& batch = begin_batch();
                     plan.encode(batch, buf, output.get(), next_row, end);
+                    if (last) signal_done(batch);
                     next_row = std::max(next_row, end);
                     batch.commit();
                 };
@@ -367,13 +423,14 @@ BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TapTable& ta
                     }
                     gpu::Batch& batch = begin_batch();
                     plan.encode(batch, source.get(), output.get(), 0, gpu_rows);
+                    signal_done(batch);
                     batch.commit();
                 }
                 // GPU is already running [0, gpu_rows); 16 P-cores now concurrently run [gpu_rows, rows)!
                 array::ConvertReport cpu_report;
                 const bool cpu_ok = run_single_rows(spec, taps, input.data, out_ptr, gpu_rows, rows,
                                                     (!raw && need_report) ? &cpu_report : nullptr);
-                for (auto& batch : batches) batch->wait();
+                wait_batches();
                 if (!cpu_ok) {
                     if (raw) copy_banded(ctx, input, spec.in_shape, source, in_rows, 1, [](const sm_buffer*, uint64_t) {});
                     else source = array::load_single(ctx, input, spec.in_shape, need_report ? &gpu_report : nullptr, /*raw_bool=*/true);
@@ -413,6 +470,7 @@ BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TapTable& ta
             if (last) {
                 plan.encode(batch, buffer, output.get(), 0, head);
                 store(batch);
+                signal_done(batch);
             }
             next = std::max(next, end);
             batch.commit();
@@ -436,10 +494,13 @@ BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TapTable& ta
         plan.encode(batch, direct ? direct->get() : source.get(), output.get(), 0, rows);
         store(batch);
         if (direct) overflow_reason = direct->run(batch, check);
-        else batch.commit();
+        else {
+            signal_done(batch);
+            batch.commit();
+        }
         if (!overflow_reason.empty()) return output; // refused, perhaps before the batch was submitted
     }
-    for (auto& batch : batches) batch->wait();
+    wait_batches();
     trace_mark("waited");
     return cast ? std::move(typed) : std::move(output);
 }
