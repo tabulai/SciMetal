@@ -8,6 +8,7 @@
 #include "core/array.hpp"
 #include "core/router.hpp"
 #include "sm/detail/parallel.hpp"
+#include "exact_cpu.hpp"
 #include "plan.hpp"
 #include "stream_plan.hpp"
 #if defined(SM_ENABLE_METAL)
@@ -19,11 +20,21 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
+#endif
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <iterator>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <numbers>
 #include <string>
 #include <vector>
 
@@ -1108,8 +1119,266 @@ sm_status sm_fft_exact_alloc(sm_context* context, uint32_t dtype, uint32_t ndim,
                              sm_array_result* out);
 sm_status sm_fft_exact_transpose_c128(sm_context* context, const void* src, void* dst, uint64_t batch,
                                       uint64_t rows, uint64_t cols);
+sm_status sm_fft_exact_transpose_scale_c128(sm_context* context, const void* src, void* dst, uint64_t batch,
+                                            uint64_t rows, uint64_t cols, int32_t exp_shift);
+sm_status sm_fft_exact_twiddle_transpose_c128(const void* src, void* dst, uint64_t m1, uint64_t m2, int32_t forward);
+sm_status sm_fft_exact_twiddle_rows_c128(void* data, uint64_t row_begin, uint64_t row_end, uint64_t m1, uint64_t m2,
+                                         int32_t forward);
+sm_status sm_fft_exact_twiddle_c128_inplace(void* data, uint64_t m1, uint64_t m2, int32_t forward);
+sm_status sm_fft_exact_c2c_pow2_c128(const void* src, void* dst, uint64_t rows, uint64_t n, int32_t forward,
+                                     uint64_t twiddle_m2, double scale);
 sm_status sm_fft_exact_scale_f64(void* data, uint64_t count, double factor);
 }
+
+namespace {
+unsigned exact_physical_cores() noexcept {
+    static const unsigned cores = []() noexcept {
+#if defined(__APPLE__)
+        int val = 0;
+        size_t sz = sizeof(val);
+        if (sysctlbyname("hw.physicalcpu", &val, &sz, nullptr, 0) == 0 && val > 0) {
+            return static_cast<unsigned>(std::min(val, 64));
+        }
+#endif
+        return sm::detail::parallel::hardware_lanes();
+    }();
+    return cores;
+}
+
+template<class Fn>
+void exact_parallel_tasks(uint64_t total_tasks, bool use_all_cores, Fn&& fn) noexcept {
+    if (!total_tasks) return;
+#if defined(__APPLE__)
+    const unsigned p_cores = sm::detail::parallel::hardware_lanes();
+    const unsigned phys_cores = exact_physical_cores();
+    if (use_all_cores && phys_cores > p_cores && total_tasks >= phys_cores) {
+        std::atomic<uint64_t> next{0};
+        struct Ctx {
+            std::atomic<uint64_t>* next;
+            uint64_t total;
+            std::remove_reference_t<Fn>* fn;
+        } ctx{&next, total_tasks, &fn};
+        dispatch_apply_f(
+            static_cast<size_t>(phys_cores), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx,
+            [](void* raw, size_t) {
+                auto* c = static_cast<Ctx*>(raw);
+                for (uint64_t idx; (idx = c->next->fetch_add(1, std::memory_order_relaxed)) < c->total;) {
+                    (*c->fn)(idx);
+                }
+            });
+        return;
+    }
+#else
+    (void)use_all_cores;
+#endif
+    sm::detail::parallel::parallel_for(total_tasks, uint64_t{1}, [&](unsigned, uint64_t begin, uint64_t end) {
+        for (uint64_t idx = begin; idx < end; ++idx) fn(idx);
+    });
+}
+
+#if defined(__aarch64__)
+static inline void stnp_64_f64(double* dst, float64x2_t v0, float64x2_t v1, float64x2_t v2, float64x2_t v3) noexcept {
+    __asm__ volatile(
+        "stnp %q0, %q1, [%4, #0]\n"
+        "stnp %q2, %q3, [%4, #32]\n"
+        :
+        : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(dst)
+        : "memory");
+}
+#endif
+
+// Cache-conflict-free 8x8 diagonal-staggered tiled transpose for complex128:
+// 8 rows fit M1's 8-way 128 KiB L1D with zero power-of-two set aliasing;
+// 128-byte aligned cache-line stnp stores eliminate RFO traffic on >= 32 MiB arrays;
+// 1 task per 8-row strip eliminates cross-die atomic contention.
+void cpu_transpose_c128(const double* __restrict__ src, double* __restrict__ dst, uint64_t batch, uint64_t rows,
+                        uint64_t cols, double scale) noexcept {
+    constexpr uint64_t B = 8;
+    const uint64_t tx_cnt = (cols + B - 1) / B;
+    const uint64_t ty_cnt = (rows + B - 1) / B;
+    const uint64_t total_strips = batch * ty_cnt;
+    const uint64_t total_bytes = batch * rows * cols * 16u;
+    const bool use_all = total_bytes >= (uint64_t{32} << 20);
+    const bool use_stnp = total_bytes >= (uint64_t{32} << 20);
+    const bool do_scale = (scale != 1.0);
+    exact_parallel_tasks(total_strips, use_all, [&](uint64_t sid) {
+        const uint64_t b = sid / ty_cnt;
+        const uint64_t ty = sid - b * ty_cnt;
+        const uint64_t r0 = ty * B;
+        const uint64_t r_len = std::min<uint64_t>(B, rows - r0);
+        const double* __restrict__ sb = src + b * rows * cols * 2;
+        double* __restrict__ db = dst + b * rows * cols * 2;
+        alignas(64) double tile[B][B * 2];
+#if defined(__aarch64__)
+        const float64x2_t vf = vdupq_n_f64(scale);
+#endif
+        for (uint64_t i = 0; i < tx_cnt; ++i) {
+            const uint64_t tx = (i + ty * 7u) % tx_cnt;
+            const uint64_t c0 = tx * B;
+            const uint64_t c_len = std::min<uint64_t>(B, cols - c0);
+            if (do_scale) {
+                for (uint64_t dr = 0; dr < r_len; ++dr) {
+                    const double* srow = sb + ((r0 + dr) * cols + c0) * 2;
+                    for (uint64_t dc = 0; dc < c_len; ++dc) {
+#if defined(__aarch64__)
+                        vst1q_f64(&tile[dc][dr * 2], vmulq_f64(vld1q_f64(srow + dc * 2), vf));
+#else
+                        tile[dc][dr * 2] = srow[dc * 2] * scale;
+                        tile[dc][dr * 2 + 1] = srow[dc * 2 + 1] * scale;
+#endif
+                    }
+                }
+            } else {
+                for (uint64_t dr = 0; dr < r_len; ++dr) {
+                    const double* srow = sb + ((r0 + dr) * cols + c0) * 2;
+                    for (uint64_t dc = 0; dc < c_len; ++dc) {
+#if defined(__aarch64__)
+                        vst1q_f64(&tile[dc][dr * 2], vld1q_f64(srow + dc * 2));
+#else
+                        tile[dc][dr * 2] = srow[dc * 2];
+                        tile[dc][dr * 2 + 1] = srow[dc * 2 + 1];
+#endif
+                    }
+                }
+            }
+#if defined(__aarch64__)
+            if (use_stnp && r_len == 8) {
+                for (uint64_t dc = 0; dc < c_len; ++dc) {
+                    double* drow = db + ((c0 + dc) * rows + r0) * 2;
+                    if ((reinterpret_cast<uintptr_t>(drow) & 15u) == 0u) {
+                        stnp_64_f64(drow + 0, vld1q_f64(&tile[dc][0]), vld1q_f64(&tile[dc][2]),
+                                    vld1q_f64(&tile[dc][4]), vld1q_f64(&tile[dc][6]));
+                        stnp_64_f64(drow + 8, vld1q_f64(&tile[dc][8]), vld1q_f64(&tile[dc][10]),
+                                    vld1q_f64(&tile[dc][12]), vld1q_f64(&tile[dc][14]));
+                    } else {
+                        std::memcpy(drow, tile[dc], 128);
+                    }
+                }
+            } else
+#endif
+            {
+                for (uint64_t dc = 0; dc < c_len; ++dc) {
+                    double* drow = db + ((c0 + dc) * rows + r0) * 2;
+                    std::memcpy(drow, tile[dc], r_len * 16);
+                }
+            }
+        }
+    });
+}
+
+using ExactTwiddleTable = sm::detail::fft::exact_cpu::ExactTwiddle2Level;
+
+std::shared_ptr<const ExactTwiddleTable> exact_twiddle_table(uint64_t m1, uint64_t m2) {
+    static std::mutex mu;
+    static std::map<std::pair<uint64_t, uint64_t>, std::shared_ptr<const ExactTwiddleTable>> cache;
+    const auto key = std::make_pair(m1, m2);
+    {
+        std::lock_guard lock(mu);
+        if (auto it = cache.find(key); it != cache.end()) return it->second;
+    }
+    auto tbl = std::make_shared<ExactTwiddleTable>(sm::detail::fft::exact_cpu::make_twiddle_2level(m1, m2));
+    std::lock_guard lock(mu);
+    auto [it, inserted] = cache.emplace(key, std::move(tbl));
+    return it->second;
+}
+
+__attribute__((always_inline)) static inline void exact_cmul_nofma(
+    double ar, double ai, double wr, double wi, double& out_r, double& out_i) noexcept {
+#pragma clang fp contract(off)
+    out_r = ar * wr - ai * wi;
+    out_i = ar * wi + ai * wr;
+}
+
+#if defined(__aarch64__)
+__attribute__((always_inline)) static inline void exact_cmul_nofma_vec(
+    float64x2_t ar, float64x2_t ai, float64x2_t wr, float64x2_t wi, float64x2_t& out_r, float64x2_t& out_i) noexcept {
+#pragma clang fp contract(off)
+    out_r = vsubq_f64(vmulq_f64(ar, wr), vmulq_f64(ai, wi));
+    out_i = vaddq_f64(vmulq_f64(ar, wi), vmulq_f64(ai, wr));
+}
+#endif
+
+static inline void exact_twiddle_rows_impl(double* __restrict__ data, uint64_t row_begin, uint64_t row_end,
+                                           uint64_t m1, uint64_t m2, bool inv,
+                                           const ExactTwiddleTable& tbl) noexcept {
+    const double* __restrict__ lo_r = tbl.lo_r.data();
+    const double* __restrict__ lo_i = tbl.lo_i.data();
+    const double* __restrict__ hi_r = tbl.hi_r.data();
+    const double* __restrict__ hi_i = tbl.hi_i.data();
+    const uint64_t N = m1 * m2;
+    const uint64_t half_N = N >> 1;
+    const unsigned shift = static_cast<unsigned>(std::countr_zero(m2));
+    const uint64_t mask = m2 - 1;
+
+    for (uint64_t c = row_begin; c < row_end; ++c) {
+        double* __restrict__ row = data + c * m1 * 2;
+        uint64_t k_cur = 0;
+#if defined(__aarch64__)
+        for (uint64_t dr = 0; dr < m1; dr += 2) {
+            uint64_t k0 = k_cur;
+            uint64_t k1 = k_cur + c;
+            k_cur += c + c;
+            const bool neg0 = k0 > half_N;
+            const bool neg1 = k1 > half_N;
+            if (neg0) k0 = N - k0;
+            if (neg1) k1 = N - k1;
+            const uint64_t q0 = k0 >> shift, rem0 = k0 & mask;
+            const uint64_t q1 = k1 >> shift, rem1 = k1 & mask;
+
+            const float64x2_t lr = {lo_r[rem0], lo_r[rem1]};
+            const float64x2_t li = {lo_i[rem0], lo_i[rem1]};
+            float64x2_t wr, wi;
+            if (q0 == 0 && q1 == 0) {
+                wr = lr;
+                wi = li;
+            } else {
+                const float64x2_t hr = {hi_r[q0], hi_r[q1]};
+                const float64x2_t hi_ = {hi_i[q0], hi_i[q1]};
+                wr = vfmaq_f64(vnegq_f64(vmulq_f64(li, hi_)), lr, hr);
+                wi = vfmaq_f64(vmulq_f64(li, hr), lr, hi_);
+                if (q0 == 0) {
+                    wr = vsetq_lane_f64(lo_r[rem0], wr, 0);
+                    wi = vsetq_lane_f64(lo_i[rem0], wi, 0);
+                } else if (q1 == 0) {
+                    wr = vsetq_lane_f64(lo_r[rem1], wr, 1);
+                    wi = vsetq_lane_f64(lo_i[rem1], wi, 1);
+                }
+            }
+            const float64x2_t sgn = {static_cast<double>((neg0 ^ inv) ? -1.0 : 1.0),
+                                     static_cast<double>((neg1 ^ inv) ? -1.0 : 1.0)};
+            wi = vmulq_f64(wi, sgn);
+            const float64x2x2_t a = vld2q_f64(row + dr * 2);
+            float64x2x2_t res;
+            exact_cmul_nofma_vec(a.val[0], a.val[1], wr, wi, res.val[0], res.val[1]);
+            vst2q_f64(row + dr * 2, res);
+        }
+#else
+        for (uint64_t dr = 0; dr < m1; ++dr, k_cur += c) {
+            uint64_t k = k_cur;
+            const bool neg = k > half_N;
+            if (neg) k = N - k;
+            const uint64_t q = k >> shift;
+            const uint64_t rem = k & mask;
+            double wr, wi;
+            if (q == 0) {
+                wr = lo_r[rem];
+                wi = lo_i[rem];
+            } else {
+                const double lr = lo_r[rem], li = lo_i[rem];
+                const double hr = hi_r[q], hi_ = hi_i[q];
+                wr = std::fma(lr, hr, -(li * hi_));
+                wi = std::fma(lr, hi_, li * hr);
+            }
+            if (neg ^ inv) wi = -wi;
+            double or_, oi_;
+            exact_cmul_nofma(row[dr * 2], row[dr * 2 + 1], wr, wi, or_, oi_);
+            row[dr * 2] = or_;
+            row[dr * 2 + 1] = oi_;
+        }
+#endif
+    }
+}
+} // namespace
 
 sm_status sm_fft_exact_alloc(sm_context* context, uint32_t dtype, uint32_t ndim, const uint64_t* shape,
                              sm_array_result* out) {
@@ -1122,40 +1391,214 @@ sm_status sm_fft_exact_alloc(sm_context* context, uint32_t dtype, uint32_t ndim,
     });
 }
 
-sm_status sm_fft_exact_transpose_c128(sm_context* context, const void* src, void* dst, uint64_t batch,
-                                      uint64_t rows, uint64_t cols) {
-#if defined(SM_ENABLE_METAL)
+sm_status sm_fft_exact_transpose_scale_c128(sm_context* context, const void* src, void* dst, uint64_t batch,
+                                            uint64_t rows, uint64_t cols, int32_t exp_shift) {
     return sm::detail::api(context, [&] {
         if (!src || !dst || src == dst) throw Error(SM_EINVAL, "invalid transpose pointers");
+        if (exp_shift > 0 || exp_shift < -1074) throw Error(SM_EINVAL, "invalid transpose exp_shift");
         if (!batch || !rows || !cols) return;
-        if (sm::detail::storage_kind(context) != SM_BUFFER_METAL)
-            throw Error(SM_ENOTSUP, "GPU transpose requires Metal storage");
         uint64_t elems = 0, bytes = 0;
         if (sm_checked_mul(batch, rows, &elems) != SM_OK || sm_checked_mul(elems, cols, &elems) != SM_OK ||
             sm_checked_mul(elems, 16u, &bytes) != SM_OK)
             throw Error(SM_EOVERFLOW, "transpose byte size overflows");
-        sm::detail::BufferPtr dst_buf = sm::detail::find_owned(context, dst, bytes);
-        if (!dst_buf) throw Error(SM_ENOTSUP, "transpose destination is not an owned Metal buffer");
-        sm::detail::BufferPtr src_buf = sm::detail::find_owned(context, src, bytes);
-        if (!src_buf) {
-            src_buf = sm::detail::allocate_scratch(context, bytes, sm::detail::Fill::scratch);
-            uint8_t* staged = sm::detail::mutable_data(src_buf.get());
-            const auto* raw = static_cast<const uint8_t*>(src);
-            constexpr uint64_t chunk = uint64_t{256} << 10;
-            sm::detail::parallel::parallel_for(bytes, chunk, [&](unsigned, uint64_t begin, uint64_t end) {
-                std::memcpy(staged + begin, raw + begin, static_cast<size_t>(end - begin));
-            });
+#if defined(SM_ENABLE_METAL)
+        if (sm::detail::storage_kind(context) == SM_BUFFER_METAL) {
+            sm::detail::BufferPtr src_buf = sm::detail::find_owned(context, src, bytes);
+            sm::detail::BufferPtr dst_buf = sm::detail::find_owned(context, dst, bytes);
+            if (src_buf && dst_buf) {
+                fft::stream::transpose_c128(context, src_buf.get(), dst_buf.get(), batch, rows, cols, exp_shift);
+                return;
+            }
         }
-        fft::stream::transpose_c128(context, src_buf.get(), dst_buf.get(), batch, rows, cols);
+#endif
+        const double scale = exp_shift ? std::ldexp(1.0, exp_shift) : 1.0;
+        cpu_transpose_c128(static_cast<const double*>(src), static_cast<double*>(dst), batch, rows, cols, scale);
     });
-#else
-    (void)context;
-    (void)src;
-    (void)dst;
-    (void)batch;
-    (void)rows;
-    (void)cols;
+}
+
+sm_status sm_fft_exact_transpose_c128(sm_context* context, const void* src, void* dst, uint64_t batch,
+                                      uint64_t rows, uint64_t cols) {
+    return sm_fft_exact_transpose_scale_c128(context, src, dst, batch, rows, cols, 0);
+}
+
+sm_status sm_fft_exact_twiddle_rows_c128(void* data, uint64_t row_begin, uint64_t row_end, uint64_t m1, uint64_t m2,
+                                         int32_t forward) {
+    if (!data) return SM_EINVAL;
+    if (m1 < 16 || m2 < 16 || m1 > m2 || (m1 & (m1 - 1)) != 0 || (m2 & (m2 - 1)) != 0) return SM_ENOTSUP;
+    if (row_begin > row_end || row_end > m2) return SM_EINVAL;
+    if (row_begin == row_end) return SM_OK;
+    uint64_t N = 0;
+    if (sm_checked_mul(m1, m2, &N) != SM_OK || N < (uint64_t{1} << 17)) return SM_ENOTSUP;
+    const auto tbl = exact_twiddle_table(m1, m2);
+    exact_twiddle_rows_impl(static_cast<double*>(data), row_begin, row_end, m1, m2, forward == 0, *tbl);
+    return SM_OK;
+}
+
+sm_status sm_fft_exact_twiddle_c128_inplace(void* data, uint64_t m1, uint64_t m2, int32_t forward) {
+    if (!data) return SM_EINVAL;
+    if (m1 < 16 || m2 < 16 || m1 > m2 || (m1 & (m1 - 1)) != 0 || (m2 & (m2 - 1)) != 0) return SM_ENOTSUP;
+    uint64_t N = 0;
+    if (sm_checked_mul(m1, m2, &N) != SM_OK || N < (uint64_t{1} << 17)) return SM_ENOTSUP;
+    const auto tbl = exact_twiddle_table(m1, m2);
+    auto* p = static_cast<double*>(data);
+    constexpr uint64_t strip = 8;
+    const uint64_t strips = (m2 + strip - 1) / strip;
+    const bool use_all = (N * 16u) >= (uint64_t{32} << 20);
+    const bool inv = (forward == 0);
+    exact_parallel_tasks(strips, use_all, [&](uint64_t s) {
+        const uint64_t r0 = s * strip;
+        const uint64_t r1 = std::min(r0 + strip, m2);
+        exact_twiddle_rows_impl(p, r0, r1, m1, m2, inv, *tbl);
+    });
+    return SM_OK;
+}
+
+sm_status sm_fft_exact_twiddle_transpose_c128(const void* src, void* dst, uint64_t m1, uint64_t m2, int32_t forward) {
+    if (!src || !dst || src == dst) return SM_EINVAL;
+    if (m1 < 16 || m2 < 16 || m1 > m2 || (m1 & (m1 - 1)) != 0 || (m2 & (m2 - 1)) != 0) return SM_ENOTSUP;
+    uint64_t N = 0;
+    if (sm_checked_mul(m1, m2, &N) != SM_OK || N < (uint64_t{1} << 17)) return SM_ENOTSUP;
+
+    const auto tbl = exact_twiddle_table(m1, m2);
+    const double* __restrict__ lo_r = tbl->lo_r.data();
+    const double* __restrict__ lo_i = tbl->lo_i.data();
+    const double* __restrict__ hi_r = tbl->hi_r.data();
+    const double* __restrict__ hi_i = tbl->hi_i.data();
+    const double* __restrict__ in = static_cast<const double*>(src);
+    double* __restrict__ out = static_cast<double*>(dst);
+
+    const uint64_t half_N = N >> 1;
+    const unsigned shift = static_cast<unsigned>(std::countr_zero(m2));
+    const uint64_t mask = m2 - 1;
+    const bool inv = (forward == 0);
+
+    constexpr uint64_t B = 8;
+    const uint64_t tx_cnt = m1 / B; // r tiles along m1 (inner dim of src (m2, m1))
+    const uint64_t ty_cnt = m2 / B; // c tiles along m2 (outer dim of src (m2, m1))
+    const bool use_all = (N * 16u) >= (uint64_t{32} << 20);
+    const bool use_stnp = (N * 16u) >= (uint64_t{32} << 20);
+
+    exact_parallel_tasks(ty_cnt, use_all, [&](uint64_t ty) {
+        const uint64_t c0 = ty * B;
+        alignas(64) double tile[B][B * 2];
+        for (uint64_t i = 0; i < tx_cnt; ++i) {
+            const uint64_t tx = (i + ty * 7u) % tx_cnt;
+            const uint64_t r0 = tx * B;
+            for (uint64_t dc = 0; dc < B; ++dc) {
+                const uint64_t c = c0 + dc;
+                const double* __restrict__ srow = in + (c * m1 + r0) * 2;
+                uint64_t k_cur = r0 * c;
+                for (uint64_t dr = 0; dr < B; ++dr, k_cur += c) {
+                    uint64_t k = k_cur;
+                    const bool neg = k > half_N;
+                    if (neg) k = N - k;
+                    const uint64_t q = k >> shift;
+                    const uint64_t rem = k & mask;
+                    double wr, wi;
+                    if (q == 0) {
+                        wr = lo_r[rem];
+                        wi = lo_i[rem];
+                    } else {
+                        const double lr = lo_r[rem], li = lo_i[rem];
+                        const double hr = hi_r[q], hi_ = hi_i[q];
+                        wr = std::fma(lr, hr, -(li * hi_));
+                        wi = std::fma(lr, hi_, li * hr);
+                    }
+                    if (neg ^ inv) wi = -wi;
+                    double or_, oi_;
+                    exact_cmul_nofma(srow[dr * 2], srow[dr * 2 + 1], wr, wi, or_, oi_);
+                    tile[dr][dc * 2] = or_;
+                    tile[dr][dc * 2 + 1] = oi_;
+                }
+            }
+            for (uint64_t dr = 0; dr < B; ++dr) {
+                double* __restrict__ drow = out + ((r0 + dr) * m2 + c0) * 2;
+#if defined(__aarch64__)
+                if (use_stnp && (reinterpret_cast<uintptr_t>(drow) & 15u) == 0u) {
+                    stnp_64_f64(drow + 0, vld1q_f64(&tile[dr][0]), vld1q_f64(&tile[dr][2]),
+                                vld1q_f64(&tile[dr][4]), vld1q_f64(&tile[dr][6]));
+                    stnp_64_f64(drow + 8, vld1q_f64(&tile[dr][8]), vld1q_f64(&tile[dr][10]),
+                                vld1q_f64(&tile[dr][12]), vld1q_f64(&tile[dr][14]));
+                } else
+#endif
+                {
+                    std::memcpy(drow, tile[dr], B * 16);
+                }
+            }
+        }
+    });
+    return SM_OK;
+}
+
+sm_status sm_fft_exact_c2c_pow2_c128(const void* src, void* dst, uint64_t rows, uint64_t n, int32_t forward,
+                                     uint64_t twiddle_m2, double scale) {
+#if !defined(__aarch64__)
+    (void)src; (void)dst; (void)rows; (void)n; (void)forward; (void)twiddle_m2; (void)scale;
     return SM_ENOTSUP;
+#else
+    if (!src || !dst) return SM_EINVAL;
+    if (n != 1024u && n != 2048u && n != 4096u) return SM_ENOTSUP;
+    if (!rows) return SM_OK;
+    const bool fuse_tw = (twiddle_m2 != 0u);
+    std::shared_ptr<const ExactTwiddleTable> tw_tbl;
+    if (fuse_tw) {
+        if (twiddle_m2 < n || (twiddle_m2 & (twiddle_m2 - 1u)) != 0u || rows > twiddle_m2) return SM_ENOTSUP;
+        uint64_t total_N = 0;
+        if (sm_checked_mul(n, twiddle_m2, &total_N) != SM_OK || total_N < (uint64_t{1} << 17)) return SM_ENOTSUP;
+        tw_tbl = exact_twiddle_table(n, twiddle_m2);
+    }
+    const auto* in = static_cast<const double*>(src);
+    auto* out = static_cast<double*>(dst);
+    const bool fwd = (forward != 0);
+    const bool fuse_scale = (scale != 1.0);
+    const uint64_t total_bytes = rows * n * 16u;
+    const bool use_all = total_bytes >= (uint64_t{32} << 20);
+    const bool use_stnp = total_bytes >= (uint64_t{32} << 20) && (reinterpret_cast<uintptr_t>(out) & 15u) == 0u;
+    constexpr uint64_t chunk = 4;
+    const uint64_t tasks = (rows + chunk - 1u) / chunk;
+    const ExactTwiddleTable* tbl_ptr = tw_tbl.get();
+
+    auto run_dispatch = [&]<bool Fwd, bool UseStnp, bool FuseTw, bool FuseSc>() {
+        exact_parallel_tasks(tasks, use_all, [&](uint64_t tid) {
+            const uint64_t r0 = tid * chunk;
+            const uint64_t r1 = std::min(r0 + chunk, rows);
+            for (uint64_t r = r0; r < r1; ++r) {
+                const double* srow = in + r * n * 2u;
+                double* drow = out + r * n * 2u;
+                if (n == 4096u) {
+                    sm::detail::fft::exact_cpu::fft4096_row<Fwd, UseStnp, FuseTw, FuseSc>(
+                        srow, drow, r, twiddle_m2, tbl_ptr, scale);
+                } else if (n == 2048u) {
+                    sm::detail::fft::exact_cpu::fft2048_row<Fwd, UseStnp, FuseTw, FuseSc>(
+                        srow, drow, r, twiddle_m2, tbl_ptr, scale);
+                } else {
+                    sm::detail::fft::exact_cpu::fft1024_row<Fwd, FuseTw, FuseSc>(
+                        srow, drow, r, twiddle_m2, tbl_ptr, scale);
+                }
+            }
+        });
+    };
+
+    const unsigned key = (fwd ? 8u : 0u) | (use_stnp ? 4u : 0u) | (fuse_tw ? 2u : 0u) | (fuse_scale ? 1u : 0u);
+    switch (key) {
+        case 0u:  run_dispatch.template operator()<false, false, false, false>(); break;
+        case 1u:  run_dispatch.template operator()<false, false, false, true>();  break;
+        case 2u:  run_dispatch.template operator()<false, false, true,  false>(); break;
+        case 3u:  run_dispatch.template operator()<false, false, true,  true>();  break;
+        case 4u:  run_dispatch.template operator()<false, true,  false, false>(); break;
+        case 5u:  run_dispatch.template operator()<false, true,  false, true>();  break;
+        case 6u:  run_dispatch.template operator()<false, true,  true,  false>(); break;
+        case 7u:  run_dispatch.template operator()<false, true,  true,  true>();  break;
+        case 8u:  run_dispatch.template operator()<true,  false, false, false>(); break;
+        case 9u:  run_dispatch.template operator()<true,  false, false, true>();  break;
+        case 10u: run_dispatch.template operator()<true,  false, true,  false>(); break;
+        case 11u: run_dispatch.template operator()<true,  false, true,  true>();  break;
+        case 12u: run_dispatch.template operator()<true,  true,  false, false>(); break;
+        case 13u: run_dispatch.template operator()<true,  true,  false, true>();  break;
+        case 14u: run_dispatch.template operator()<true,  true,  true,  false>(); break;
+        case 15u: run_dispatch.template operator()<true,  true,  true,  true>();  break;
+    }
+    return SM_OK;
 #endif
 }
 
@@ -1164,7 +1607,11 @@ sm_status sm_fft_exact_scale_f64(void* data, uint64_t count, double factor) {
     if (!data) return SM_EINVAL;
     auto* p = static_cast<double*>(data);
     constexpr uint64_t chunk = 32768; // 256 KiB per task
-    sm::detail::parallel::parallel_for(count, chunk, [&](unsigned, uint64_t begin, uint64_t end) {
+    const uint64_t tasks = (count + chunk - 1) / chunk;
+    const bool use_all = count >= (uint64_t{8} << 20);
+    exact_parallel_tasks(tasks, use_all, [&](uint64_t tid) {
+        const uint64_t begin = tid * chunk;
+        const uint64_t end = std::min(begin + chunk, count);
         uint64_t i = begin;
 #if defined(__aarch64__)
         const float64x2_t vf = vdupq_n_f64(factor);

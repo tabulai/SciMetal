@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -614,10 +615,11 @@ float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, F
     const uint64_t total = load.outer * load.extent * load.inner;
     constexpr uint64_t lane_bytes = 192 << 10, task_bytes = 192 << 10;
     constexpr uint64_t short_piece = 512; // points
-    // The GPU's driver needs a core as well: with all of them loading, the
-    // command buffer starts 50-80 us later. The memory's bandwidth is the limit anyway.
-    const unsigned cores = parallel::hardware_lanes();
-    const unsigned max_lanes = plan.bands.size() <= 1 ? cores : cores - cores / 8;
+    // The GPU's driver needs a core on small loads; on large loads (>= 16 MiB),
+    // use all performance cores for maximum memory throughput without stragglers.
+    const unsigned p_cores = parallel::hardware_lanes();
+    const unsigned max_lanes =
+        total * point_bytes >= (uint64_t{16} << 20) || plan.bands.size() <= 1 ? p_cores : p_cores - p_cores / 8;
     const unsigned lanes = static_cast<unsigned>(std::clamp<uint64_t>(total * point_bytes / lane_bytes, 1, max_lanes));
     const uint64_t task = std::max<uint64_t>(1, lanes == 1 ? total : task_bytes / point_bytes);
 
@@ -640,8 +642,9 @@ float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, F
     std::atomic<uint64_t> next{0};
     struct alignas(128) Peak {
         float value = 0.0f;
-    } peaks[parallel::max_lanes];
-    parallel::run_lanes(lanes, [&](unsigned lane) {
+    };
+    std::vector<Peak> peaks(lanes);
+    auto body = [&](unsigned lane) {
         if (lane == 0) first();
         size_t band = 0;
         for (uint64_t index; (index = next.fetch_add(1, std::memory_order_relaxed)) < tasks;) {
@@ -662,7 +665,8 @@ float load_bands(const Loader& loader, const Plan& plan, uint64_t point_bytes, F
             }
             if (open[band].fetch_sub(1, std::memory_order_acq_rel) == 1) ready(static_cast<uint32_t>(band));
         }
-    });
+    };
+    parallel::run_lanes(lanes, body);
     float peak = 0.0f;
     for (const Peak& each : peaks) {
         if (!(each.value <= peak)) peak = std::isnan(peak) ? peak : each.value;
@@ -790,7 +794,13 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
                        source.used == base_plan.load.row * scalars;
 
     // Try zero-copy direct GPU input for owned Metal buffers (zero CPU copy, fused double->float narrowing).
-    if (dense && !program.tuned) {
+    // Skip when base_plan relies on multi-level slab padding for a huge 1D single-precision array,
+    // or when a huge >= 256 MiB batch benefits from Rendezvous SLC Ring Staging over unpadded GPU TLB reads.
+    const bool direct_loses_pad =
+        (!source.wide && base_plan.load.rows == 1 && base_plan.load.levels.size() >= 2 &&
+         base_plan.staging_points * 8 >= (uint64_t{64} << 20)) ||
+        (base_plan.load.outer == 1 && base_plan.staging_points * 8 >= (uint64_t{256} << 20));
+    if (dense && !program.tuned && !direct_loses_pad) {
         const uint64_t input_bytes = base_plan.load.rows * source.used * scalar_bytes;
         const uint64_t required_align = scalar_bytes * scalars;
         if (BufferPtr direct_buf = acquire_direct_input(context, source.data, input_bytes)) {
@@ -911,7 +921,7 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
     // slots with zero IOKit wait lag, eliminating 128-512 MiB of dirty staging
     // DRAM writebacks.
     if (gpu::rendezvous_available() && plan.load.outer == 1 && plan.load.overlap == 0 &&
-        plan.bands.size() >= 4 && plan.staging_points * 8 >= (uint64_t{96} << 20)) {
+        plan.bands.size() >= 4 && plan.staging_points * 8 >= (uint64_t{64} << 20)) {
         const size_t bands = plan.bands.size();
         const bool rest_uses_staging = std::any_of(plan.rest.begin(), plan.rest.end(), [](const Pass& p) {
             return p.source == Slot::staging || p.target == Slot::staging;
@@ -1028,8 +1038,7 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
                 };
 
                 auto* ring_host = reinterpret_cast<float*>(mutable_data(ring_buffers[static_cast<size_t>(Slot::staging)].get()));
-                const unsigned cores = parallel::hardware_lanes();
-                const unsigned copy_lanes = std::max(2u, cores > 1 ? cores - cores / 8 : 1u);
+                const unsigned copy_lanes = std::max(2u, parallel::hardware_lanes());
                 // Single persistent team across all bands: lane 0 overlaps CB
                 // submission with Band 0 copy, and zero fork-join barriers occur
                 // between bands while respecting ring_slots completion flags.
@@ -1053,8 +1062,9 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
                 std::atomic<uint64_t> next_task{0};
                 std::atomic<size_t> unlocked_band{std::min(bands, ring_slots)};
                 std::atomic<bool> ring_expired{false};
-                struct alignas(128) Peak { float value = 0.0f; } peaks[parallel::max_lanes];
-                parallel::run_lanes(copy_lanes, [&](unsigned lane) {
+                struct alignas(128) Peak { float value = 0.0f; };
+                std::vector<Peak> peaks(copy_lanes);
+                auto ring_body = [&](unsigned lane) {
                     if (lane == 0) submit_ring();
                     float lp = 0.0f;
                     size_t b = 0;
@@ -1101,7 +1111,8 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
                         }
                     }
                     peaks[lane].value = lp;
-                });
+                };
+                parallel::run_lanes(copy_lanes, ring_body);
                 float peak = 0.0f;
                 for (const Peak& each : peaks) {
                     if (!(each.value <= peak)) peak = std::isnan(peak) ? peak : each.value;
@@ -1371,8 +1382,9 @@ BufferPtr run(sm_context* context, const Program& program, const Source& source,
 }
 
 void transpose_c128(sm_context* context, const sm_buffer* src, const sm_buffer* dst,
-                    uint64_t batch, uint64_t rows, uint64_t cols) {
+                    uint64_t batch, uint64_t rows, uint64_t cols, int32_t exp_shift) {
     if (!src || !dst || src == dst) throw Error(SM_EINVAL, "invalid transpose buffers");
+    if (exp_shift > 0 || exp_shift < -1074) throw Error(SM_EINVAL, "unsupported transpose exponent shift");
     if (!batch || !rows || !cols) return;
     if (batch > 65535u || rows > UINT32_MAX || cols > UINT32_MAX)
         throw Error(SM_ENOTSUP, "transpose dimensions exceed Metal grid limits");
@@ -1380,15 +1392,15 @@ void transpose_c128(sm_context* context, const sm_buffer* src, const sm_buffer* 
     src_bind.offset = device_view(src, context).offset;
     gpu::Binding dst_bind = gpu::bind(dst, context);
     dst_bind.offset = device_view(dst, context).offset;
-    MTL::ComputePipelineState* state = gpu::resolve_pipeline("sm_fft_transpose_c128");
+    static MTL::ComputePipelineState* const state = gpu::resolve_pipeline("sm_fft_transpose_c128");
     MSFFTTransposeParams params{};
     params.rows = static_cast<uint32_t>(rows);
     params.cols = static_cast<uint32_t>(cols);
+    params.exp_shift = exp_shift;
     const uint64_t gx = (cols + 15u) / 16u;
     const uint64_t gy = (rows + 15u) / 16u;
     if (gx > 65535u || gy > 65535u)
         throw Error(SM_ENOTSUP, "transpose tile grid exceeds Metal limits");
-    gpu::Batch batch_cmd(context);
     const gpu::IndexedBuffer bound[] = {{0, src_bind}, {1, dst_bind}};
     const gpu::IndexedBytes bytes[] = {{2, &params, sizeof(params)}};
     gpu::Grid grid;
@@ -1396,6 +1408,18 @@ void transpose_c128(sm_context* context, const sm_buffer* src, const sm_buffer* 
     grid.groups[1] = gy;
     grid.groups[2] = batch;
     grid.threads[0] = 256;
+
+    // Fast 0-gate Rendezvous on the main command queue (~1 us coherent(system) poll,
+    // zero secondary-queue cold wake and zero waitUntilCompleted() IOKit lag).
+    if (gpu::rendezvous_available()) {
+        gpu::Batch batch_cmd(context);
+        gpu::Rendezvous meeting(context, batch_cmd, 0);
+        batch_cmd.dispatch_indexed(state, bound, 2, bytes, 1, grid);
+        meeting.encode_done();
+        batch_cmd.commit();
+        if (meeting.finish()) return;
+    }
+    gpu::Batch batch_cmd(context);
     batch_cmd.dispatch_indexed(state, bound, 2, bytes, 1, grid);
     batch_cmd.commit_and_wait();
 }

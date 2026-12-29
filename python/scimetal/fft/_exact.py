@@ -17,9 +17,13 @@ there, and a call has to be left as the caller made it.
 """
 from __future__ import annotations
 
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 import functools
 import itertools
 import math
+import os
+import threading
 
 import numpy as np
 import scipy
@@ -128,6 +132,132 @@ def by_passes_applies(x, kind, shape, axes):
     return tuple(shape) == x.shape
 
 
+_STEAL_LOCK = threading.Lock()
+_STEAL_POOL: ThreadPoolExecutor | None = None
+_STEAL_WORKERS = os.cpu_count() or 1
+
+
+def _reset_steal_pool():
+    global _STEAL_POOL
+    _STEAL_POOL = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_steal_pool)
+
+
+def _shutdown_steal_pool():
+    global _STEAL_POOL
+    pool = _STEAL_POOL
+    _STEAL_POOL = None
+    if pool is not None:
+        pool.shutdown(wait=False)
+
+
+atexit.register(_shutdown_steal_pool)
+
+
+def _steal_pool() -> ThreadPoolExecutor:
+    global _STEAL_POOL
+    pool = _STEAL_POOL
+    if pool is None:
+        with _STEAL_LOCK:
+            pool = _STEAL_POOL
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=_STEAL_WORKERS, thread_name_prefix="sm-fft-exact")
+                _STEAL_POOL = pool
+    return pool
+
+
+def _steal_rows_2d(run_slice, source_2d, target_2d, chunk_rows):
+    """Dynamic work-stealing across all physical cores (P + E) in even-row chunks, bit-exact to workers=1."""
+    nrows = source_2d.shape[0]
+    next_row = [0]
+    lock = threading.Lock()
+
+    def worker(_):
+        while True:
+            with lock:
+                r0 = next_row[0]
+                if r0 >= nrows:
+                    return
+                r1 = min(r0 + chunk_rows, nrows)
+                next_row[0] = r1
+            run_slice(source_2d[r0:r1], target_2d[r0:r1], r0, r1)
+
+    list(_steal_pool().map(worker, range(_STEAL_WORKERS)))
+
+
+def _use_steal(rows, cols, inplace=False):
+    if _STEAL_WORKERS <= _native.performance_cores() or rows < 64:
+        return False
+    # Python ThreadPoolExecutor beats ducc0's 16-core pool on very long rows (e.g. 1024x65536)
+    # or large in-place 2D passes; on out-of-place 4096^2 / r2c, ducc0's zero-GIL C++ pool wins.
+    return (cols >= 16384 and rows * cols >= (4 << 20)) or (inplace and rows * cols >= (8 << 20))
+
+
+_EXACT_POW2_LENS = (1024, 2048, 4096)
+
+
+def _use_exact_pow2(rows, cols):
+    return cols in _EXACT_POW2_LENS and rows >= 64 and rows * cols >= (1 << 20)
+
+
+def _contiguous_c2c(source, target, forward, limit, scale=None):
+    """Bit-exact last-axis c2c on a C-contiguous complex128 array; returns True if ``scale`` was fused."""
+    rows = source.size // source.shape[-1]
+    cols = source.shape[-1]
+    if _use_exact_pow2(rows, cols):
+        even = rows & ~1
+        s2 = source.reshape(rows, cols)
+        t2 = target.reshape(rows, cols)
+        sc = 1.0 if scale is None else float(scale)
+        if _native_fft.exact_c2c_pow2_c128(s2, t2, even, cols, forward, 0, sc):
+            if rows != even:
+                _core.c2c(s2[even:], (1,), forward, 0, t2[even:], 1)
+                if scale is not None:
+                    _scale(t2[even:], scale)
+            return scale is not None
+    inplace = (source is target) or (source.__array_interface__["data"][0] == target.__array_interface__["data"][0])
+    if _use_steal(rows, cols, inplace=inplace):
+        s2 = source.reshape(rows, cols)
+        t2 = target.reshape(rows, cols)
+        even = rows & ~1
+        chunk = max(2, min(64, (262144 // max(cols, 1)) & ~1))
+        _steal_rows_2d(lambda a, b, _r0, _r1: _core.c2c(a, (1,), forward, 0, b, 1), s2[:even], t2[:even], chunk)
+        if rows != even:
+            _core.c2c(s2[even:], (1,), forward, 0, t2[even:], 1)
+        return False
+    axis = source.ndim - 1
+    _pass(lambda a, b, count: _core.c2c(a, (axis,), forward, 0, b, count), source, target, axis, limit)
+    return False
+
+
+def _contiguous_r2c(source, target, forward, limit):
+    rows = source.size // source.shape[-1]
+    cols = source.shape[-1]
+    if _use_steal(rows, cols, inplace=False) and rows % 2 == 0:
+        s2 = source.reshape(rows, cols)
+        t2 = target.reshape(rows, target.shape[-1])
+        chunk = max(2, min(64, (262144 // max(cols, 1)) & ~1))
+        _steal_rows_2d(lambda a, b, _r0, _r1: _core.r2c(a, (1,), forward, 0, b, 1), s2, t2, chunk)
+        return
+    axis = source.ndim - 1
+    _pass(lambda a, b, count: _core.r2c(a, (axis,), forward, 0, b, count), source, target, axis, limit)
+
+
+def _exp_shift_of(scale):
+    """Exact integer k <= 0 if scale == 2^k and -1074 <= k <= 0, else None."""
+    if scale is None or scale == 1.0:
+        return 0
+    if not (scale > 0.0 and math.isfinite(scale)):
+        return None
+    mant, exp = math.frexp(scale)
+    if mant == 0.5 and -1074 <= exp - 1 <= 0:
+        return exp - 1
+    return None
+
+
 def _should_transpose(shape, axis):
     """Whether GPU uint4 transpose + contiguous axis=-1 beats strided DTLB thrashing."""
     if axis == len(shape) - 1:
@@ -144,14 +274,102 @@ def _should_transpose(shape, axis):
 
 
 def wants_transpose(x, kind, shape, axes):
-    """Whether any pass in ``by_passes`` benefits from bit-exact GPU transpose."""
-    if _config.get_device() == "cpu" or not _native.has_metal():
-        return False
+    """Whether any pass in ``by_passes`` benefits from bit-exact GPU transpose or all-core stealing."""
     if kind in (R2C, C2R):
         half = list(shape)
         half[axes[-1]] = half[axes[-1]] // 2 + 1
-        return any(_should_transpose(half, axis) for axis in axes[:-1])
-    return any(_should_transpose(shape, axis) for axis in axes)
+        if _config.get_device() != "cpu" and _native.has_metal():
+            if any(_should_transpose(half, axis) for axis in axes[:-1]):
+                return True
+        if kind == R2C and _use_steal(math.prod(shape[:-1]), shape[-1]):
+            return True
+        return False
+    if _config.get_device() != "cpu" and _native.has_metal():
+        if any(_should_transpose(shape, axis) for axis in axes):
+            return True
+    if len(axes) == 1 and axes[0] == x.ndim - 1:
+        rows = math.prod(shape[:-1])
+        cols = shape[-1]
+        if _use_exact_pow2(rows, cols) or _use_steal(rows, cols):
+            return True
+    return False
+
+
+def by_1d_r2c_pooled_applies(x, kind, shape):
+    """Whether 1-D float64 rfft benefits from pooled output allocation (avoids mmap page faults)."""
+    if not KNOWN or x.ndim != 1 or kind != R2C:
+        return False
+    if _config.get_device() == "cpu" or not _native.has_metal():
+        return False
+    if not (x.flags.c_contiguous and x.flags.aligned and x.dtype.isnative and x.dtype.char == "d"):
+        return False
+    return shape[0] == x.shape[0] and shape[0] >= (1 << 19)
+
+
+def by_1d_r2c_pooled(x, n, norm, threads):
+    """Bit-exact 1-D float64 rfft into a pooled native output buffer."""
+    out = _alloc((n // 2 + 1,), np.complex128, True)
+    return _core.r2c(x, (0,), True, norm, out, threads)
+
+
+def by_1d_4step_applies(x, kind, shape):
+    """Whether 1-D power-of-two complex128 fft/ifft can run bit-exact via 4-step transpose + ducc0 twiddles."""
+    if not KNOWN or x.ndim != 1 or kind not in (FORWARD, 2):  # FORWARD=1, INVERSE=2
+        return False
+    if not (x.flags.c_contiguous and x.flags.aligned and x.dtype.isnative and x.dtype.char == "D"):
+        return False
+    n = shape[0]
+    if n != x.shape[0] or n < (1 << 19) or (n & (n - 1)) != 0:
+        return False
+    parts = _split(n)
+    return len(parts) == 2 and min(parts) >= 16
+
+
+def by_1d_4step(x, kind, n, norm, limit):
+    """Bit-exact 1-D power-of-two complex128 fft/ifft matching scipy.fft(..., workers=1) byte for byte."""
+    x = np.asarray(x)
+    forward = kind == FORWARD
+    limit = min(limit, thread_limit())
+    m1, m2 = sorted(_split(n))  # m1 <= m2, both powers of 2 >= 16
+    use_pool = _config.get_device() != "cpu" and _native.has_metal()
+    scale = {0: None, 1: 1.0 / math.sqrt(n), 2: 1.0 / n}[norm]
+    exp_shift = _exp_shift_of(scale)
+
+    # Step 1: transpose (m1, m2) -> tmp (m2, m1)
+    tmp = _alloc((m2, m1), np.complex128, use_pool)
+    if not _native_fft.exact_transpose_c128(x, tmp, 1, m1, m2):
+        tmp[...] = np.ascontiguousarray(x.reshape(m1, m2).T)
+
+    # Steps 2 & 3: contiguous c2c along axis 1 (length m1) + bit-exact ducc0 2-level twiddle + transpose -> res (m1, m2).
+    # Fast path: depth-first L1D NEON c2c with fused in-register ducc0 2-level twiddle (zero extra DRAM pass!)
+    # followed by GPU uint4 (or 8x8 stnp CPU) transpose tmp -> res.
+    res = _alloc((m1, m2), np.complex128, use_pool)
+    if _use_exact_pow2(m2, m1) and m2 % 2 == 0 and _native_fft.exact_c2c_pow2_c128(tmp, tmp, m2, m1, forward, m2, 1.0):
+        if not _native_fft.exact_transpose_c128(tmp, res, 1, m2, m1):
+            res[...] = np.ascontiguousarray(tmp.T)
+    elif use_pool and m2 >= 64 and m2 % 2 == 0:
+        _contiguous_c2c(tmp, tmp, forward, limit)
+        _native_fft.exact_twiddle_c128_inplace(tmp, m1, m2, forward)
+        if not _native_fft.exact_transpose_c128(tmp, res, 1, m2, m1):
+            res[...] = np.ascontiguousarray(tmp.T)
+    else:
+        _contiguous_c2c(tmp, tmp, forward, limit)
+        if not _native_fft.exact_twiddle_transpose_c128(tmp, res, m1, m2, forward):
+            return _core.c2c(x, (0,), forward, norm, None, _common(_split(n), 2, limit))
+
+    # Step 4: contiguous c2c along axis 1 (length m2), fusing non-pow2 scale directly into Stage 3 registers if needed.
+    fuse_shift = exp_shift if (exp_shift is not None and exp_shift < 0) else 0
+    step4_scale = scale if (scale is not None and fuse_shift == 0) else None
+    scaled_in_step4 = _contiguous_c2c(res, res, forward, limit, scale=step4_scale)
+
+    # Step 5: reuse tmp as out! Transpose (m1, m2) -> tmp (m2, m1) reshaped to (n,), fusing exact 2^k scaling.
+    out = tmp.reshape(n)
+    if not _native_fft.exact_transpose_c128(res, out, 1, m1, m2, fuse_shift):
+        out.reshape(m2, m1)[...] = res.T
+        fuse_shift = 0
+    if scale is not None and fuse_shift == 0 and not scaled_in_step4:
+        _scale(out, scale)
+    return out
 
 
 def _alloc(shape, dtype, use_pool):
@@ -171,28 +389,43 @@ def by_passes(x, kind, shape, axes, norm, limit):
     half[last] = half[last] // 2 + 1
     use_pool = _config.get_device() != "cpu" and _native.has_metal()
 
-    def complex_pass(source, target, axis):
+    def complex_pass(source, target, axis, fuse_exp_shift=0, fuse_scale=None):
         if _should_transpose(source.shape, axis):
             batch = math.prod(source.shape[:axis])
             rows = source.shape[axis]
             cols = math.prod(source.shape[axis + 1:])
             tshape = (cols, rows) if batch == 1 else (batch, cols, rows)
             tmp = _alloc(tshape, np.complex128, True)
-            if _native_fft.exact_transpose_c128(source, tmp, batch, rows, cols):
+            if _native_fft.exact_transpose_c128(source, tmp, batch, rows, cols, fuse_exp_shift):
                 t_axis = len(tshape) - 1
-                _pass(lambda a, b, count: _core.c2c(a, (t_axis,), forward, 0, b, count), tmp, tmp, t_axis, limit)
+                if batch == 1:
+                    _contiguous_c2c(tmp, tmp, forward, limit)
+                else:
+                    _pass(lambda a, b, count: _core.c2c(a, (t_axis,), forward, 0, b, count), tmp, tmp, t_axis, limit)
                 if _native_fft.exact_transpose_c128(tmp, target, batch, cols, rows):
-                    return
+                    return False
                 target[...] = np.swapaxes(tmp.reshape(batch, cols, rows), 1, 2).reshape(target.shape)
-                return
+                return False
+        if fuse_exp_shift:
+            _scale(source, math.ldexp(1.0, fuse_exp_shift))
+        if axis == source.ndim - 1:
+            return _contiguous_c2c(source, target, forward, limit, scale=fuse_scale)
         _pass(lambda a, b, count: _core.c2c(a, (axis,), forward, 0, b, count), source, target, axis, limit)
+        return False
 
     if kind == R2C:
         result = _alloc(half, np.complex128, use_pool)
-        _pass(lambda a, b, count: _core.r2c(a, (last,), forward, 0, b, count), x, result, last, limit)
-        _scale(result, scale)
-        for axis in axes[:-1]:
-            complex_pass(result, result, axis)
+        if last == x.ndim - 1:
+            _contiguous_r2c(x, result, forward, limit)
+        else:
+            _pass(lambda a, b, count: _core.r2c(a, (last,), forward, 0, b, count), x, result, last, limit)
+        exp_shift = _exp_shift_of(scale)
+        fused = (exp_shift is not None and exp_shift < 0 and len(axes) > 1
+                 and _should_transpose(result.shape, axes[0]))
+        if not fused:
+            _scale(result, scale)
+        for idx, axis in enumerate(axes[:-1]):
+            complex_pass(result, result, axis, exp_shift if (fused and idx == 0) else 0)
     elif kind == C2R:
         spectrum, work = x, _alloc(half, np.complex128, use_pool) if len(axes) > 1 else None
         for axis in axes[:-1]:
@@ -208,9 +441,15 @@ def by_passes(x, kind, shape, axes, norm, limit):
             at = order.index(contiguous)
             order[0], order[at] = order[at], order[0]
         result = _alloc(shape, np.complex128, use_pool)
+        exp_shift = _exp_shift_of(scale)
+        fuse_after_first = (exp_shift is not None and exp_shift < 0 and len(order) > 1
+                            and _should_transpose(result.shape, order[1]))
         for position, axis in enumerate(order):
-            complex_pass(result if position else x, result, axis)
-            if position == 0:
+            pass_scale = scale if (position == 0 and not fuse_after_first) else None
+            did_scale = complex_pass(result if position else x, result, axis,
+                                     exp_shift if (fuse_after_first and position == 1) else 0,
+                                     fuse_scale=pass_scale)
+            if position == 0 and not fuse_after_first and not did_scale:
                 _scale(result, scale)
     return result
 

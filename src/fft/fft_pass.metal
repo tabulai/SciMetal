@@ -753,14 +753,44 @@ SM_FFT_PASS(4096)
   }
 }
 
-// 100% bit-exact 16x16 tiled transpose of 16-byte elements (complex128 / uint4).
-// Zero arithmetic: copies raw bit patterns identically for strict double-precision
-// 2D/ND FFTs. Uses 16x17 padded TG tile (4.25 KiB) + 8-row super-tile Z-order
-// swizzling so adjacent threadgroups stay within 128x128 blocks on both reads
-// and writes, eliminating GPU TLB/L2 thrashing on large power-of-two matrices.
+// Exact IEEE-754 binary64 multiplication by 2^shift (shift <= 0, e.g. FFT 1/N or 1/sqrt(N)).
+// Handles normal, subnormal, underflow to signed zero (round-to-nearest-even),
+// signed zero, Inf, and NaN bit-identically to hardware FP64 multiplication.
 #ifndef SM_FFT_SHARED
-[[kernel]] void sm_fft_transpose_c128(const device uint4* in [[buffer(0)]],
-                                      device uint4* out [[buffer(1)]],
+static inline uint2 scale_f64_pow2(uint2 d, int shift) {
+  if (shift == 0) return d;
+  const uint lo = d.x, hi = d.y;
+  const uint sign = hi & 0x80000000u;
+  const uint e = (hi >> 20) & 0x7FFu;
+  const uint mant_hi = hi & 0x000FFFFFu;
+  if (e == 0x7FFu) {
+    return ((mant_hi | lo) != 0u) ? uint2(lo, hi | 0x00080000u) : d;
+  }
+  if (e == 0u && mant_hi == 0u && lo == 0u) return d;
+  if (shift < 0) {
+    const int new_e = int(e) + shift;
+    if (e != 0u && new_e >= 1) {
+      return uint2(lo, sign | (uint(new_e) << 20) | mant_hi);
+    }
+    const ulong sig = (e == 0u ? 0ul : (1ul << 52)) | (ulong(mant_hi) << 32) | ulong(lo);
+    const uint rshift = (e == 0u) ? uint(-shift) : uint(1 - new_e);
+    if (rshift >= 55u) return uint2(0u, sign);
+    ulong q = sig >> rshift;
+    const ulong rem = sig & ((1ul << rshift) - 1ul);
+    const ulong half_bit = 1ul << (rshift - 1u);
+    if (rem > half_bit || (rem == half_bit && (q & 1ul) != 0ul)) q += 1ul;
+    return uint2(uint(q), sign | uint(q >> 32));
+  }
+  return d;
+}
+
+// 100% bit-exact 16x16 tiled transpose of 16-byte elements (complex128 / uint4),
+// with optional fused exact IEEE-754 power-of-two scaling (p.exp_shift <= 0).
+// Uses 16x17 padded TG tile (4.25 KiB) + 8-row super-tile Z-order swizzling so
+// adjacent threadgroups stay within 128x128 blocks on both reads and writes,
+// eliminating GPU TLB/L2 thrashing on large power-of-two matrices.
+[[kernel]] void sm_fft_transpose_c128(const SM_FFT_DEVICE uint4* in [[buffer(0)]],
+                                      SM_FFT_DEVICE uint4* out [[buffer(1)]],
                                       constant MSFFTTransposeParams& p [[buffer(2)]],
                                       uint3 group [[threadgroup_position_in_grid]],
                                       uint3 groups [[threadgroups_per_grid]],
@@ -783,7 +813,11 @@ SM_FFT_PASS(4096)
   const uint r2 = tile_x * 16u + ty;
   const uint c2 = tile_y * 16u + tx;
   if (r2 < p.cols && c2 < p.rows) {
-    out[batch_base + ulong(r2) * ulong(p.rows) + ulong(c2)] = tile[tx][ty];
+    uint4 val = tile[tx][ty];
+    if (p.exp_shift != 0) {
+      val = uint4(scale_f64_pow2(val.xy, p.exp_shift), scale_f64_pow2(val.zw, p.exp_shift));
+    }
+    out[batch_base + ulong(r2) * ulong(p.rows) + ulong(c2)] = val;
   }
 }
 #endif

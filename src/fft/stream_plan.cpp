@@ -541,9 +541,9 @@ private:
 
     double load_cost(uint64_t chunk_points) const {
         const double points = static_cast<double>(rows_ * in_row_);
-        // Short pieces break the prefetchers' streams: below 32 KB of source
-        // every halving costs another quarter.
-        const double halvings = 12.0 - std::log2(static_cast<double>(chunk_points)) - (request_.wide ? 1.0 : 0.0);
+        // Short pieces break the prefetchers' streams: below 32 KB (or 64 KB for wide
+        // multi-thousand-piece loads) every halving costs another quarter.
+        const double halvings = 12.0 - std::log2(static_cast<double>(chunk_points)) - (request_.wide ? 0.25 : 0.0);
         const double penalty = 1.0 + 0.27 * std::clamp(halvings, 0.0, 6.0);
         return load_fixed_ns + points * (request_.wide ? wide_load_ns : load_ns) * penalty;
     }
@@ -586,17 +586,22 @@ private:
             return transposing[length_class][size_class] * runs;
         }
         const double lines = std::max(run(in, in_bytes), out == 1 ? 1.0 : run(out, out_bytes));
-        // Unpadded mega-stride result writes with >= 32 streams contend on GPU TLB/DRAM banks;
-        // shorter zero-TG final digits (<= 16 streams) avoid that write amplification.
+        // Unpadded mega-stride result writes contend on GPU TLB/DRAM banks;
+        // c2c 32-pt passes run via zero-TG coalesced sm_fft_simd32, while r2c odd-row
+        // strides still favor <= 16-stream zero-TG final digits.
+        const uint32_t tlb_limit = (request_.transform == Transform::c2c) ? 64u : 32u;
         const double result_tlb =
-            (step.to == Slot::result && out * out_bytes >= (uint64_t{2} << 20) && size >= 32) ? 1.55 : 1.0;
-        if (size <= calm_streams) return lines * result_tlb * (!direct_first && step.from == step.to ? 1.0 : 1.1);
+            (step.to == Slot::result && out * out_bytes >= (uint64_t{2} << 20) && size >= tlb_limit) ? 1.55 : 1.0;
+        // Zero-TG simd_shuffle_xor passes (sm_fft_simd32 / sm_fft_simd64) avoid all
+        // threadgroup memory and barriers on large-stride stages (stride >= 512 points).
+        const double simd_bonus = (in >= 512 && out > 1 && (size == 32 || size == 64)) ? 0.88 : 1.0;
+        if (size <= calm_streams) return lines * result_tlb * simd_bonus * (!direct_first && step.from == step.to ? 1.0 : 1.1);
         Crowd crowd{};
         add_streams(crowd, in * in_bytes, size);
         if (direct_first || step.from != step.to || in != out) add_streams(crowd, out * out_bytes, size);
         // 256-point passes across large strides span 128-256 distinct pages even when padded.
         const double wide_span = (size > 128 && in * in_bytes >= 4096) ? 1.15 : 1.0;
-        return lines * result_tlb * wide_span * std::max(1.05, crowd_factor(crowd));
+        return lines * result_tlb * simd_bonus * wide_span * std::max(1.05, crowd_factor(crowd));
     }
     // The same for exact passes, which come in powers of two only. They differ
     // most in what they do to cache lines (16 points) and to the pages.
