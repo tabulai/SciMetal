@@ -557,22 +557,7 @@ private:
         } else {
             const float* in = static_cast<const float*>(source_.data) + from;
             if (scalars_ == 2) {
-                if (present >= 2048u && (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
-                    uint64_t i = 0;
-                    for (; i + 16 <= present; i += 16) {
-                        const float32x4_t v0 = vld1q_f32(in + i + 0);
-                        const float32x4_t v1 = vld1q_f32(in + i + 4);
-                        const float32x4_t v2 = vld1q_f32(in + i + 8);
-                        const float32x4_t v3 = vld1q_f32(in + i + 12);
-                        __builtin_nontemporal_store(v0, reinterpret_cast<float32x4_t*>(out + i + 0));
-                        __builtin_nontemporal_store(v1, reinterpret_cast<float32x4_t*>(out + i + 4));
-                        __builtin_nontemporal_store(v2, reinterpret_cast<float32x4_t*>(out + i + 8));
-                        __builtin_nontemporal_store(v3, reinterpret_cast<float32x4_t*>(out + i + 12));
-                    }
-                    if (i < present) std::memcpy(out + i, in + i, (present - i) * sizeof(float));
-                } else {
-                    std::memcpy(out, in, present * sizeof(float));
-                }
+                std::memcpy(out, in, present * sizeof(float));
             } else {
                 const float32x4_t zero = vdupq_n_f32(0.0f);
                 uint64_t i = 0;
