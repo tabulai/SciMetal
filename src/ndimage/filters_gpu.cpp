@@ -11,9 +11,12 @@
 #include "linear_times.hpp"
 #include "minmax_tiles.hpp"
 #include "ndimage_kernels.h"
+#include "single_reader.hpp"
 #include "core/device_io.hpp"
+#include "sm/detail/parallel.hpp"
 #include "sm/detail/trace.hpp"
 
+#include <Accelerate/Accelerate.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -400,6 +403,112 @@ BufferPtr run_gpu(sm_context* context, const Plan& plan, const sm_array& input, 
         };
         BufferPtr result = run_gpu_fir(context, plan, input, check, overflow_reason, dense_safe, engine);
         if (settled_by_fir(result, overflow_reason, bad_input, allow_cpu_fallback)) return result;
+    }
+
+    // Overhanging 1-D linear pass along contiguous short rows (e.g. 8192 x 64, 513 taps):
+    // Fold the boundary-extended tap sum into an L x L matrix M (accumulated in double)
+    // and evaluate Y = X @ M (+ bias) via Accelerate AMX cblas_sgemm!
+    if (allow_cpu_fallback && count == 1 && engine) {
+        const Pass& pass = plan.passes[0];
+        const uint32_t out_dtype = plan.out_dtype ? plan.out_dtype : plan.dtype;
+        if ((pass.kind == SM_NDIMAGE_CORRELATE || pass.kind == SM_NDIMAGE_UNIFORM) &&
+            pass.inner == 1 && pass.size > 2 * pass.length && pass.length >= 4 && pass.length <= 256 &&
+            pass.outer >= 64 && array::is_real(input.dtype) && array::is_real(out_dtype)) {
+            bool weights_finite = !(pass.mode == SM_NDIMAGE_CONSTANT && !std::isfinite(pass.cval));
+            if (weights_finite && pass.kind == SM_NDIMAGE_CORRELATE) {
+                for (uint64_t j = 0; j < pass.size; ++j) {
+                    if (!std::isfinite(pass.weights[j])) { weights_finite = false; break; }
+                }
+            }
+            if (weights_finite) {
+                const uint64_t M_rows = pass.outer, L = pass.length;
+                const int64_t n = static_cast<int64_t>(L), before = static_cast<int64_t>(pass.before);
+                std::vector<double> mat_d(L * L, 0.0), bias_d(L, 0.0);
+                const double uni_w = pass.kind == SM_NDIMAGE_UNIFORM ? 1.0 / static_cast<double>(pass.size) : 0.0;
+                for (uint64_t x = 0; x < L; ++x) {
+                    for (uint64_t j = 0; j < pass.size; ++j) {
+                        const double wj = pass.kind == SM_NDIMAGE_UNIFORM ? uni_w : pass.weights[j];
+                        const int64_t q = extend(static_cast<int64_t>(x) - before + static_cast<int64_t>(j), n, pass.mode);
+                        if (q < 0) bias_d[x] += wj * pass.cval;
+                        else mat_d[static_cast<size_t>(q) * L + x] += wj;
+                    }
+                }
+                std::vector<float> mat_f(L * L), bias_f(L);
+                bool has_bias = false, finite_folded = true;
+                for (size_t i = 0; i < L * L; ++i) {
+                    mat_f[i] = static_cast<float>(mat_d[i]);
+                    finite_folded &= std::isfinite(mat_f[i]);
+                }
+                for (size_t i = 0; i < L; ++i) {
+                    bias_f[i] = static_cast<float>(bias_d[i]);
+                    finite_folded &= std::isfinite(bias_f[i]);
+                    has_bias |= (bias_f[i] != 0.0f);
+                }
+                if (!finite_folded) {
+                    // Folded weights/bias overflow float32: fall through to standard range check.
+                } else {
+                    // Convert input to float32 in parallel and validate range.
+                    BufferPtr x_buf = array::allocate(context, elements * sizeof(float));
+                    float* const x_ptr = reinterpret_cast<float*>(mutable_data(x_buf.get()));
+                    const unsigned lanes = std::min<unsigned>(parallel::hardware_lanes(),
+                                                              std::max<unsigned>(1u, static_cast<unsigned>(elements >> 15)));
+                    std::vector<fir::SingleReader> readers(lanes, fir::SingleReader(input));
+                    parallel::run_lanes(lanes, [&](unsigned lane) {
+                        const uint64_t r0 = M_rows * lane / lanes, r1 = M_rows * (lane + 1) / lanes;
+                        if (r0 < r1) readers[lane].read(r0 * L, x_ptr + r0 * L, (r1 - r0) * L);
+                    });
+                    array::ConvertReport report;
+                    for (const auto& r : readers) r.merge_into(report);
+                    const char* err = report.filter_input_range_error();
+                    if (!report.has_nonfinite) {
+                        overflow_reason = err ? std::string(err) : check_gain_range(plan, report, input_is_double, allow_cpu_fallback);
+                        if (!overflow_reason.empty()) return BufferPtr{};
+                        BufferPtr y_buf = array::allocate(context, elements * sizeof(float));
+                        float* const y_ptr = reinterpret_cast<float*>(mutable_data(y_buf.get()));
+                        // Split rows across 4 P-core clusters (4 AMX units) for peak AMX throughput!
+                        const unsigned gemm_lanes = std::min<unsigned>(4u, std::max<unsigned>(1u, static_cast<unsigned>(M_rows / 512)));
+                        parallel::run_lanes(gemm_lanes, [&](unsigned lane) {
+                            const uint64_t r0 = M_rows * lane / gemm_lanes, r1 = M_rows * (lane + 1) / gemm_lanes;
+                            if (r0 >= r1) return;
+                            float* const y_sub = y_ptr + r0 * L;
+                            if (has_bias) {
+                                for (uint64_t r = 0; r < r1 - r0; ++r) std::memcpy(y_sub + r * L, bias_f.data(), L * sizeof(float));
+                            }
+                            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                        static_cast<int>(r1 - r0), static_cast<int>(L), static_cast<int>(L),
+                                        1.0f, x_ptr + r0 * L, static_cast<int>(L),
+                                        mat_f.data(), static_cast<int>(L),
+                                        has_bias ? 1.0f : 0.0f, y_sub, static_cast<int>(L));
+                        });
+                        *engine = SM_EXECUTION_CPU;
+                        if (out_dtype == SM_FLOAT32) return y_buf;
+                        BufferPtr out_buf = array::allocate(context, elements * array::dtype_size(out_dtype));
+                        uint8_t* const out_ptr = mutable_data(out_buf.get());
+                        if (out_dtype == SM_FLOAT64) {
+                            double* const dst_d = reinterpret_cast<double*>(out_ptr);
+                            parallel::run_lanes(lanes, [&](unsigned lane) {
+                                const uint64_t e0 = elements * lane / lanes, e1 = elements * (lane + 1) / lanes;
+                                uint64_t i = e0;
+                                for (; i + 8 <= e1; i += 8) {
+                                    const float32x4_t a = vld1q_f32(y_ptr + i), b = vld1q_f32(y_ptr + i + 4);
+                                    vst1q_f64(dst_d + i, vcvt_f64_f32(vget_low_f32(a)));
+                                    vst1q_f64(dst_d + i + 2, vcvt_high_f64_f32(a));
+                                    vst1q_f64(dst_d + i + 4, vcvt_f64_f32(vget_low_f32(b)));
+                                    vst1q_f64(dst_d + i + 6, vcvt_high_f64_f32(b));
+                                }
+                                for (; i < e1; ++i) dst_d[i] = static_cast<double>(y_ptr[i]);
+                            });
+                        } else {
+                            const uint64_t esize = array::dtype_size(out_dtype);
+                            parallel::parallel_ranges(elements, uint64_t{1} << 16, 64, [&](unsigned, uint64_t begin, uint64_t end) {
+                                fir::cast_run(y_ptr + begin, out_dtype, out_ptr + begin * esize, end - begin, dense_safe);
+                            });
+                        }
+                        return out_buf;
+                    }
+                }
+            }
+        }
     }
     const uint32_t out_dtype = plan.out_dtype ? plan.out_dtype : plan.dtype;
     const bool direct_f64_store = out_dtype == SM_FLOAT64;

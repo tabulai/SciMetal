@@ -247,9 +247,12 @@ namespace {
 // output while the rest of the input is still being converted. `raw` inputs
 // are read in their own type; `cast` results are stored in spec.out_dtype by a
 // last dispatch. `overflow_reason` is what check() says about the input.
-BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TilePlan& plan, const sm_array& input, bool raw,
-                    bool cast, uint64_t out_bytes, bool need_report,
-                    const std::function<std::string(const array::ConvertReport&)>& check,
+// When `allow_cpu_split` is true on a 2-D host-memory array, splits output rows
+// between 64 GPU cores and 16 P-cores (zero-copy float32 NEON in exact GPU raster
+// FMA order) to eliminate full-image narrowing and overlap GPU latency with compute.
+BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TapTable& taps, const TilePlan& plan,
+                    const sm_array& input, bool raw, bool cast, bool allow_cpu_split, uint64_t out_bytes,
+                    bool need_report, const std::function<std::string(const array::ConvertReport&)>& check,
                     std::string& overflow_reason) {
     BufferPtr output = array::allocate(ctx, out_bytes), typed;
     BufferPtr source;
@@ -278,6 +281,122 @@ BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TilePlan& pl
     const uint64_t head = spec.mode[0] == Wrap ? std::min(rows, (above + step - 1) / step * step) : 0;
     constexpr uint32_t bands = 4; // the best count found for banded loads
     const bool in_place = source || direct;
+
+    // Heterogeneous 16P + 64GPU co-execution for 2-D host-memory arrays when allowed (SM_EXECUTION_AUTO).
+    if (allow_cpu_split && !in_place && !cast && spec.in_shape.ndim == 2 && spec.out_shape.ndim == 2 &&
+        spec.in_shape.dims[0] == spec.out_shape.dims[0] && spec.in_shape.dims[1] == spec.out_shape.dims[1] &&
+        spec.mode[0] != Wrap && rows >= 128 && spec.out_shape.dims[1] >= 16 &&
+        (raw || spec.in_dtype == SM_FLOAT64 || spec.in_dtype == SM_FLOAT32) &&
+        (spec.in_dtype == SM_FLOAT64 || spec.in_dtype == SM_FLOAT32 || spec.in_dtype == SM_BOOL ||
+         spec.in_dtype == SM_UINT8 || spec.in_dtype == SM_INT8 || spec.in_dtype == SM_UINT16 || spec.in_dtype == SM_INT16) &&
+        (spec.out_dtype == SM_FLOAT64 || spec.out_dtype == SM_FLOAT32 || spec.out_dtype == SM_UINT8 ||
+         spec.out_dtype == SM_INT8 || spec.out_dtype == SM_UINT16 || spec.out_dtype == SM_INT16)) {
+        const double elems_k = static_cast<double>(spec.out_shape.elements) * 1e-3;
+        const double in_w = static_cast<double>(array::dtype_size(spec.in_dtype));
+        const double out_w = static_cast<double>(array::dtype_size(spec.out_dtype));
+        const double K = static_cast<double>(taps.taps.size());
+        // Measured M1 Ultra zero-spill rates (scaled by Crowding::factor() for CPU contention):
+        // - CPU zero-copy 16-acc float32 NEON: max(5.5*(in+out), 18 + 1.85*K) ps/elem
+        // - GPU load (CPU->shared buf, 2-band async commit): f64=24, f32=13, u16=7, u8=4 ps/elem
+        // - GPU kernel: 14 + 0.65*K + 2.2*out_w ps/elem; wakeup late ~ 340 us (overlapped with band 1 load!)
+        const double crowding = parallel::Crowding::factor();
+        const double cpu_work = elems_k * std::max(5.5 * (in_w + out_w), 18.0 + 1.85 * K) * crowding;
+        const double load_ps = (in_w == 8 ? 24.0 : in_w == 4 ? 13.0 : in_w == 2 ? 7.0 : 4.0) * crowding;
+        const double gpu_kernel = elems_k * (14.0 + 0.50 * K + 2.2 * out_w);
+        constexpr double gpu_late = 340e3;
+        // Band 0 (half of gpu_rows) wakes the GPU while band 1 loads, then CPU runs (1-g) while GPU finishes:
+        // gpu_late + (gpu_kernel - 0.5*load) * g == cpu_work * (1 - g)
+        const double load_all = elems_k * load_ps;
+        double g_frac = std::clamp((cpu_work - gpu_late) / std::max(1.0, cpu_work + gpu_kernel - 0.5 * load_all), 0.0, 0.88);
+        const double split_ns = std::max(gpu_late + (gpu_kernel + 0.5 * load_all) * g_frac,
+                                         load_all * g_frac + cpu_work * (1.0 - g_frac));
+        const double gpu_only_ns = gpu_late + 0.5 * load_all + gpu_kernel;
+        if (gpu_only_ns + 40e3 < split_ns) {
+            g_frac = 1.0;
+        } else if (cpu_work + 40e3 <= split_ns || g_frac < 0.15) {
+            g_frac = 0.0;
+        }
+        uint64_t gpu_rows = g_frac >= 1.0 ? rows : static_cast<uint64_t>(std::llround(g_frac * static_cast<double>(rows)));
+        gpu_rows = (gpu_rows / step) * step;
+        if (gpu_rows > 0 && gpu_rows < rows && (gpu_rows <= above || gpu_rows + below > in_rows)) gpu_rows = rows;
+
+        if (gpu_rows < rows) {
+            uint8_t* const out_ptr = mutable_data(output.get()); // grab before batch.commit() so CPU runs concurrently!
+            if (gpu_rows == 0) {
+                array::ConvertReport cpu_report;
+                if (run_single_rows(spec, taps, input.data, out_ptr, 0, rows,
+                                    (!raw && need_report) ? &cpu_report : nullptr)) {
+                    if (!raw) overflow_reason = check(cpu_report);
+                    return output;
+                }
+            } else {
+                const uint64_t gpu_in_rows = gpu_rows + below;
+                array::Shape sub_shape = spec.in_shape;
+                sub_shape.dims[0] = gpu_in_rows;
+                sub_shape.elements = gpu_in_rows * spec.in_shape.dims[1];
+                array::ConvertReport gpu_report;
+                const bool two_band = gpu_rows >= 8 * step && gpu_in_rows > 4 * reach && sub_shape.elements >= (uint64_t{1} << 20);
+                uint64_t next_row = 0;
+                const Ready split_ready = [&](const sm_buffer* buf, uint64_t loaded) {
+                    const bool last = loaded == gpu_in_rows;
+                    uint64_t end = gpu_rows;
+                    if (!last) end = std::min<uint64_t>(gpu_rows, loaded - std::min(loaded, below)) / step * step;
+                    if (end <= next_row) return;
+                    gpu::Batch& batch = begin_batch();
+                    plan.encode(batch, buf, output.get(), next_row, end);
+                    next_row = std::max(next_row, end);
+                    batch.commit();
+                };
+                if (two_band) {
+                    if (raw) copy_banded(ctx, input, sub_shape, source, gpu_in_rows, 2, split_ready);
+                    else array::load_single_banded(ctx, input, sub_shape, source, need_report ? &gpu_report : nullptr,
+                                                   /*raw_bool=*/true, gpu_in_rows, 2, split_ready);
+                    if (!raw && need_report && gpu_report.overflowed) {
+                        overflow_reason = check(gpu_report);
+                        if (!overflow_reason.empty()) return output;
+                    }
+                } else {
+                    if (raw) {
+                        copy_banded(ctx, input, sub_shape, source, gpu_in_rows, 1, [](const sm_buffer*, uint64_t) {});
+                    } else {
+                        source = array::load_single(ctx, input, sub_shape, need_report ? &gpu_report : nullptr, /*raw_bool=*/true);
+                        if (need_report && gpu_report.overflowed) {
+                            overflow_reason = check(gpu_report);
+                            if (!overflow_reason.empty()) return output;
+                        }
+                    }
+                    gpu::Batch& batch = begin_batch();
+                    plan.encode(batch, source.get(), output.get(), 0, gpu_rows);
+                    batch.commit();
+                }
+                // GPU is already running [0, gpu_rows); 16 P-cores now concurrently run [gpu_rows, rows)!
+                array::ConvertReport cpu_report;
+                const bool cpu_ok = run_single_rows(spec, taps, input.data, out_ptr, gpu_rows, rows,
+                                                    (!raw && need_report) ? &cpu_report : nullptr);
+                for (auto& batch : batches) batch->wait();
+                if (!cpu_ok) {
+                    if (raw) copy_banded(ctx, input, spec.in_shape, source, in_rows, 1, [](const sm_buffer*, uint64_t) {});
+                    else source = array::load_single(ctx, input, spec.in_shape, need_report ? &gpu_report : nullptr, /*raw_bool=*/true);
+                    gpu::Batch& tail = begin_batch();
+                    plan.encode(tail, source.get(), output.get(), gpu_rows, rows);
+                    tail.commit_and_wait();
+                    if (!raw) overflow_reason = check(gpu_report);
+                    return output;
+                }
+                if (!raw) {
+                    array::ConvertReport combined = gpu_report;
+                    combined.overflowed |= cpu_report.overflowed;
+                    combined.inexact_int |= cpu_report.inexact_int;
+                    combined.has_nonfinite |= cpu_report.has_nonfinite;
+                    combined.max_finite = std::max(combined.max_finite, cpu_report.max_finite);
+                    combined.max_magnitude = std::max(combined.max_magnitude, cpu_report.max_magnitude);
+                    overflow_reason = check(combined);
+                }
+                return output;
+            }
+        }
+    }
+
     const bool banded = !in_place && bands > 1 && spec.in_shape.ndim >= 2 && spec.in_shape.elements >= (uint64_t{1} << 20) &&
                         in_rows >= 8 * bands && in_rows > 2 * uint64_t{bands} * reach;
 
@@ -388,7 +507,9 @@ BufferPtr run_gpu(sm_context* ctx, const StencilSpec& spec, const TapTable& taps
         const TilePlan plan(ctx, joined, spec.in_shape.ndim > 2 ? joined_taps : taps, channels, raw ? own_type : SM_TILE_F32,
                             target == SM_TILE_TYPES ? SM_TILE_F32 : target);
         if (plan.valid()) {
-            BufferPtr output = run_tiled(ctx, joined, plan, input, raw, target == SM_TILE_TYPES,
+            const TapTable& active_taps = spec.in_shape.ndim > 2 ? joined_taps : taps;
+            BufferPtr output = run_tiled(ctx, joined, active_taps, plan, input, raw, target == SM_TILE_TYPES,
+                                         allow_cpu_fallback && channels == 1,
                                          target == SM_TILE_TYPES ? gpu_out_bytes : final_out_bytes, need_gain_check, check,
                                          overflow_reason);
             if (!overflow_reason.empty()) return refused();

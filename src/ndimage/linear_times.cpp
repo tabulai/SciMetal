@@ -27,7 +27,7 @@ double exact_cost(const LinearPlan& plan, const Pass& pass, double width, uint64
         return (50 + 330 / lanes) * (array::dtype_size(plan.in_dtype) < 4 ? 1.6 : 1) + (width - 4) * (lanes > 1 ? 15 : -20) + outgrown;
     }
     double cost = pass.symmetry == Symmetry::none ? 22 + 2.8 * taps : 22 + 6.3 * std::floor(taps / 2 + 1); // mirrored samples are added first
-    if (pass.inner > 1) cost += (width - 4) * 2.5 + outgrown;
+    if (pass.inner > 1) cost += (width - 4) * (pass.inner >= 1024 ? 5.5 : 2.5) + outgrown;
     if (row < 48) cost *= (width > 6 ? 1.75 : 1.4) * (row > 16 && row % 16 ? 1.3 : 1); // rows are mostly ends
     return cost;
 }
@@ -132,30 +132,38 @@ double exact_time(const LinearPlan& plan) {
 double single_time(const LinearPlan& plan, bool covered, bool resident) {
     if (const Volume volume(plan); volume.many || volume.few) return single_time(volume, blocks_pay(volume));
     const auto [in, out, wide] = Widths(plan);
-    double passes = 0, taps = 0, lanes = 10.0 * static_cast<double>(plan.chains.size()), kernel = 0;
+    double passes = 0, taps = 0, lanes = 8.0 * static_cast<double>(plan.chains.size()), kernel = 0;
     for (const auto& chain : plan.chains) {
         for (const Pass& pass : chain) {
             const double window = static_cast<double>(pass.size);
             passes += 1;
             taps += window;
-            lanes += 16 + 2.1 * window;
-            if (pass.inner == 1) lanes += (&pass == chain.data() ? 12e3 : 4e3) / static_cast<double>(pass.length); // the ends of the rows
-            kernel += 1.3 * (12 + 0.95 * std::max(window, 9.0));
+            lanes += 10.0 + 1.6 * window;
+            if (pass.inner == 1) lanes += (&pass == chain.data() ? 10e3 : 4e3) / static_cast<double>(pass.length); // the ends of the rows
+            kernel += 1.05 * (10.0 + (passes > 1 && pass.inner == 1 && window <= 129 ? 0.55 : 0.75) * std::max(window, 9.0));
         }
     }
     const double n = static_cast<double>(plan.shape.elements) * 1e-3; // picoseconds to nanoseconds
     if (!covered) {
+        // Folded L x L AMX SGEMM handles overhanging short rows (size > 2 * length, length <= 256) in microseconds.
+        if (plan.chains.size() == 1 && plan.chains[0].size() == 1) {
+            const Pass& p = plan.chains[0][0];
+            if (p.kind == SM_NDIMAGE_CORRELATE && p.inner == 1 && p.length >= 4 && p.length <= 256 &&
+                p.size > 2 * p.length && p.outer >= 64) {
+                return 80e3 + n * (15.0 + 0.35 * static_cast<double>(p.length));
+            }
+        }
         const double load = in == 8 ? 60 : in == 4 ? (resident ? 12 : 42) : resident ? 5 : 20;
         const bool narrow = plan.shape.dims[plan.shape.ndim - 1] < 64;
         return (narrow ? 400e3 : 360e3) + (narrow ? 1.45 : 1) * n * (load + 11 * passes + 0.65 * taps);
     }
-    if (is_volume(plan)) return 500e3 + n * (51 + 5.2 * passes + 0.76 * taps + 6.8 * (wide - 4)); // all on the GPU
-    // The best division, as filters_gpu_fir.cpp makes it. The GPU starts 0.7 ms late.
-    constexpr double late = 700e3;
-    lanes += 11 * (wide - 4);
-    const double copy = in == 8 ? 48 : 31, part = std::clamp((lanes - late / n) / (kernel + lanes - copy), 0.0, 1.0);
+    if (is_volume(plan)) return 500e3 + n * (42 + 4.5 * passes + 0.65 * taps + 6.0 * (wide - 4)); // 3D CPU+GPU
+    // The best division, as filters_gpu_fir.cpp makes it. The GPU starts ~0.55 ms late.
+    constexpr double late = 550e3;
+    lanes += 8.0 * (wide - 4);
+    const double copy = in == 8 ? 34 : in == 4 ? 18 : 6, part = std::clamp((lanes - late / n) / (kernel + lanes - copy), 0.0, 1.0);
     const double divided = std::min(n * lanes, late + n * kernel * part);
-    const double time = 25e3 + std::max(divided, n * std::max(5.0 * (in + out), 40.0)); // at the least the memory traffic
+    const double time = 25e3 + std::max(divided, n * std::max(4.0 * (in + out), 28.0)); // at the least the memory traffic
     if (!resident) return time;
     return std::min(time, 350e3 + n * (8 + 0.35 * kernel + (in == 4 ? 0 : in == 8 ? 60 : 28)));
 }
