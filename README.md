@@ -17,13 +17,14 @@ python -m pip install --upgrade scimetal
 
 | Installation | Native `ndimage` functions | `fft` transforms | `signal` functions | `special` functions |
 |---|---:|---:|---:|---:|
+| [PyPI 0.1.3 wheel](https://pypi.org/project/scimetal/0.1.3/) | 30 | 12 | 9 | 1 |
 | [PyPI 0.1.2 wheel](https://pypi.org/project/scimetal/0.1.2/) | 30 | 12 | 9 | 1 |
 | [PyPI 0.1.1 wheel](https://pypi.org/project/scimetal/0.1.1/) | 28 | 12 | 7 | 0 |
 | [PyPI 0.1.0 wheel](https://pypi.org/project/scimetal/0.1.0/) | 13 | 12 | 7 | 0 |
 
-Version 0.1.2 adds Euclidean distance transforms, connected-component labeling,
-Savitzky–Golay filtering, frequency responses for cascaded second-order filters,
-and Voigt profiles. Use `scimetal.accelerated()` to inspect your installation.
+[Version 0.1.3](#new-in-013) speeds up image filters, Fourier transforms, signal processing
+and Voigt profiles. It adds `scimetal.asarray()`, `scimetal.batch_map()` and
+`scimetal.warm_up()`. Use `scimetal.accelerated()` to inspect your installation.
 
 ## Requirements
 
@@ -50,9 +51,9 @@ cmake --preset cpu-only && cmake --build --preset cpu-only && ctest --preset cpu
 ```
 
 - The `metal` preset builds `.build/metal/libscimetal.dylib` with Metal GPU kernels and
-  runs all 22 native tests (including `_validated` runs under Metal API & shader validation).
+  runs 31 native tests (including `_validated` runs under Metal API & shader validation).
 - The `cpu-only` preset builds `.build/cpu-only/libscimetal.dylib` (`SM_ENABLE_METAL=OFF`)
-  and runs all 12 CPU-only native tests.
+  and runs 16 CPU-only native tests.
 
 ### Wheel build
 
@@ -124,10 +125,16 @@ in the current context. Functions exposed directly from SciPy leave that record 
 `precision(...)` and `device(...)` apply within a `with` block in the current thread or
 task. The setters `set_precision`, `set_device`, and `set_small_inputs` change process-wide defaults.
 
-## Unreleased: new engines
+## New in 0.1.3
 
-Median times on an M1 Ultra (16 performance cores, 64-core GPU, macOS 26.5.1, SciPy 1.18.1),
-version 0.1.2 and this one in alternating bursts, with some other work on the machine:
+Across 164 warm workloads on an M1 Ultra, the median speedup over 0.1.2 was
+**2.14× in fast mode** and **2.92× in strict mode**. All 164 strict outputs matched
+0.1.2 byte for byte. The [release validation](https://github.com/tabulai/SciMetal/pull/10)
+used automatic routing, including the CPU, Metal and threaded SciPy paths.
+
+The table shows selected median times from a separate run during development
+on an M1 Ultra (16 performance cores, 64-core GPU, macOS 26.5.1, SciPy 1.18.1).
+The two builds ran in alternating bursts with other work on the machine.
 
 | Workload | 0.1.2 `fast` | now | 0.1.2 `strict` | now |
 |---|---:|---:|---:|---:|
@@ -275,8 +282,9 @@ run `cmake --preset metal -U SM_FAMILIES` before rebuilding to pick up
   all 12 official SciPy 1.18.1 macOS arm64 wheels, including free-threaded
   CPython builds. SciMetal requires macOS 15 or later.
   Unverified builds, unsupported arguments, nondefault floating-point settings,
-  and nonfinite results go through SciPy. Double-precision FFTs delegate with the
-  caller's worker settings.
+  and nonfinite results go through SciPy. Double-precision FFTs respect explicit
+  worker settings. When `workers` is unset, SciMetal can parallelize large transforms
+  on SciPy. Set `SCIMETAL_FFT_THREADED_FALLBACK=0` to disable automatic threading.
   Large signal FFT convolutions can delegate to multithreaded SciPy.
   [SciPy 1.18.1 release files](https://pypi.org/project/scipy/1.18.1/#files)
 - **Guard rails (`auto` re-routing / forced `gpu` decline)**:

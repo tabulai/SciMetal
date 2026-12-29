@@ -13,21 +13,25 @@ The wheel supports Apple Silicon Macs running macOS 15 or later with Python
 python -m pip install --upgrade scimetal
 ```
 
+## New in 0.1.3
+
+SciMetal 0.1.3 speeds up image filters, Fourier transforms, signal processing and
+Voigt profiles. On an M1 Ultra with SciPy 1.18.1, 164 warm workloads showed a
+median speedup over 0.1.2 of **2.14× in fast mode** and **2.92× in strict mode**.
+Performance varies with the hardware, array shape and data type.
+
+- `scimetal.asarray(x)` copies an array into shared CPU and GPU memory for repeated use.
+- `scimetal.batch_map(function, items, workers=4)` overlaps calls and yields results in input order.
+- `scimetal.warm_up()` starts Metal in the background while data loads. Avoid it if your program will call `fork()` later.
+
 ## Native coverage
 
-**SciMetal 0.1.2** provides native routes for 30 `ndimage` functions, 12 `fft`
-transforms, 9 `signal` functions, and `special.voigt_profile`. This release adds
-five functions.
-
-- `ndimage.distance_transform_edt` computes exact distances for 2-D Boolean and uint8 masks with unit spacing.
-- `ndimage.label` finds four-connected components in 2-D masks.
-- `signal.savgol_filter` smooths signals and estimates derivatives with a Savitzky–Golay filter.
-- `signal.freqz_sos` evaluates the frequency response of cascaded float32 second-order sections.
-- `special.voigt_profile` evaluates broadcast float32 line profiles.
+SciMetal provides native routes for 30 `ndimage` functions, 12 `fft` transforms,
+9 `signal` functions and `special.voigt_profile`.
 
 Use `scimetal.accelerated()` to list the registered functions and
 `scimetal.explain()` after a call to see which engine handled your input.
-[Coverage and benchmarks](https://github.com/tabulai/SciMetal/tree/v0.1.2#new-in-012)
+[Coverage and benchmarks](https://github.com/tabulai/SciMetal/tree/v0.1.3#new-in-013)
 
 ## Usage
 
