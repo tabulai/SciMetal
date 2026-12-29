@@ -37,6 +37,8 @@ std::optional<Problem> describe(const sm_array& in1, const sm_array& in2, const 
 // largest magnitudes of the two inputs, all of whose values are finite. 0
 // stands for an input of zeros, not of values that single precision loses.
 bool in_range(const Problem& problem, double peak1, double peak2);
+// Same for double-precision CPU transforms.
+bool in_range_double(const Problem& problem, double peak1, double peak2);
 
 int64_t ceil_div(int64_t a, int64_t b);
 int64_t floor_div(int64_t a, int64_t b);
@@ -52,11 +54,18 @@ Only only_engine();
 //
 // The GPU engine also declines when the general one (run_fft_conv_gpu) with
 // transforms of `general_elements` elements is expected to be faster.
-BufferPtr run_gpu(sm_context* context, const Problem& problem, uint64_t general_elements);
+// When `allow_hetero` is true, large overlap-save calls co-execute across both
+// the GPU and CPU performance cores simultaneously.
+BufferPtr run_gpu(sm_context* context, const Problem& problem, uint64_t general_elements, bool allow_hetero = false);
 // The CPU engine declines when it expects to take longer than `time_limit` ns.
 // Double-precision inputs are transformed in double precision if that costs
 // little more, and always with `exact`.
 BufferPtr run_cpu(sm_context* context, const Problem& problem, double time_limit, bool exact, uint32_t& compute_dtype);
+// Runs a single-precision CPU sub-problem directly into caller-provided output
+// storage (used for heterogeneous CPU+GPU co-execution). Populates input range
+// reports; returns false if no CPU plan covers the sub-problem.
+bool run_cpu_slice(sm_context* context, const Problem& problem, void* out_data, bool stream_out,
+                   array::ConvertReport& report1, array::ConvertReport& report2);
 // Expected times of a call in ns: on the GPU with the faster of its engines.
 double gpu_time(const Problem& problem, uint64_t general_elements);
 double cpu_time(const Problem& problem, bool exact);

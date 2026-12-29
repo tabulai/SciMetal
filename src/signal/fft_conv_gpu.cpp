@@ -263,7 +263,8 @@ BufferPtr run_fft_conv_gpu(sm_context* context, const sm_array& in1_orig, const 
     }
     if (route_options.precision != SM_PRECISION_STRICT) {
         const auto problem = describe(in1_orig, in2_orig, plan_in);
-        BufferPtr result = problem ? fused::run_gpu(context, *problem, plan_in.effective_fft_elements) : BufferPtr{};
+        const bool allow_hetero = route_options.execution == SM_EXECUTION_AUTO && fused::only_engine() != fused::Only::gpu;
+        BufferPtr result = problem ? fused::run_gpu(context, *problem, plan_in.effective_fft_elements, allow_hetero) : BufferPtr{};
         if (result) {
             if (out_nf_flags) *out_nf_flags = 0; // it takes finite values only
             out_compute_dtype = array::single_of(plan_in.out_dtype);
@@ -687,7 +688,7 @@ BufferPtr run_fft_conv_within(sm_context* context, const sm_array& in1, const sm
     }
     out_engine = SM_EXECUTION_GPU;
     out_compute_dtype = array::single_of(plan.out_dtype);
-    return fused::run_gpu(context, *problem, UINT64_MAX);
+    return fused::run_gpu(context, *problem, UINT64_MAX, only != fused::Only::gpu);
 }
 
 } // namespace sm::detail::signal

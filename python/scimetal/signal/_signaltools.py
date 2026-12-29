@@ -302,8 +302,19 @@ def _freq_convolve(function: str, in1, in2, mode, axes, overlap_add: bool) -> np
         _decline("device policy 'cpu': there is no native CPU FFT convolution",
                  context=_threaded_fft_context(in1, in2))
     if double_out and _config.get_precision() == "strict":
-        _decline("strict precision keeps double-precision FFT convolution on SciPy",
-                 context=_threaded_fft_context(in1, in2))
+        full_est = 1
+        for d in range(in1.ndim):
+            if d in eff_axes:
+                full_est *= in1.shape[d] + in2.shape[d] - 1
+            else:
+                full_est *= max(in1.shape[d], in2.shape[d])
+        eligible = (
+            device == "auto"
+            and (overlap_add or (in1.ndim == 2 and len(eff_axes) == 2) or full_est >= (1 << 20))
+        )
+        if not eligible:
+            _decline("strict precision keeps double-precision FFT convolution on SciPy",
+                     context=_threaded_fft_context(in1, in2))
 
     if device == "auto":
         full_est = 1

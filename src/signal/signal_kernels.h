@@ -73,6 +73,27 @@ struct SMSignalFiniteParams {
     sm_u64 count;
 };
 
+#define SM_SIGNAL_CONV2D_MAX_K 9u
+#define SM_SIGNAL_CONV2D_MAX_WEIGHTS 81u
+
+struct SMSignalConv2DTileParams {
+    sm_u32 in_h;
+    sm_u32 in_w;
+    sm_u32 out_h;
+    sm_u32 out_w;
+    sm_u32 kh;
+    sm_u32 kw;
+    sm_i32 start_y;
+    sm_i32 start_x;
+    sm_u32 mode_y;
+    sm_u32 mode_x;
+    sm_u32 row_begin;
+    sm_u32 row_end;
+    sm_u32 reserved;
+    float cval;
+    float weights[82];
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(SMSignalPadParams) == 208,
               "SMSignalPadParams layout changed: update signal_kernels.h and signal_kernels.metal together");
@@ -86,6 +107,8 @@ static_assert(sizeof(SMSignalRevConjParams) == 8,
               "SMSignalRevConjParams layout changed: update signal_kernels.h and signal_kernels.metal together");
 static_assert(sizeof(SMSignalFiniteParams) == 8,
               "SMSignalFiniteParams layout changed: update signal_kernels.h and signal_kernels.metal together");
+static_assert(sizeof(SMSignalConv2DTileParams) == 384,
+              "SMSignalConv2DTileParams layout changed: update signal_kernels.h and signal_kernels.metal together");
 #endif
 
 #endif // SM_SIGNAL_KERNELS_H

@@ -74,17 +74,17 @@ template <class T> inline Factors<T> splat_factors(const Factor<T>& f) {
     return {{splat(f.t), splat(f.t + 1)}, {splat(f.t + 2), splat(f.t + 3)}, {splat(f.t + 4), splat(f.t + 5)}};
 }
 
-// a, b -> a + b w, -(a - b w)
-template <class T> inline void split2(Point<T>& a, Point<T>& b, Point<T> w, Vec<T> two) {
-    const Vec<T> re = fms(fma(a.re, b.re, w.re), b.im, w.im), im = fma(fma(a.im, b.im, w.re), b.re, w.im);
-    b = {fms(re, a.re, two), fms(im, a.im, two)};
-    a = {re, im};
+// a, b -> a + b w, -(a - b w) = b w - a
+template <class T> inline void split2(Point<T>& a, Point<T>& b, Point<T> w) {
+    const Point<T> bw = times<T>(b, w);
+    b = {bw.re - a.re, bw.im - a.im};
+    a = {a.re + bw.re, a.im + bw.im};
 }
-template <class T> inline void split4(Point<T> (&a)[4], const Factors<T>& f, Vec<T> two) {
-    split2<T>(a[0], a[2], f.t2, two);
-    split2<T>(a[1], a[3], f.t2, two);
-    split2<T>(a[0], a[1], f.t, two);
-    split2<T>(a[2], a[3], {-f.t.im, f.t.re}, two);
+template <class T> inline void split4(Point<T> (&a)[4], const Factors<T>& f) {
+    split2<T>(a[0], a[2], f.t2);
+    split2<T>(a[1], a[3], f.t2);
+    split2<T>(a[0], a[1], f.t);
+    split2<T>(a[2], a[3], {-f.t.im, f.t.re});
 }
 template <class T> inline void join4(Point<T> (&a)[4], const Factors<T>& f) { // 4 times the inverse, without the signs
     const Point<T> p0{a[0].re + a[1].re, a[0].im + a[1].im}, p1{a[0].re - a[1].re, a[0].im - a[1].im};
@@ -97,7 +97,7 @@ template <class T> inline void join4(Point<T> (&a)[4], const Factors<T>& f) { //
 
 // The factors of transforms modulo z^n - exp(2 pi i turns), n = 4^passes or 2 * 4^passes.
 template <class T> struct Table {
-    static constexpr int max_passes = 6;
+    static constexpr int max_passes = 7;
     std::vector<Factor<T>> pass[max_passes];   // of the 4^l blocks of pass l
     std::vector<T> last[max_passes + 1];       // t with t^2 = r of the 4^l blocks of 2 points after l passes
     std::vector<double> turns[max_passes + 1]; // of r of the 4^l blocks after l passes
@@ -164,19 +164,31 @@ template <class T> struct LaneRoots {
     }
 };
 
-template <class T> inline Vec<T> splat_two() {
-    static constexpr T two = 2;
-    return splat(&two);
-}
 template <bool Forward, class T, class Roots>
 [[gnu::noinline]] void run_pass(T* x, int pass, int64_t h, const Roots& roots) {
-    const Vec<T> two = splat_two<T>();
     const int64_t blocks = int64_t{1} << (2 * pass), step = h * point_scalars<T>;
     for (int64_t b = 0; b < blocks; ++b, x += 3 * step) {
         const Factors<T> f = roots(pass, b);
-        for (int64_t j = 0; j < h; ++j, x += point_scalars<T>) {
+        int64_t j = 0;
+        for (; j + 2 <= h; j += 2, x += 2 * point_scalars<T>) {
             Point<T> a[4] = {load_point(x), load_point(x + step), load_point(x + 2 * step), load_point(x + 3 * step)};
-            if constexpr (Forward) split4<T>(a, f, two);
+            T* const x1 = x + point_scalars<T>;
+            Point<T> c[4] = {load_point(x1), load_point(x1 + step), load_point(x1 + 2 * step), load_point(x1 + 3 * step)};
+            if constexpr (Forward) {
+                split4<T>(a, f);
+                split4<T>(c, f);
+            } else {
+                join4<T>(a, f);
+                join4<T>(c, f);
+            }
+            for (int k = 0; k < 4; ++k) {
+                store_point(x + k * step, a[k]);
+                store_point(x1 + k * step, c[k]);
+            }
+        }
+        for (; j < h; ++j, x += point_scalars<T>) {
+            Point<T> a[4] = {load_point(x), load_point(x + step), load_point(x + 2 * step), load_point(x + 3 * step)};
+            if constexpr (Forward) split4<T>(a, f);
             else join4<T>(a, f);
             for (int k = 0; k < 4; ++k) store_point(x + k * step, a[k]);
         }
@@ -188,11 +200,27 @@ template <class T> inline void join2(Point<T>& a, Point<T>& b, Point<T> w) {
     b = times_conj<T>(difference, w);
 }
 template <bool Forward, class T> [[gnu::noinline]] void run_last_pass(T* x, int passes, const Table<T>& table) {
-    const Vec<T> two = splat_two<T>();
     const T* w = table.last[passes].data();
-    for (int64_t b = int64_t{1} << (2 * passes); b; --b, w += 2, x += 2 * point_scalars<T>) {
+    int64_t b = int64_t{1} << (2 * passes);
+    for (; b >= 2; b -= 2, w += 4, x += 4 * point_scalars<T>) {
+        Point<T> p0 = load_point(x), q0 = load_point(x + point_scalars<T>);
+        Point<T> p1 = load_point(x + 2 * point_scalars<T>), q1 = load_point(x + 3 * point_scalars<T>);
+        const Point<T> t0{splat(w), splat(w + 1)}, t1{splat(w + 2), splat(w + 3)};
+        if constexpr (Forward) {
+            split2<T>(p0, q0, t0);
+            split2<T>(p1, q1, t1);
+        } else {
+            join2<T>(p0, q0, t0);
+            join2<T>(p1, q1, t1);
+        }
+        store_point(x, p0);
+        store_point(x + point_scalars<T>, q0);
+        store_point(x + 2 * point_scalars<T>, p1);
+        store_point(x + 3 * point_scalars<T>, q1);
+    }
+    for (; b; --b, w += 2, x += 2 * point_scalars<T>) {
         Point<T> p = load_point(x), q = load_point(x + point_scalars<T>);
-        if constexpr (Forward) split2<T>(p, q, {splat(w), splat(w + 1)}, two);
+        if constexpr (Forward) split2<T>(p, q, {splat(w), splat(w + 1)});
         else join2<T>(p, q, {splat(w), splat(w + 1)});
         store_point(x, p);
         store_point(x + point_scalars<T>, q);
@@ -220,26 +248,63 @@ template <class T> struct LaneSpectrum {
 // The last pass forward, the product and the first pass back in one sweep.
 template <class T, class Roots, class Spectrum>
 [[gnu::noinline]] void run_middle4(T* x, int pass, const Roots& roots, const Spectrum& y) {
-    const Vec<T> two = splat_two<T>();
     const int64_t blocks = int64_t{1} << (2 * pass);
-    for (int64_t b = 0; b < blocks; ++b, x += 4 * point_scalars<T>) {
+    int64_t b = 0;
+    for (; b + 2 <= blocks; b += 2, x += 8 * point_scalars<T>) {
+        const Factors<T> f0 = roots(pass, b), f1 = roots(pass, b + 1);
+        Point<T> a[4], c[4];
+        for (int k = 0; k < 4; ++k) {
+            a[k] = load_point(x + k * point_scalars<T>);
+            c[k] = load_point(x + (4 + k) * point_scalars<T>);
+        }
+        split4<T>(a, f0);
+        split4<T>(c, f1);
+        for (int k = 0; k < 4; ++k) {
+            a[k] = times<T>(a[k], y(4 * b + k));
+            c[k] = times<T>(c[k], y(4 * (b + 1) + k));
+        }
+        join4<T>(a, f0);
+        join4<T>(c, f1);
+        for (int k = 0; k < 4; ++k) {
+            store_point(x + k * point_scalars<T>, a[k]);
+            store_point(x + (4 + k) * point_scalars<T>, c[k]);
+        }
+    }
+    for (; b < blocks; ++b, x += 4 * point_scalars<T>) {
         const Factors<T> f = roots(pass, b);
         Point<T> a[4];
         for (int k = 0; k < 4; ++k) a[k] = load_point(x + k * point_scalars<T>);
-        split4<T>(a, f, two);
+        split4<T>(a, f);
         for (int k = 0; k < 4; ++k) a[k] = times<T>(a[k], y(4 * b + k));
         join4<T>(a, f);
         for (int k = 0; k < 4; ++k) store_point(x + k * point_scalars<T>, a[k]);
     }
 }
 template <class T, class Spectrum> [[gnu::noinline]] void run_middle2(T* x, int passes, const Table<T>& table, const Spectrum& y) {
-    const Vec<T> two = splat_two<T>();
     const T* w = table.last[passes].data();
     const int64_t blocks = int64_t{1} << (2 * passes);
-    for (int64_t b = 0; b < blocks; ++b, w += 2, x += 2 * point_scalars<T>) {
+    int64_t b = 0;
+    for (; b + 2 <= blocks; b += 2, w += 4, x += 4 * point_scalars<T>) {
+        const Point<T> t0{splat(w), splat(w + 1)}, t1{splat(w + 2), splat(w + 3)};
+        Point<T> p0 = load_point(x), q0 = load_point(x + point_scalars<T>);
+        Point<T> p1 = load_point(x + 2 * point_scalars<T>), q1 = load_point(x + 3 * point_scalars<T>);
+        split2<T>(p0, q0, t0);
+        split2<T>(p1, q1, t1);
+        p0 = times<T>(p0, y(2 * b));
+        q0 = times<T>(q0, y(2 * b + 1));
+        p1 = times<T>(p1, y(2 * b + 2));
+        q1 = times<T>(q1, y(2 * b + 3));
+        join2<T>(p0, q0, t0);
+        join2<T>(p1, q1, t1);
+        store_point(x, p0);
+        store_point(x + point_scalars<T>, q0);
+        store_point(x + 2 * point_scalars<T>, p1);
+        store_point(x + 3 * point_scalars<T>, q1);
+    }
+    for (; b < blocks; ++b, w += 2, x += 2 * point_scalars<T>) {
         const Point<T> t{splat(w), splat(w + 1)};
         Point<T> p = load_point(x), q = load_point(x + point_scalars<T>);
-        split2<T>(p, q, t, two);
+        split2<T>(p, q, t);
         p = times<T>(p, y(2 * b));
         q = times<T>(q, y(2 * b + 1));
         join2<T>(p, q, t);
