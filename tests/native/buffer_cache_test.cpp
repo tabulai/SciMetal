@@ -5,6 +5,7 @@
 #include "sm/detail/storage.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -46,8 +47,17 @@ sm_memory_info memory(sm_context* ctx) {
     CHECK(sm_context_memory_info(ctx, &info) == SM_OK);
     CHECK(info.total_bytes == info.owned_bytes + info.borrowed_bytes + info.reserved_bytes + info.cached_bytes +
                                   info.external_bytes);
-    CHECK(info.total_bytes <= info.limit_bytes && info.peak_bytes <= info.limit_bytes);
+    CHECK(info.total_bytes <= info.peak_bytes && info.peak_bytes <= info.limit_bytes);
     return info;
+}
+sm_memory_info settled(sm_context* ctx) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+        const auto info = memory(ctx);
+        if (!info.reserved_bytes) return info;
+        CHECK(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 sm_execution_info counters(sm_context* ctx) {
     sm_execution_info info{};
@@ -396,6 +406,64 @@ void cache_limit_bounds_idle_storage() {
     CHECK(memory(ctx.handle).total_bytes == 0);
 }
 
+void spare_accounting_and_invalidation() {
+    constexpr uint64_t capacity = 1u << 20;
+    const char* setting = std::getenv("SCIMETAL_SPARES");
+    const bool enabled = !setting || std::atoi(setting) != 0;
+    Context ctx(SM_BUFFER_METAL);
+    CHECK(sm_context_set_cache_limit(ctx.handle, capacity) == SM_OK);
+    std::vector<sm_buffer*> held;
+    auto miss_twice = [&] {
+        for (int i = 0; i < 2; ++i) held.push_back(zeros(ctx.handle, capacity - 64));
+    };
+    // Two checkouts without a release normally trigger two spares. Room
+    // for only one must also bound the work that is still in flight.
+    miss_twice();
+    auto info = settled(ctx.handle);
+    CHECK(info.owned_bytes == 2 * capacity);
+    CHECK(info.cached_bytes == (enabled ? capacity : 0));
+    CHECK(info.peak_bytes == info.total_bytes);
+    CHECK(counters(ctx.handle).native_allocations == (enabled ? 3 : 2));
+
+    // Trim both completed and pending spares. A later burst must be able
+    // to prepare the full complement again, without stale per-size counts.
+    CHECK(sm_context_trim(ctx.handle) == SM_OK);
+    CHECK(sm_context_set_cache_limit(ctx.handle, 2 * capacity) == SM_OK);
+    miss_twice();
+    CHECK(sm_context_trim(ctx.handle) == SM_OK);
+    CHECK(settled(ctx.handle).cached_bytes == 0);
+    miss_twice();
+    CHECK(settled(ctx.handle).cached_bytes == (enabled ? 2 * capacity : 0));
+    CHECK(sm_context_set_cache_limit(ctx.handle, 0) == SM_OK);
+    CHECK(sm_context_set_cache_limit(ctx.handle, 2 * capacity) == SM_OK);
+    miss_twice();
+    // A shrink followed immediately by a grow cannot revive old jobs.
+    CHECK(sm_context_set_cache_limit(ctx.handle, 0) == SM_OK);
+    CHECK(sm_context_set_cache_limit(ctx.handle, 2 * capacity) == SM_OK);
+    CHECK(settled(ctx.handle).cached_bytes == 0);
+    miss_twice();
+    CHECK(settled(ctx.handle).cached_bytes == (enabled ? 2 * capacity : 0));
+    for (auto* buffer : held) sm_buffer_release(buffer);
+    CHECK(memory(ctx.handle).cached_bytes <= cache_limit(ctx.handle));
+}
+
+void spares_yield_to_foreground_work() {
+    constexpr uint64_t capacity = 1u << 20;
+    Context ctx(SM_BUFFER_METAL, 8 * capacity);
+    auto* first = zeros(ctx.handle, capacity - 64);
+    auto* second = zeros(ctx.handle, capacity - 64);
+    // Whether the spares are ready or still pending, a request using
+    // the full remaining budget must succeed.
+    {
+        auto reserved = sm::detail::reserve(ctx.handle, 6 * capacity);
+        const auto info = memory(ctx.handle);
+        CHECK(info.total_bytes == info.limit_bytes && info.reserved_bytes == 6 * capacity);
+    }
+    sm_buffer_release(first);
+    sm_buffer_release(second);
+    CHECK(sm_context_trim(ctx.handle) == SM_OK && settled(ctx.handle).total_bytes == 0);
+}
+
 void trim_and_context_release() {
     auto* ctx = create(SM_BUFFER_METAL, 64 << 20);
     for (uint64_t pages = 1; pages <= 3; ++pages) sm_buffer_release(zeros(ctx, logical(pages)));
@@ -606,6 +674,7 @@ void bounded_overfit_reuse() {
     auto* b1375 = copy(ctx.handle, Bytes(cap_1375 - 64, 0x33));
     auto* b125_a = copy(ctx.handle, Bytes(cap_125 - 64, 0x44));
     auto* b125_b = copy(ctx.handle, Bytes(cap_125 - 64, 0x55));
+    (void)settled(ctx.handle); // finish speculative allocations before checking MRU and counter deltas
     const void* metal_125_b = backing(b125_b).metal;
     sm_buffer_release(b1375);
     sm_buffer_release(b125_a);
@@ -672,6 +741,8 @@ int main(int argc, char** argv) {
     host_fill_bytes_count_zeroing(SM_BUFFER_METAL);
     eviction_under_budget_pressure();
     cache_limit_bounds_idle_storage();
+    spare_accounting_and_invalidation();
+    spares_yield_to_foreground_work();
     trim_and_context_release();
     live_views_are_never_cached();
     concurrent_reuse_never_aliases_live_buffers();

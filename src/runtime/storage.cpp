@@ -12,6 +12,7 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <vector>
 #include <dispatch/dispatch.h>
@@ -96,6 +97,7 @@ struct State {
     std::multimap<uint64_t, std::list<CacheEntry>::iterator> cache_index;
     std::map<uint64_t, Demand> demand; // by capacity
     uint64_t preparing = 0; // bytes of the spares on their way, part of `pending`
+    std::atomic<uint64_t> spare_generation{0}; // invalidate queued work on trim, pressure, or a smaller cache
     std::condition_variable spare_ready;
     std::vector<std::shared_ptr<ArenaSlab>> active_slabs;
     std::vector<std::shared_ptr<ArenaSlab>> idle_slabs;
@@ -117,8 +119,9 @@ struct State {
         if (kind == SM_BUFFER_METAL && !explicit_cache_limit)
             cache_limit = std::max(cache_limit, std::min(owned + cached, (limit - external) / 2));
     }
-    // The caller holds mutex. Storage is freed before its bytes leave the budget.
-    void evict_oldest() noexcept {
+    // The caller holds mutex. Explicit cache controls can defer destruction
+    // until they release the lock; admission frees the storage immediately.
+    void evict_oldest(std::list<CacheEntry>* evicted = nullptr) noexcept {
         const auto oldest = cache.begin();
         const uint64_t capacity = oldest->capacity();
         if (oldest->slab) {
@@ -134,11 +137,33 @@ struct State {
                 }
             if (oldest->spare) --demand[capacity].spares;
         }
-        cache.erase(oldest);
+        if (evicted) evicted->splice(evicted->end(), cache, oldest);
+        else cache.erase(oldest);
         cached -= capacity;
+    }
+    void clear_cache(std::list<CacheEntry>& evicted) noexcept {
+        ++spare_generation;
+        for (auto& entry : cache) {
+            if (entry.slab) entry.slab->in_idle_cache = false;
+            if (entry.spare) --demand[entry.capacity()].spares;
+        }
+        evicted.splice(evicted.end(), cache);
+        cached = 0;
+        cache_index.clear();
+        idle_slabs.clear();
     }
     void shrink_cache(uint64_t bytes) noexcept {
         while (cached > bytes) evict_oldest();
+    }
+    // Speculative work must yield to an otherwise affordable request. Keep
+    // its reservation charged until the worker has disposed of the storage.
+    void yield_spares(std::unique_lock<std::mutex>& lock, uint64_t bytes) {
+        const auto available = [&] { return limit - (total() - cached); };
+        if (!preparing || bytes <= available() || bytes - available() > preparing) return;
+        ++spare_generation;
+        spare_ready.wait_for(lock, std::chrono::milliseconds(200), [&] {
+            return !preparing || bytes <= available();
+        });
     }
     // Idle cached storage gives way before admission fails.
     void admit(uint64_t bytes) {
@@ -341,13 +366,7 @@ struct sm_context {
         {
             std::lock_guard lock(state->mutex);
             state->open = false;
-            for (auto& entry : state->cache) {
-                if (entry.slab) entry.slab->in_idle_cache = false;
-            }
-            evicted.splice(evicted.end(), state->cache);
-            state->cached = 0;
-            state->cache_index.clear();
-            state->idle_slabs.clear();
+            state->clear_cache(evicted);
         }
     }
 };
@@ -534,7 +553,8 @@ std::shared_ptr<Allocation> admitted_source(sm_context* context, const sm_buffer
     }
     std::shared_ptr<Allocation> result;
     {
-        std::lock_guard lock(state->mutex);
+        std::unique_lock lock(state->mutex);
+        state->yield_spares(lock, source.capacity);
         auto entry = state->allocations.find(key);
         if (entry != state->allocations.end()) result = entry->second.allocation.lock();
         if (result) {
@@ -617,7 +637,8 @@ Reservation reserve(sm_context* context, uint64_t bytes) {
     check_context(context);
     auto reservation = std::make_unique<Reservation::Impl>(context->state, bytes);
     {
-        std::lock_guard lock(context->state->mutex);
+        std::unique_lock lock(context->state->mutex);
+        context->state->yield_spares(lock, bytes);
         context->state->admit(bytes);
         context->state->pending += bytes;
         context->state->mark_peak();
@@ -641,26 +662,37 @@ RawAllocation native_allocation(State&, uint64_t);
 void prepare_spares(const std::shared_ptr<State>& state, uint64_t capacity) {
     static const bool enabled = [] { const char* v = std::getenv("SCIMETAL_SPARES"); return !v || std::atoi(v) != 0; }();
     Demand& demand = state->demand[capacity];
-    while (enabled && demand.spares < max_spares && state->open && state->cached <= state->cache_limit &&
-           state->cached + state->preparing + capacity <= most_idle(capacity) &&
-           capacity <= state->cache_limit - state->cached && state->total() <= state->limit / 2 &&
+    const uint64_t idle_limit = std::min(state->cache_limit, most_idle(capacity));
+    while (enabled && demand.spares < max_spares && state->open &&
+           state->cached + state->preparing <= idle_limit &&
+           capacity <= idle_limit - state->cached - state->preparing && state->total() <= state->limit / 2 &&
            capacity <= state->limit / 2 - state->total()) {
-        struct Task { std::shared_ptr<State> state; uint64_t capacity; };
-        auto task = std::make_unique<Task>(Task{state, capacity});
+        struct Task { std::shared_ptr<State> state; uint64_t capacity, generation; };
+        auto* task = new (std::nothrow) Task{state, capacity, state->spare_generation.load()};
+        if (!task) break;
         state->pending += capacity, state->preparing += capacity;
+        state->mark_peak();
         ++demand.spares, ++demand.preparing;
-        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), task.release(), [](void* context) {
+        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), task, [](void* context) {
             const std::unique_ptr<Task> task(static_cast<Task*>(context));
             State& state = *task->state;
             CacheEntry item{};
             item.spare = true;
-            try { item.raw = allocate_ready_metal(task->capacity); } catch (...) {}
-            std::lock_guard lock(state.mutex);
+            // Check before touching the device too, in case this job was
+            // still on the dispatch queue when the caller trimmed the cache.
+            if (task->generation == state.spare_generation.load()) {
+                try {
+                    item.raw = allocate_ready_metal(task->capacity);
+                    state.native_allocations.fetch_add(1, std::memory_order_relaxed);
+                } catch (...) {}
+            }
+            std::unique_lock lock(state.mutex);
             Demand& demand = state.demand[task->capacity];
-            state.pending -= task->capacity, state.preparing -= task->capacity;
-            --demand.preparing;
+            // Normal releases may have used up the cache room while we
+            // worked. Never evict a useful buffer to keep a speculative one.
             bool kept = false;
-            if (item.raw.metal && state.open) {
+            if (item.raw.metal && state.open && task->generation == state.spare_generation.load() &&
+                task->capacity <= state.cache_limit - state.cached) {
                 try {
                     state.cache.push_back(std::move(item));
                     try {
@@ -670,7 +702,16 @@ void prepare_spares(const std::shared_ptr<State>& state, uint64_t capacity) {
                     } catch (...) { state.cache.pop_back(); }
                 } catch (...) {}
             }
-            if (!kept) --demand.spares;
+            if (!kept) {
+                if (item.raw.owner) {
+                    lock.unlock();
+                    item.raw.owner.reset();
+                    lock.lock();
+                }
+                --demand.spares;
+            }
+            state.pending -= task->capacity, state.preparing -= task->capacity;
+            --demand.preparing;
             state.spare_ready.notify_all();
         });
     }
@@ -698,14 +739,8 @@ RawAllocation native_allocation(State& state, uint64_t capacity) {
         std::list<CacheEntry> evicted;
         {
             std::lock_guard lock(state.mutex);
-            if (state.cache.empty()) throw;
-            for (auto& entry : state.cache) {
-                if (entry.slab) entry.slab->in_idle_cache = false;
-            }
-            evicted.splice(evicted.end(), state.cache);
-            state.cached = 0;
-            state.cache_index.clear();
-            state.idle_slabs.clear();
+            state.clear_cache(evicted);
+            if (evicted.empty()) throw;
         }
         evicted.clear();
         return allocate_metal(capacity);
@@ -1563,24 +1598,9 @@ sm_status sm_context_set_cache_limit(sm_context* context, uint64_t bytes) {
         {
             std::lock_guard lock(state.mutex);
             state.explicit_cache_limit = true;
+            if (bytes < state.cache_limit) ++state.spare_generation;
             state.cache_limit = bytes;
-            while (state.cached > bytes && !state.cache.empty()) {
-                const uint64_t cap = state.cache.front().capacity();
-                if (state.cache.front().slab) {
-                    state.cache.front().slab->in_idle_cache = false;
-                    auto it = std::find(state.idle_slabs.begin(), state.idle_slabs.end(), state.cache.front().slab);
-                    if (it != state.idle_slabs.end()) state.idle_slabs.erase(it);
-                } else {
-                    const auto range = state.cache_index.equal_range(cap);
-                    for (auto entry = range.first; entry != range.second; ++entry)
-                        if (entry->second == state.cache.begin()) {
-                            state.cache_index.erase(entry);
-                            break;
-                        }
-                }
-                evicted.splice(evicted.end(), state.cache, state.cache.begin());
-                state.cached -= cap;
-            }
+            while (state.cached > bytes) state.evict_oldest(&evicted);
         }
     });
 }
@@ -1589,13 +1609,7 @@ sm_status sm_context_trim(sm_context* context) {
         std::list<CacheEntry> evicted;
         {
             std::lock_guard lock(context->state->mutex);
-            for (auto& entry : context->state->cache) {
-                if (entry.slab) entry.slab->in_idle_cache = false;
-            }
-            evicted.splice(evicted.end(), context->state->cache);
-            context->state->cached = 0;
-            context->state->cache_index.clear();
-            context->state->idle_slabs.clear();
+            context->state->clear_cache(evicted);
         }
     });
 }
