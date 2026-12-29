@@ -119,7 +119,9 @@ def _pack_arg(value, dtype, code, c_scalar):
 def _call(entry, args, dtype, middle):
     code = _DTYPE_CODE[dtype]
     a0, a1, a2 = args
-    if type(a0) is np.ndarray and a0.dtype == dtype and a0.ndim == 1 and a0.flags.c_contiguous and type(a1) is not np.ndarray and type(a2) is not np.ndarray:
+    if (type(a0) is np.ndarray and a0.dtype == dtype and a0.ndim == 1
+            and a0.flags.c_contiguous and a0.flags.aligned
+            and type(a1) is not np.ndarray and type(a2) is not np.ndarray):
         s = _scratch()
         d0, d1, d2 = s.d0, s.d1, s.d2
         d0.data = a0.ctypes.data
@@ -162,7 +164,8 @@ def _call(entry, args, dtype, middle):
 
 def _call_f64_exact(entry, args, kernel, erfcx_fn):
     a0, a1, a2 = args
-    if (type(a0) is np.ndarray and a0.dtype == _float64 and a0.ndim == 1 and a0.flags.c_contiguous
+    if (type(a0) is np.ndarray and a0.dtype == _float64 and a0.ndim == 1
+            and a0.flags.c_contiguous and a0.flags.aligned
             and type(a1) is not np.ndarray and type(a2) is not np.ndarray):
         s = _scratch()
         d0, d1, d2 = s.d0, s.d1, s.d2

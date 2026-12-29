@@ -384,11 +384,15 @@ static inline __attribute__((always_inline)) void sec_loop_interval(
     if constexpr (Mode == 0) {
         for (uint32_t i = 0; i < padded; i += 2 * W) {
             const Complex<V> q0 = eval_one(i);
-            V::store(hre + i, q0.re);
-            V::store(him + i, q0.im);
+            X hr0 = one, hi0 = zero;
+            mul_h(hr0, hi0, q0);
+            V::store(hre + i, hr0);
+            V::store(him + i, hi0);
             const Complex<V> q1 = eval_one(i + W);
-            V::store(hre + i + W, q1.re);
-            V::store(him + i + W, q1.im);
+            X hr1 = one, hi1 = zero;
+            mul_h(hr1, hi1, q1);
+            V::store(hre + i + W, hr1);
+            V::store(him + i + W, hi1);
         }
     } else if constexpr (Mode == 1) {
         for (uint32_t i = 0; i < padded; i += 2 * W) {
@@ -427,15 +431,21 @@ static inline __attribute__((always_inline)) void sec_loop_interval(
         uint32_t i = 0;
         for (; i + 2 * W <= n; i += 2 * W) {
             const Complex<V> q0 = eval_one(i);
-            peak = V::peak(V::peak(peak, q0.re), q0.im);
-            V::interleave(out + 2 * i, q0.re, q0.im);
+            X hr0 = one, hi0 = zero;
+            mul_h(hr0, hi0, q0);
+            peak = V::peak(V::peak(peak, hr0), hi0);
+            V::interleave(out + 2 * i, hr0, hi0);
             const Complex<V> q1 = eval_one(i + W);
-            peak = V::peak(V::peak(peak, q1.re), q1.im);
-            V::interleave(out + 2 * (i + W), q1.re, q1.im);
+            X hr1 = one, hi1 = zero;
+            mul_h(hr1, hi1, q1);
+            peak = V::peak(V::peak(peak, hr1), hi1);
+            V::interleave(out + 2 * (i + W), hr1, hi1);
         }
         for (; i < n; i += W) {
             const Complex<V> q = eval_one(i);
-            store_vec(i, q.re, q.im);
+            X hr = one, hi = zero;
+            mul_h(hr, hi, q);
+            store_vec(i, hr, hi);
         }
     }
 }

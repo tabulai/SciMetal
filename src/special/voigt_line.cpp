@@ -1223,16 +1223,20 @@ inline bool is_pow2_normal(double v) noexcept {
 }
 
 inline bool is_neg_block(const double* a, const double* b_rev_end, uint32_t n) noexcept {
-    // Check a[k] == -b_rev_end[-1 - k] bitwise for k in [0, n), where n is a multiple of 4.
+    // Check a[k] == -b_rev_end[-1 - k] bitwise and non-NaN for k in [0, n), where n is a multiple of 4.
     const uint64x2_t sign = vdupq_n_u64(uint64_t{1} << 63);
     uint64x2_t diff = vdupq_n_u64(0);
+    uint64x2_t not_nan = vdupq_n_u64(~uint64_t{0});
     for (uint32_t k = 0; k < n; k += 2) {
-        const uint64x2_t va = vld1q_u64(reinterpret_cast<const uint64_t*>(a + k));
+        const float64x2_t fa = vld1q_f64(a + k);
+        const uint64x2_t va = vreinterpretq_u64_f64(fa);
         const uint64x2_t vb_raw = vld1q_u64(reinterpret_cast<const uint64_t*>(b_rev_end - k - 2));
         const uint64x2_t vb = vextq_u64(vb_raw, vb_raw, 1); // swap lanes to reverse
         diff = vorrq_u64(diff, veorq_u64(veorq_u64(va, sign), vb));
+        not_nan = vandq_u64(not_nan, vceqq_f64(fa, fa));
     }
-    return (vgetq_lane_u64(diff, 0) | vgetq_lane_u64(diff, 1)) == 0;
+    return (vgetq_lane_u64(diff, 0) | vgetq_lane_u64(diff, 1)) == 0 &&
+           (vgetq_lane_u64(not_nan, 0) & vgetq_lane_u64(not_nan, 1)) == ~uint64_t{0};
 }
 
 inline void mirror_copy_f64(const double* src, double* dst_rev_end, uint32_t n) noexcept {
@@ -1644,7 +1648,8 @@ void VoigtF64Exact::evaluate_symmetric(const double* x, uint64_t len, uint64_t b
         } else {
             for (uint32_t k = 0; k < f64_block; ++k) {
                 const double xr = rhs_x_end[-1 - static_cast<int32_t>(k)];
-                if ((std::bit_cast<uint64_t>(lhs_x[k]) ^ (uint64_t{1} << 63)) == std::bit_cast<uint64_t>(xr)) {
+                if (!std::isnan(lhs_x[k]) &&
+                    (std::bit_cast<uint64_t>(lhs_x[k]) ^ (uint64_t{1} << 63)) == std::bit_cast<uint64_t>(xr)) {
                     rhs_out_end[-1 - static_cast<int32_t>(k)] = lhs_out[k];
                 } else {
                     todo_x[todo_n] = xr;
