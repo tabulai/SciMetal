@@ -1,16 +1,62 @@
 """Exact byte-mask distance transforms and connected-component labeling."""
 import ctypes
+import threading
 
 import numpy as np
 
-from .. import _native
+from .. import _config, _native
 from .._dispatch import NotAccelerated, accelerated
 from ._native_ndimage import library
 
+_BOOL_DTYPE = np.dtype(np.bool_)
+_U8_DTYPE = np.dtype(np.uint8)
+_BOOL_CODE = _native._DTYPES[_BOOL_DTYPE]
+_U8_CODE = _native._DTYPES[_U8_DTYPE]
+_TLS = threading.local()
+_FN_CACHE = {}
+_CACHED_LIB = None
+
+
+class _SegScratch:
+    __slots__ = ("desc", "desc_ref", "opts", "opts_ref", "info", "info_ref", "count", "count_ref")
+
+    def __init__(self):
+        self.desc = _native.Array(_native._ARRAY_SIZE, _native.SM_ARRAY_ABI_VERSION, 0, _BOOL_CODE, 2, (1, 1))
+        self.desc_ref = ctypes.byref(self.desc)
+        self.opts = _native.route_options()
+        self.opts_ref = ctypes.byref(self.opts)
+        self.info = _native.new_route_info()
+        self.info_ref = ctypes.byref(self.info)
+        self.count = ctypes.c_uint32()
+        self.count_ref = ctypes.byref(self.count)
+
+
+def _scratch():
+    s = getattr(_TLS, "seg", None)
+    if s is None:
+        s = _SegScratch()
+        _TLS.seg = s
+    return s
+
+
+def _get_fn(operation):
+    global _CACHED_LIB
+    lib = library()
+    if lib is not _CACHED_LIB:
+        _FN_CACHE.clear()
+        _CACHED_LIB = lib
+    fn = _FN_CACHE.get(operation)
+    if fn is None:
+        fn = getattr(lib, "sm_ndimage_" + operation, None)
+        if fn is None:
+            raise NotAccelerated("this library was built without native " + operation)
+        _FN_CACHE[operation] = fn
+    return fn
+
 
 def _check_mask(mask, min_elements):
-    if (type(mask) is not np.ndarray or mask.ndim != 2 or mask.dtype not in (np.bool_, np.uint8)
-            or not mask.size):
+    if (type(mask) is not np.ndarray or mask.ndim != 2
+            or (mask.dtype != _BOOL_DTYPE and mask.dtype != _U8_DTYPE) or not mask.size):
         raise NotAccelerated("native segmentation takes a nonempty 2-D NumPy bool or uint8 mask")
     _native.decline_small(mask.size, min_elements)
 
@@ -23,25 +69,36 @@ def _output_buffer(output, mask, dtype):
 
 
 def _run(operation, mask):
-    lib = library()
-    function = getattr(lib, "sm_ndimage_" + operation, None)
-    if function is None:
-        raise NotAccelerated("this library was built without native " + operation)
-    descriptor, held = _native.as_native(mask)
-    options = _native.route_options()
-    info = _native.new_route_info()
+    function = _get_fn(operation)
+    s = _scratch()
+    s.opts.execution = _native._EXECUTIONS[_config.get_device()]
+    s.opts.precision = _native._PRECISIONS[_config.get_precision()]
+    s.info.engine = 0
+    s.info.compute_dtype = 0
     result = _native.ArrayResult()
-    count = ctypes.c_uint32()
-    extra = [ctypes.byref(count)] if operation == "label" else []
+    if mask.flags.c_contiguous:
+        d = s.desc
+        d.data = mask.ctypes.data
+        d.dtype = _U8_CODE if mask.dtype == _U8_DTYPE else _BOOL_CODE
+        d.shape[0], d.shape[1] = mask.shape
+        desc_ref = s.desc_ref
+        held = None
+    else:
+        descriptor, held = _native.as_native(mask)
+        desc_ref = ctypes.byref(descriptor)
     try:
-        _native.check(function(_native.context(), ctypes.byref(descriptor), ctypes.byref(options),
-                               ctypes.byref(result), *extra, ctypes.byref(info)))
+        if operation == "label":
+            _native.check(function(_native.context(), desc_ref, s.opts_ref,
+                                   ctypes.byref(result), s.count_ref, s.info_ref))
+        else:
+            _native.check(function(_native.context(), desc_ref, s.opts_ref,
+                                   ctypes.byref(result), s.info_ref))
     except MemoryError as refusal:
         raise NotAccelerated(f"native segmentation memory unavailable: {refusal}") from None
     del held
     out = _native.to_numpy(result)
-    _native.record_route("ndimage." + operation, info)
-    return out, count.value
+    _native.record_route("ndimage." + operation, s.info)
+    return out, s.count.value
 
 
 @accelerated("ndimage.distance_transform_edt")

@@ -1183,6 +1183,484 @@ bool VoigtLineExact::evaluate_f64(const double* x, uint64_t count, double* out, 
         return evaluate_f64_impl<true>(x, count, out);
     return evaluate_f64_impl<false>(x, count, out);
 }
+
+// ---- VoigtF64Exact: bit-exact NEON float64x2_t Faddeeva::w_re --------------
+namespace {
+constexpr double f64_a = 0x1.09616ede85e66p-1;         // pi / sqrt(-ln(DBL_EPSILON / 2))
+constexpr double f64_a2 = 0x1.131adc9de5dc6p-2;        // a * a
+constexpr double f64_2a_pi = 0x1.51e4a059b7cf9p-2;     // 2 * a / pi
+constexpr double f64_inv_sqrt_pi = 0x1.20dd750429b6dp-1;
+constexpr double f64_inv_sqrt_2pi = 0x1.9884533d43651p-2;
+constexpr double f64_sqrt_2pi = 0x1.40d931ff62705p+1;
+constexpr double f64_inv_sqrt2 = 0x1.6a09e667f3bcdp-1; // M_SQRT1_2
+constexpr double f64_eps = 0x1.0p-52;                  // DBL_EPSILON
+
+alignas(64) constexpr double f64_expa2n2[51] = {
+    0x1.8760210b55cb1p-1, 0x1.5d9e6428ee2bdp-2, 0x1.6cfbbd3b133e6p-4,
+    0x1.bd468744ed7a9p-7, 0x1.3d6b12d03a6b7p-10, 0x1.086e557e9a2cdp-14,
+    0x1.016fbffe7131dp-19, 0x1.24e3f9788debbp-25, 0x1.856b6cc9e6b46p-32,
+    0x1.2e89550a0e965p-39, 0x1.12ac1efbefbdep-47, 0x1.236d443f8a4f3p-56,
+    0x1.69583198eee7dp-66, 0x1.05cb6d89da034p-76, 0x1.bb4f533803effp-88,
+    0x1.b6a21284275efp-100, 0x1.fb3142439a0c8p-113, 0x1.56aea08493e03p-126,
+    0x1.0e932dc885e06p-140, 0x1.f35572fe06ce5p-156, 0x1.0d390531d4156p-171,
+    0x1.5344003a1033ep-188, 0x1.f3a05963baec9p-206, 0x1.adee30eed7127p-224,
+    0x1.b057cbd704695p-243, 0x1.fc15a102eb958p-263, 0x1.5ce45157234fep-283,
+    0x1.17fa3c6deae6cp-304, 0x1.069000feb1fe6p-326, 0x1.1fc0bd6bedb3dp-349,
+    0x1.708a1b6351791p-373, 0x1.13cd08be384c2p-397, 0x1.e26883ad67380p-423,
+    0x1.ed09f0de9ff25p-449, 0x1.26704de556541p-475, 0x1.9af9bcea901ccp-503,
+    0x1.4f2f54dbc52f0p-531, 0x1.3f7859a3c0f0dp-560, 0x1.63d6c14a0c7bep-590,
+    0x1.cf2f34fca726dp-621, 0x1.604a8c8a23b6ep-652, 0x1.3921b70c9409ep-684,
+    0x1.45425c71686a7p-717, 0x1.8ad45812a9b96p-751, 0x1.180d02e80292ap-785,
+    0x1.d0455c973a307p-821, 0x1.c1bb515a27296p-857, 0x1.fd1c8866a73b5p-894,
+    0x1.50c260f6457f7p-931, 0x1.045153440ee7cp-969, 0x1.d6525f7f37ed7p-1009,
+};
+
+constexpr uint32_t f64_block = 64;
+
+inline bool is_pow2_normal(double v) noexcept {
+    if (!(v >= 1e-100 && v <= 1e100)) return false;
+    return (std::bit_cast<uint64_t>(v) & ((uint64_t{1} << 52) - 1)) == 0;
+}
+
+inline bool is_neg_block(const double* a, const double* b_rev_end, uint32_t n) noexcept {
+    // Check a[k] == -b_rev_end[-1 - k] bitwise for k in [0, n), where n is a multiple of 4.
+    const uint64x2_t sign = vdupq_n_u64(uint64_t{1} << 63);
+    uint64x2_t diff = vdupq_n_u64(0);
+    for (uint32_t k = 0; k < n; k += 2) {
+        const uint64x2_t va = vld1q_u64(reinterpret_cast<const uint64_t*>(a + k));
+        const uint64x2_t vb_raw = vld1q_u64(reinterpret_cast<const uint64_t*>(b_rev_end - k - 2));
+        const uint64x2_t vb = vextq_u64(vb_raw, vb_raw, 1); // swap lanes to reverse
+        diff = vorrq_u64(diff, veorq_u64(veorq_u64(va, sign), vb));
+    }
+    return (vgetq_lane_u64(diff, 0) | vgetq_lane_u64(diff, 1)) == 0;
+}
+
+inline void mirror_copy_f64(const double* src, double* dst_rev_end, uint32_t n) noexcept {
+    for (uint32_t k = 0; k < n; k += 4) {
+        const float64x2_t v0 = vld1q_f64(src + k);
+        const float64x2_t v1 = vld1q_f64(src + k + 2);
+        vst1q_f64(dst_rev_end - k - 2, vextq_f64(v0, v0, 1));
+        vst1q_f64(dst_rev_end - k - 4, vextq_f64(v1, v1, 1));
+    }
+}
+} // namespace
+
+bool VoigtF64Exact::supports(double sigma, double gamma, sm_special_unary erfcx_fn) noexcept {
+    if (!(std::isfinite(sigma) && std::isfinite(gamma) && sigma >= 0.0 && gamma >= 0.0)) return false;
+    if (sigma == 0.0 && gamma == 0.0) return false;
+    if (sigma == 0.0) {
+        const double g2 = gamma * gamma;
+        return std::isfinite(g2) && g2 > 0.0 && std::isfinite(gamma / std::numbers::pi);
+    }
+    if (gamma == 0.0) return sigma >= 1e-300 && sigma <= 1e300;
+    const double y = (gamma / sigma) * f64_inv_sqrt2;
+    const double y2 = y * y;
+    if (!(std::isfinite(y) && y > 0.0 && std::isfinite(y2) && y <= 3999.0)) return false;
+    return y > 7.0 || erfcx_fn != nullptr;
+}
+
+VoigtF64Exact::VoigtF64Exact(double sigma, double gamma, sm_special_unary erfcx_fn) noexcept
+    : sigma_(sigma), gamma_(gamma) {
+    if (!supports(sigma, gamma, erfcx_fn)) return;
+    if (sigma == 0.0) {
+        kind_ = Kind::lorentzian;
+        num_ = gamma / std::numbers::pi;
+        g2_ = gamma * gamma;
+        return;
+    }
+    if (gamma == 0.0) {
+        kind_ = Kind::gaussian;
+        amp_ = f64_inv_sqrt_2pi / sigma;
+        return;
+    }
+    y_ = (gamma / sigma) * f64_inv_sqrt2;
+    y2_ = y_ * y_;
+    if (y_ <= 7.0) {
+        erfcx_y_ = erfcx_fn(y_, 0);
+        if (!std::isfinite(erfcx_y_)) return;
+        neg_2a_pi_y_ = y_ * (-f64_2a_pi);
+        half_2a_pi_y_ = y_ * (f64_2a_pi * 0.5);
+        for (int n = 1; n <= 51; ++n) {
+            denom_[n - 1] = fma_d(f64_a2, static_cast<double>(n * n), y2_);
+            an_[n - 1] = f64_a * static_cast<double>(n);
+        }
+    }
+    kind_ = Kind::voigt;
+}
+
+void VoigtF64Exact::eval_alg916_block(const double* src, const double* u, const double* ax, uint32_t n,
+                                      double* dst, sm_special_ternary kernel) const noexcept {
+    // Separate tight scalar libm loops over the L1-resident block (vectorize(disable) prevents
+    // clang from spilling q0 around _exp/_sin/_cos!), followed by a pure register-resident 2-vec NEON sum.
+    alignas(64) double ex2[f64_block], e2ax[f64_block], sxy[f64_block], c2xy[f64_block];
+    const double two_a = f64_a + f64_a;
+    const double y = y_;
+    const double* const ux = (y <= 5.0) ? u : ax;
+#pragma clang loop vectorize(disable)
+    for (uint32_t i = 0; i < n; ++i) ex2[i] = std::exp((-ax[i]) * ax[i]);
+#pragma clang loop vectorize(disable)
+    for (uint32_t i = 0; i < n; ++i) e2ax[i] = std::exp(ax[i] * two_a);
+#pragma clang loop vectorize(disable)
+    for (uint32_t i = 0; i < n; ++i) sxy[i] = std::sin(ux[i] * y);
+#pragma clang loop vectorize(disable)
+    for (uint32_t i = 0; i < n; ++i) c2xy[i] = std::cos(y * (ux[i] + ux[i]));
+
+    const float64x2_t one = vdupq_n_f64(1.0);
+    const float64x2_t veps = vdupq_n_f64(f64_eps);
+    const float64x2_t vy = vdupq_n_f64(y);
+    const float64x2_t verfcx = vdupq_n_f64(erfcx_y_);
+    const float64x2_t vneg = vdupq_n_f64(neg_2a_pi_y_);
+    const float64x2_t v2api = vdupq_n_f64(f64_2a_pi);
+    const float64x2_t vthr = vdupq_n_f64(1e-4);
+    const float64x2_t vm16 = vdupq_n_f64(-1.0 / 6.0);
+    const float64x2_t vhalf = vdupq_n_f64(half_2a_pi_y_);
+    const bool pow2_sig = is_pow2_normal(sigma_);
+    const float64x2_t vsigma = vdupq_n_f64(sigma_);
+    const float64x2_t vinv_sigma = vdupq_n_f64(pow2_sig ? (1.0 / sigma_) : 1.0);
+    const float64x2_t vs2pi = vdupq_n_f64(f64_sqrt_2pi);
+
+    const auto finish = [&](float64x2_t vux, float64x2_t vex2, float64x2_t s1, float64x2_t s2, float64x2_t s4,
+                            float64x2_t vsin, float64x2_t vcos) __attribute__((always_inline)) {
+        const float64x2_t xy = vmulq_f64(vux, vy);
+        const float64x2_t c0 = vmulq_f64(vex2, verfcx);
+        const float64x2_t part1 = vfmaq_f64(c0, vneg, s1);
+        const float64x2_t t3 = vmulq_f64(vmulq_f64(vux, v2api), vex2);
+        const float64x2_t t4 = vmulq_f64(vsin, t3);
+        const uint64x2_t big = vcgeq_f64(vabsq_f64(xy), vthr);
+        const float64x2_t sinc = vbslq_f64(big, vdivq_f64(vsin, xy), vfmaq_f64(one, vmulq_f64(xy, vm16), xy));
+        const float64x2_t d6 = vfmaq_f64(vmulq_f64(t4, sinc), part1, vcos);
+        const float64x2_t wre = vaddq_f64(d6, vmulq_f64(vhalf, vaddq_f64(s4, s2)));
+        const float64x2_t scaled = pow2_sig ? vmulq_f64(wre, vinv_sigma) : vdivq_f64(wre, vsigma);
+        return vdivq_f64(scaled, vs2pi);
+    };
+
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float64x2_t ex0 = vld1q_f64(ex2 + i), ex1 = vld1q_f64(ex2 + i + 2);
+        const float64x2_t e2_0 = vld1q_f64(e2ax + i), e2_1 = vld1q_f64(e2ax + i + 2);
+        const float64x2_t em2_0 = vdivq_f64(one, e2_0), em2_1 = vdivq_f64(one, e2_1);
+        float64x2_t s1_0 = vdupq_n_f64(0.0), s1_1 = vdupq_n_f64(0.0);
+        float64x2_t s2_0 = vdupq_n_f64(0.0), s2_1 = vdupq_n_f64(0.0);
+        float64x2_t s4_0 = vdupq_n_f64(0.0), s4_1 = vdupq_n_f64(0.0);
+        float64x2_t s5_0 = vdupq_n_f64(0.0), s5_1 = vdupq_n_f64(0.0);
+        float64x2_t ep0 = one, ep1 = one, em0 = one, em1 = one;
+
+        // For |u| <= 6 and y <= 7, terms 0..9 always exceed 1e-11 * s5 >> DBL_EPSILON * s5.
+        for (int k = 0; k < 10; ++k) {
+            const float64x2_t ea = vdupq_n_f64(f64_expa2n2[k]);
+            const float64x2_t den = vdupq_n_f64(denom_[k]);
+            const float64x2_t van = vdupq_n_f64(an_[k]);
+            const float64x2_t d0 = vdivq_f64(vmulq_f64(ex0, ea), den);
+            const float64x2_t d1 = vdivq_f64(vmulq_f64(ex1, ea), den);
+            ep0 = vmulq_f64(e2_0, ep0);
+            ep1 = vmulq_f64(e2_1, ep1);
+            em0 = vmulq_f64(em2_0, em0);
+            em1 = vmulq_f64(em2_1, em1);
+            s1_0 = vaddq_f64(s1_0, d0);
+            s1_1 = vaddq_f64(s1_1, d1);
+            s2_0 = vfmaq_f64(s2_0, d0, em0);
+            s2_1 = vfmaq_f64(s2_1, d1, em1);
+            s4_0 = vfmaq_f64(s4_0, d0, ep0);
+            s4_1 = vfmaq_f64(s4_1, d1, ep1);
+            s5_0 = vfmaq_f64(s5_0, vmulq_f64(ep0, d0), van);
+            s5_1 = vfmaq_f64(s5_1, vmulq_f64(ep1, d1), van);
+        }
+        int k = 10;
+        uint64x2_t act0 = vdupq_n_u64(~0ull), act1 = vdupq_n_u64(~0ull);
+        for (; k < 51; ++k) {
+            const float64x2_t ea = vdupq_n_f64(f64_expa2n2[k]);
+            const float64x2_t den = vdupq_n_f64(denom_[k]);
+            const float64x2_t van = vdupq_n_f64(an_[k]);
+            const float64x2_t d0 = vdivq_f64(vmulq_f64(ex0, ea), den);
+            const float64x2_t d1 = vdivq_f64(vmulq_f64(ex1, ea), den);
+            ep0 = vmulq_f64(e2_0, ep0);
+            ep1 = vmulq_f64(e2_1, ep1);
+            em0 = vmulq_f64(em2_0, em0);
+            em1 = vmulq_f64(em2_1, em1);
+            s1_0 = vaddq_f64(s1_0, d0);
+            s1_1 = vaddq_f64(s1_1, d1);
+            s2_0 = vfmaq_f64(s2_0, d0, em0);
+            s2_1 = vfmaq_f64(s2_1, d1, em1);
+            s4_0 = vfmaq_f64(s4_0, d0, ep0);
+            s4_1 = vfmaq_f64(s4_1, d1, ep1);
+            const float64x2_t t0 = vmulq_f64(ep0, d0), t1 = vmulq_f64(ep1, d1);
+            s5_0 = vfmaq_f64(s5_0, t0, van);
+            s5_1 = vfmaq_f64(s5_1, t1, van);
+            act0 = vcgeq_f64(vmulq_f64(van, t0), vmulq_f64(s5_0, veps));
+            act1 = vcgeq_f64(vmulq_f64(van, t1), vmulq_f64(s5_1, veps));
+            const uint64x2_t both = vandq_u64(act0, act1);
+            if (!(vgetq_lane_u64(both, 0) & vgetq_lane_u64(both, 1))) {
+                ++k;
+                break;
+            }
+        }
+        for (; k < 51 && ((vgetq_lane_u64(act0, 0) | vgetq_lane_u64(act0, 1) |
+                           vgetq_lane_u64(act1, 0) | vgetq_lane_u64(act1, 1)) != 0); ++k) {
+            const float64x2_t ea = vdupq_n_f64(f64_expa2n2[k]);
+            const float64x2_t den = vdupq_n_f64(denom_[k]);
+            const float64x2_t van = vdupq_n_f64(an_[k]);
+            const float64x2_t d0 = vdivq_f64(vmulq_f64(ex0, ea), den);
+            const float64x2_t d1 = vdivq_f64(vmulq_f64(ex1, ea), den);
+            ep0 = vmulq_f64(e2_0, ep0);
+            ep1 = vmulq_f64(e2_1, ep1);
+            em0 = vmulq_f64(em2_0, em0);
+            em1 = vmulq_f64(em2_1, em1);
+            s1_0 = vbslq_f64(act0, vaddq_f64(s1_0, d0), s1_0);
+            s1_1 = vbslq_f64(act1, vaddq_f64(s1_1, d1), s1_1);
+            s2_0 = vbslq_f64(act0, vfmaq_f64(s2_0, d0, em0), s2_0);
+            s2_1 = vbslq_f64(act1, vfmaq_f64(s2_1, d1, em1), s2_1);
+            s4_0 = vbslq_f64(act0, vfmaq_f64(s4_0, d0, ep0), s4_0);
+            s4_1 = vbslq_f64(act1, vfmaq_f64(s4_1, d1, ep1), s4_1);
+            const float64x2_t t0 = vmulq_f64(ep0, d0), t1 = vmulq_f64(ep1, d1);
+            s5_0 = vbslq_f64(act0, vfmaq_f64(s5_0, t0, van), s5_0);
+            s5_1 = vbslq_f64(act1, vfmaq_f64(s5_1, t1, van), s5_1);
+            act0 = vandq_u64(act0, vcgeq_f64(vmulq_f64(van, t0), vmulq_f64(s5_0, veps)));
+            act1 = vandq_u64(act1, vcgeq_f64(vmulq_f64(van, t1), vmulq_f64(s5_1, veps)));
+        }
+        if ((vgetq_lane_u64(act0, 0) | vgetq_lane_u64(act0, 1) |
+             vgetq_lane_u64(act1, 0) | vgetq_lane_u64(act1, 1)) != 0) [[unlikely]] {
+            for (uint32_t l = 0; l < 4; ++l) dst[i + l] = kernel(src[i + l], sigma_, gamma_, 0);
+            continue;
+        }
+        vst1q_f64(dst + i, finish(vld1q_f64(ux + i), ex0, s1_0, s2_0, s4_0, vld1q_f64(sxy + i), vld1q_f64(c2xy + i)));
+        vst1q_f64(dst + i + 2,
+                  finish(vld1q_f64(ux + i + 2), ex1, s1_1, s2_1, s4_1, vld1q_f64(sxy + i + 2), vld1q_f64(c2xy + i + 2)));
+    }
+    for (; i < n; ++i) dst[i] = kernel(src[i], sigma_, gamma_, 0);
+}
+
+void VoigtF64Exact::eval_cf_block(const double* u, const double* ax, uint32_t n, double* dst) const noexcept {
+    const float64x2_t vy = vdupq_n_f64(y_);
+    const float64x2_t cy0 = vdupq_n_f64(0.1421 * y_), c2 = vdupq_n_f64(0.08254), c3 = vdupq_n_f64(0.2023);
+    const float64x2_t c4 = vdupq_n_f64(11.398), c5 = vdupq_n_f64(3.9);
+    const float64x2_t half = vdupq_n_f64(0.5), mhalf = vdupq_n_f64(-0.5), m1 = vdupq_n_f64(-1.0);
+    const float64x2_t thr = vdupq_n_f64(0.4);
+    const float64x2_t inv_sp = vdupq_n_f64(f64_inv_sqrt_pi);
+    const bool pow2_sig = is_pow2_normal(sigma_);
+    const float64x2_t vsigma = vdupq_n_f64(sigma_);
+    const float64x2_t vinv_sigma = vdupq_n_f64(pow2_sig ? (1.0 / sigma_) : 1.0);
+    const float64x2_t vs2pi = vdupq_n_f64(f64_sqrt_2pi);
+
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float64x2_t x0 = vld1q_f64(u + i), x1 = vld1q_f64(u + i + 2);
+        const float64x2_t a0 = vld1q_f64(ax + i), a1 = vld1q_f64(ax + i + 2);
+        const float64x2_t nu0 = vrndmq_f64(vaddq_f64(vdivq_f64(c4, vaddq_f64(vfmaq_f64(cy0, a0, c2), c3)), c5));
+        const float64x2_t nu1 = vrndmq_f64(vaddq_f64(vdivq_f64(c4, vaddq_f64(vfmaq_f64(cy0, a1, c2), c3)), c5));
+        float64x2_t nh0 = vmulq_f64(vaddq_f64(nu0, m1), half);
+        float64x2_t nh1 = vmulq_f64(vaddq_f64(nu1, m1), half);
+        float64x2_t dr0 = x0, di0 = vy, dr1 = x1, di1 = vy;
+        for (;;) {
+            const uint64x2_t m0 = vcgtq_f64(nh0, thr), m1_ = vcgtq_f64(nh1, thr);
+            if ((vgetq_lane_u64(m0, 0) | vgetq_lane_u64(m0, 1) |
+                 vgetq_lane_u64(m1_, 0) | vgetq_lane_u64(m1_, 1)) == 0) break;
+            const float64x2_t den0 = vfmaq_f64(vmulq_f64(di0, di0), dr0, dr0);
+            const float64x2_t den1 = vfmaq_f64(vmulq_f64(di1, di1), dr1, dr1);
+            const float64x2_t t0 = vdivq_f64(nh0, den0), t1 = vdivq_f64(nh1, den1);
+            dr0 = vbslq_f64(m0, vfmsq_f64(x0, dr0, t0), dr0);
+            di0 = vbslq_f64(m0, vfmaq_f64(vy, di0, t0), di0);
+            dr1 = vbslq_f64(m1_, vfmsq_f64(x1, dr1, t1), dr1);
+            di1 = vbslq_f64(m1_, vfmaq_f64(vy, di1, t1), di1);
+            nh0 = vaddq_f64(nh0, mhalf);
+            nh1 = vaddq_f64(nh1, mhalf);
+        }
+        const float64x2_t w0 = vmulq_f64(di0, vdivq_f64(inv_sp, vfmaq_f64(vmulq_f64(di0, di0), dr0, dr0)));
+        const float64x2_t w1 = vmulq_f64(di1, vdivq_f64(inv_sp, vfmaq_f64(vmulq_f64(di1, di1), dr1, dr1)));
+        const float64x2_t s0 = pow2_sig ? vmulq_f64(w0, vinv_sigma) : vdivq_f64(w0, vsigma);
+        const float64x2_t s1 = pow2_sig ? vmulq_f64(w1, vinv_sigma) : vdivq_f64(w1, vsigma);
+        vst1q_f64(dst + i, vdivq_f64(s0, vs2pi));
+        vst1q_f64(dst + i + 2, vdivq_f64(s1, vs2pi));
+    }
+    for (; i < n; ++i) {
+        const double ux = u[i], au = ax[i];
+        const double nu = std::floor(3.9 + 11.398 / (fma_d(au, 0.08254, 0.1421 * y_) + 0.2023));
+        double nh = 0.5 * (nu - 1.0), dr = ux, di = y_;
+        while (nh > 0.4) {
+            const double t = nh / fma_d(dr, dr, di * di);
+            dr = fma_d(-dr, t, ux);
+            di = fma_d(di, t, y_);
+            nh -= 0.5;
+        }
+        const double w = di * (f64_inv_sqrt_pi / fma_d(dr, dr, di * di));
+        dst[i] = (w / sigma_) / f64_sqrt_2pi;
+    }
+}
+
+void VoigtF64Exact::eval_block(const double* src, uint32_t n, double* dst, sm_special_ternary kernel) const noexcept {
+    if (kind_ == Kind::lorentzian) {
+        const float64x2_t vnum = vdupq_n_f64(num_), vg2 = vdupq_n_f64(g2_);
+        uint32_t i = 0;
+        for (; i + 4 <= n; i += 4) {
+            const float64x2_t x0 = vld1q_f64(src + i), x1 = vld1q_f64(src + i + 2);
+            vst1q_f64(dst + i, vdivq_f64(vnum, vfmaq_f64(vg2, x0, x0)));
+            vst1q_f64(dst + i + 2, vdivq_f64(vnum, vfmaq_f64(vg2, x1, x1)));
+        }
+        for (; i < n; ++i) dst[i] = num_ / fma_d(src[i], src[i], g2_);
+        return;
+    }
+    if (kind_ == Kind::gaussian) {
+        alignas(64) double arg[f64_block];
+        const bool pow2_sig = is_pow2_normal(sigma_);
+        const float64x2_t vsigma = vdupq_n_f64(sigma_), vinv_sig = vdupq_n_f64(pow2_sig ? (1.0 / sigma_) : 1.0);
+        const float64x2_t mhalf = vdupq_n_f64(-0.5), vamp = vdupq_n_f64(amp_);
+        uint32_t i = 0;
+        for (; i + 4 <= n; i += 4) {
+            const float64x2_t t0 = pow2_sig ? vmulq_f64(vld1q_f64(src + i), vinv_sig)
+                                            : vdivq_f64(vld1q_f64(src + i), vsigma);
+            const float64x2_t t1 = pow2_sig ? vmulq_f64(vld1q_f64(src + i + 2), vinv_sig)
+                                            : vdivq_f64(vld1q_f64(src + i + 2), vsigma);
+            vst1q_f64(arg + i, vmulq_f64(vmulq_f64(t0, t0), mhalf));
+            vst1q_f64(arg + i + 2, vmulq_f64(vmulq_f64(t1, t1), mhalf));
+        }
+        for (; i < n; ++i) {
+            const double t = src[i] / sigma_;
+            arg[i] = (t * t) * -0.5;
+        }
+#pragma clang loop vectorize(disable)
+        for (uint32_t k = 0; k < n; ++k) arg[k] = std::exp(arg[k]);
+        i = 0;
+        for (; i + 4 <= n; i += 4) {
+            vst1q_f64(dst + i, vmulq_f64(vamp, vld1q_f64(arg + i)));
+            vst1q_f64(dst + i + 2, vmulq_f64(vamp, vld1q_f64(arg + i + 2)));
+        }
+        for (; i < n; ++i) dst[i] = amp_ * arg[i];
+        return;
+    }
+    if (kind_ != Kind::voigt) {
+        for (uint32_t i = 0; i < n; ++i) dst[i] = kernel(src[i], sigma_, gamma_, 0);
+        return;
+    }
+    alignas(64) double u[f64_block], ax[f64_block];
+    const bool pow2_sig = is_pow2_normal(sigma_);
+    const float64x2_t vsigma = vdupq_n_f64(sigma_), vinv_sig = vdupq_n_f64(pow2_sig ? (1.0 / sigma_) : 1.0);
+    const float64x2_t vinv_s2 = vdupq_n_f64(f64_inv_sqrt2);
+    const float64x2_t vcap = vdupq_n_f64(4000.0 - y_);
+    uint64x2_t all_valid = vdupq_n_u64(~0ull);
+    float64x2_t lo = vdupq_n_f64(1e300), hi = vdupq_n_f64(0.0);
+    uint32_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        const float64x2_t x_over_s = pow2_sig ? vmulq_f64(vld1q_f64(src + i), vinv_sig)
+                                              : vdivq_f64(vld1q_f64(src + i), vsigma);
+        const float64x2_t uv = vmulq_f64(x_over_s, vinv_s2);
+        const float64x2_t av = vabsq_f64(uv);
+        vst1q_f64(u + i, uv);
+        vst1q_f64(ax + i, av);
+        // vceqq_f64 explicitly catches NaNs (vminnm/vmaxnm ignore NaNs on ARM64!).
+        all_valid = vandq_u64(all_valid, vandq_u64(vceqq_f64(uv, uv), vcleq_f64(av, vcap)));
+        lo = vminq_f64(lo, av);
+        hi = vmaxq_f64(hi, av);
+    }
+    bool ok = (vgetq_lane_u64(all_valid, 0) & vgetq_lane_u64(all_valid, 1)) == ~0ull;
+    double umin = vminvq_f64(lo), umax = vmaxvq_f64(hi);
+    for (; i < n; ++i) {
+        const double uv = (src[i] / sigma_) * f64_inv_sqrt2, av = std::fabs(uv);
+        u[i] = uv;
+        ax[i] = av;
+        if (!(av <= 4000.0 - y_)) ok = false;
+        if (av < umin) umin = av;
+        if (av > umax) umax = av;
+    }
+    if (ok) {
+        if (y_ <= 7.0 && umin >= 5e-4 && umax <= 6.0) {
+            eval_alg916_block(src, u, ax, n, dst, kernel);
+            return;
+        }
+        if (umin > 0.0 && (y_ > 7.0 || (y_ > 0.1 && umin > 6.0))) {
+            eval_cf_block(u, ax, n, dst);
+            return;
+        }
+    }
+    // Mixed/random block: compact into separate contiguous Alg916 and CF buffers so random inputs
+    // still evaluate 100% vectorized in NEON instead of falling back to scalar kernel!
+    alignas(64) double alg_src[f64_block], alg_u[f64_block], alg_ax[f64_block], alg_out[f64_block];
+    alignas(64) double cf_u[f64_block], cf_ax[f64_block], cf_out[f64_block];
+    uint8_t alg_pos[f64_block], cf_pos[f64_block];
+    uint32_t alg_n = 0, cf_n = 0;
+    const double cap = 4000.0 - y_;
+    for (uint32_t k = 0; k < n; ++k) {
+        const double av = ax[k];
+        if (av <= cap) {
+            if (y_ <= 7.0 && av >= 5e-4 && av <= 6.0) {
+                alg_src[alg_n] = src[k];
+                alg_u[alg_n] = u[k];
+                alg_ax[alg_n] = av;
+                alg_pos[alg_n++] = static_cast<uint8_t>(k);
+                continue;
+            }
+            if (av > 0.0 && (y_ > 7.0 || (y_ > 0.1 && av > 6.0))) {
+                cf_u[cf_n] = u[k];
+                cf_ax[cf_n] = av;
+                cf_pos[cf_n++] = static_cast<uint8_t>(k);
+                continue;
+            }
+        }
+        dst[k] = kernel(src[k], sigma_, gamma_, 0);
+    }
+    if (alg_n) {
+        const uint32_t padded = (alg_n + 3u) & ~3u;
+        for (uint32_t p = alg_n; p < padded; ++p) {
+            alg_src[p] = alg_src[0];
+            alg_u[p] = alg_u[0];
+            alg_ax[p] = alg_ax[0];
+        }
+        eval_alg916_block(alg_src, alg_u, alg_ax, padded, alg_out, kernel);
+        for (uint32_t k = 0; k < alg_n; ++k) dst[alg_pos[k]] = alg_out[k];
+    }
+    if (cf_n) {
+        eval_cf_block(cf_u, cf_ax, cf_n, cf_out);
+        for (uint32_t k = 0; k < cf_n; ++k) dst[cf_pos[k]] = cf_out[k];
+    }
+}
+
+void VoigtF64Exact::evaluate(const double* x, uint64_t count, double* out, sm_special_ternary kernel) const noexcept {
+    uint64_t i = 0;
+    for (; i + f64_block <= count; i += f64_block) eval_block(x + i, f64_block, out + i, kernel);
+    if (i < count) eval_block(x + i, static_cast<uint32_t>(count - i), out + i, kernel);
+}
+
+void VoigtF64Exact::evaluate_symmetric(const double* x, uint64_t len, uint64_t begin, uint64_t end, double* out,
+                                       sm_special_ternary kernel) const noexcept {
+    // Accumulate non-matching right-half elements across multiple 64-element blocks so eval_block
+    // runs on full 64-element blocks even when only ~58% of linspace elements match bitwise negation!
+    alignas(64) double todo_x[f64_block], todo_out[f64_block];
+    double* todo_dst[f64_block];
+    uint32_t todo_n = 0;
+    const auto flush_todo = [&]() __attribute__((always_inline)) {
+        if (!todo_n) return;
+        eval_block(todo_x, todo_n, todo_out, kernel);
+        for (uint32_t t = 0; t < todo_n; ++t) *todo_dst[t] = todo_out[t];
+        todo_n = 0;
+    };
+
+    uint64_t i = begin;
+    for (; i + f64_block <= end; i += f64_block) {
+        const double* const lhs_x = x + i;
+        double* const lhs_out = out + i;
+        const double* const rhs_x_end = x + len - i;
+        double* const rhs_out_end = out + len - i;
+        eval_block(lhs_x, f64_block, lhs_out, kernel);
+        if (is_neg_block(lhs_x, rhs_x_end, f64_block)) {
+            mirror_copy_f64(lhs_out, rhs_out_end, f64_block);
+        } else {
+            for (uint32_t k = 0; k < f64_block; ++k) {
+                const double xr = rhs_x_end[-1 - static_cast<int32_t>(k)];
+                if ((std::bit_cast<uint64_t>(lhs_x[k]) ^ (uint64_t{1} << 63)) == std::bit_cast<uint64_t>(xr)) {
+                    rhs_out_end[-1 - static_cast<int32_t>(k)] = lhs_out[k];
+                } else {
+                    todo_x[todo_n] = xr;
+                    todo_dst[todo_n++] = rhs_out_end - 1 - k;
+                    if (todo_n == f64_block) flush_todo();
+                }
+            }
+        }
+    }
+    flush_todo();
+    if (i < end) {
+        const uint32_t rem = static_cast<uint32_t>(end - i);
+        eval_block(x + i, rem, out + i, kernel);
+        eval_block(x + len - i - rem, rem, out + len - i - rem, kernel);
+    }
+}
 #else
 bool VoigtLine::supports(float, float) noexcept { return false; }
 std::shared_ptr<const VoigtLine> VoigtLine::get(float sigma, float gamma) {
@@ -1198,5 +1676,11 @@ std::shared_ptr<const VoigtLineExact> VoigtLineExact::get(double sigma, double g
 VoigtLineExact::VoigtLineExact(double, double) noexcept {}
 void VoigtLineExact::evaluate(const float*, uint64_t, float*, sm_special_ternary, bool) const noexcept {}
 bool VoigtLineExact::evaluate_f64(const double*, uint64_t, double*, bool) const noexcept { return false; }
+
+bool VoigtF64Exact::supports(double, double, sm_special_unary) noexcept { return false; }
+VoigtF64Exact::VoigtF64Exact(double, double, sm_special_unary) noexcept {}
+void VoigtF64Exact::evaluate(const double*, uint64_t, double*, sm_special_ternary) const noexcept {}
+void VoigtF64Exact::evaluate_symmetric(const double*, uint64_t, uint64_t, uint64_t, double*,
+                                       sm_special_ternary) const noexcept {}
 #endif
 } // namespace sm::detail::special

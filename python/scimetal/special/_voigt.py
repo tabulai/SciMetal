@@ -36,6 +36,7 @@ def _entry(name, middle):
 _SCALAR_SHAPE = (1,)
 _VOIGT_PROFILE_ENTRY = None
 _VOIGT_EXACT_ENTRY = None
+_VOIGT_EXACT_F64_ENTRY = None
 _TLS = threading.local()
 
 
@@ -85,6 +86,21 @@ def _exact_entry():
         except NotAccelerated:
             entry = _entry("sm_special_map_ternary", ctypes.c_void_p)
         _VOIGT_EXACT_ENTRY = entry
+    return entry
+
+
+def _exact_f64_entry():
+    global _VOIGT_EXACT_F64_ENTRY
+    entry = _VOIGT_EXACT_F64_ENTRY
+    if entry is None:
+        fn = getattr(_native.library(), "sm_special_voigt_exact_f64", None)
+        if fn is None:
+            return None
+        array = ctypes.POINTER(_native.Array)
+        fn.argtypes = [ctypes.c_void_p, array, array, array, ctypes.c_void_p, ctypes.c_void_p,
+                       ctypes.POINTER(_native.ArrayResult), ctypes.POINTER(_native.RouteInfo)]
+        _VOIGT_EXACT_F64_ENTRY = fn
+        entry = fn
     return entry
 
 
@@ -144,11 +160,86 @@ def _call(entry, args, dtype, middle):
     return _native.to_numpy(result), info
 
 
+def _call_f64_exact(entry, args, kernel, erfcx_fn):
+    a0, a1, a2 = args
+    if (type(a0) is np.ndarray and a0.dtype == _float64 and a0.ndim == 1 and a0.flags.c_contiguous
+            and type(a1) is not np.ndarray and type(a2) is not np.ndarray):
+        s = _scratch()
+        d0, d1, d2 = s.d0, s.d1, s.d2
+        d0.data = a0.ctypes.data
+        d0.dtype = 2
+        d0.shape[0] = a0.size
+        s.g1.value = a1
+        s.g2.value = a2
+        d1.data = s.g1_addr
+        d2.data = s.g2_addr
+        d1.dtype = 2
+        d2.dtype = 2
+        res = _native.ArrayResult()
+        info = s.info
+        info.engine = 0
+        info.compute_dtype = 0
+        try:
+            _native.check(entry(_native.context(), s.r0, s.r1, s.r2, kernel, erfcx_fn, ctypes.byref(res), s.info_ref))
+        except MemoryError:
+            raise NotAccelerated("the Voigt buffers exceed the memory budget") from None
+        return _native.to_numpy(res), info
+    d0, h0 = _pack_arg(a0, _float64, 2, ctypes.c_double)
+    d1, h1 = _pack_arg(a1, _float64, 2, ctypes.c_double)
+    d2, h2 = _pack_arg(a2, _float64, 2, ctypes.c_double)
+    result, info = _native.ArrayResult(), _native.new_route_info()
+    try:
+        _native.check(entry(_native.context(), ctypes.byref(d0), ctypes.byref(d1), ctypes.byref(d2),
+                            kernel, erfcx_fn, ctypes.byref(result), ctypes.byref(info)))
+    except MemoryError:
+        raise NotAccelerated("the Voigt buffers exceed the memory budget") from None
+    del h0, h1, h2
+    return _native.to_numpy(result), info
+
+
 def _map_reference(kernel, args, dtype):
     return _call(_entry("sm_special_map_ternary", ctypes.c_void_p), args, dtype, kernel)
 
 
+@functools.cache
+def _erfcx_kernel():
+    capsule = getattr(cython_special, "__pyx_capi__", {}).get("__pyx_fuse_1erfcx")
+    signature = b"double (double, int __pyx_skip_dispatch)"
+    is_valid = ctypes.pythonapi.PyCapsule_IsValid
+    is_valid.restype, is_valid.argtypes = ctypes.c_int, [ctypes.py_object, ctypes.c_char_p]
+    if capsule is None or not is_valid(capsule, signature):
+        return None
+    pointer = ctypes.pythonapi.PyCapsule_GetPointer
+    pointer.restype, pointer.argtypes = ctypes.c_void_p, [ctypes.py_object, ctypes.c_char_p]
+    return pointer(capsule, signature)
+
+
+@functools.cache
+def _f64_exact_verified(kernel, erfcx_fn):
+    """Verify vectorized float64 Faddeeva::w_re matches SciPy's ufunc bit-for-bit across all regimes."""
+    entry = _exact_f64_entry()
+    if entry is None:
+        return False
+    rng = np.random.default_rng(2026)
+    xs = np.concatenate([
+        np.linspace(-10.0, 10.0, 256, dtype=np.float64),
+        np.array([-1e8, -5000.0, -8.5, -6.0, -1e-4, -0.0, 0.0, 1e-4, 6.0, 8.5, 5000.0, 1e8,
+                  np.nan, -np.nan, np.inf, -np.inf], dtype=np.float64),
+        rng.normal(size=256) * 10.0 ** rng.uniform(-4, 4, 256),
+    ])
+    for s, g in ((1.0, 0.5), (0.1, 0.8), (0.1, 2.0), (2.0, 0.05), (1.0, 0.0), (0.0, 1.0), (0.0, 0.0)):
+        got, _ = _call_f64_exact(entry, (xs, np.float64(s), np.float64(g)), kernel, erfcx_fn)
+        ref = _reference(xs, np.float64(s), np.float64(g))
+        if got.tobytes() != ref.tobytes():
+            return False
+    return True
+
+
 def _voigt_exact(kernel, args, dtype):
+    if dtype == _float64:
+        erfcx_fn = _erfcx_kernel()
+        if _f64_exact_verified(kernel, erfcx_fn):
+            return _call_f64_exact(_exact_f64_entry(), args, kernel, erfcx_fn)
     return _call(_exact_entry(), args, dtype, kernel)
 
 

@@ -248,6 +248,76 @@ BufferPtr evaluate_exact_f64_symmetric(sm_context* ctx, const Inputs& inputs, co
     return result;
 }
 
+BufferPtr evaluate_exact_f64_neon(sm_context* ctx, const Inputs& inputs, const Lines& lines, uint64_t elements,
+                                  sm_special_ternary kernel, sm_special_unary erfcx_fn) {
+    const auto* x = static_cast<const double*>(inputs[0]->data);
+    const auto* sigma = static_cast<const double*>(inputs[1]->data);
+    const auto* gamma = static_cast<const double*>(inputs[2]->data);
+    auto result = array::allocate(ctx, elements * sizeof(double));
+    auto* out = reinterpret_cast<double*>(mutable_data(result.get()));
+    const unsigned lanes = parallel::choose_lanes(elements, 1024);
+    if (lines.count < lanes) {
+        const uint64_t len = lines.length;
+        const uint64_t half = len / 2;
+        const bool try_sym = len >= 1024;
+        for (uint64_t line = 0; line < lines.count; ++line) {
+            const auto at = lines.origin(line);
+            const double ds = sigma[at[1]], dg = gamma[at[2]];
+            const double* const src = x + at[0];
+            double* const dst = out + line * len;
+            if (special::VoigtF64Exact::supports(ds, dg, erfcx_fn)) {
+                const special::VoigtF64Exact profile(ds, dg, erfcx_fn);
+                if (try_sym) {
+                    const uint64_t share = std::clamp<uint64_t>(half / (uint64_t{lanes} * 8), 256, 4096) & ~uint64_t{63};
+                    std::atomic<uint64_t> next{0};
+                    parallel::run_lanes(lanes, [&](unsigned) {
+                        for (uint64_t begin; (begin = next.fetch_add(share, std::memory_order_relaxed)) < half;) {
+                            profile.evaluate_symmetric(src, len, begin, std::min(begin + share, half), dst, kernel);
+                        }
+                    });
+                    if (len & 1u) dst[half] = kernel(src[half], ds, dg, 0);
+                } else {
+                    const uint64_t share = std::clamp<uint64_t>(len / (uint64_t{lanes} * 8), 256, 4096) & ~uint64_t{63};
+                    std::atomic<uint64_t> next{0};
+                    parallel::run_lanes(lanes, [&](unsigned) {
+                        for (uint64_t begin; (begin = next.fetch_add(share, std::memory_order_relaxed)) < len;) {
+                            const uint64_t end = std::min(begin + share, len);
+                            profile.evaluate(src + begin, end - begin, dst + begin, kernel);
+                        }
+                    });
+                }
+            } else {
+                parallel::parallel_ranges(len, 512, 64, [&](unsigned, uint64_t begin, uint64_t end) {
+                    for (uint64_t i = begin; i < end; ++i) dst[i] = kernel(src[i], ds, dg, 0);
+                });
+            }
+        }
+    } else {
+        std::atomic<uint64_t> next{0};
+        parallel::run_lanes(lanes, [&](unsigned) {
+            for (uint64_t line; (line = next.fetch_add(1, std::memory_order_relaxed)) < lines.count;) {
+                const auto at = lines.origin(line);
+                const double ds = sigma[at[1]], dg = gamma[at[2]];
+                const double* const src = x + at[0];
+                double* const dst = out + line * lines.length;
+                if (special::VoigtF64Exact::supports(ds, dg, erfcx_fn)) {
+                    const special::VoigtF64Exact profile(ds, dg, erfcx_fn);
+                    const uint64_t len = lines.length;
+                    if (len >= 1024) {
+                        profile.evaluate_symmetric(src, len, 0, len / 2, dst, kernel);
+                        if (len & 1u) dst[len / 2] = kernel(src[len / 2], ds, dg, 0);
+                    } else {
+                        profile.evaluate(src, len, dst, kernel);
+                    }
+                } else {
+                    for (uint64_t i = 0; i < lines.length; ++i) dst[i] = kernel(src[i], ds, dg, 0);
+                }
+            }
+        });
+    }
+    return result;
+}
+
 #ifdef SM_ENABLE_METAL
 BufferPtr evaluate(sm_context* ctx, const Inputs& inputs, const Shapes& shapes, const array::Shape& output) {
     SMVoigtParams params{};
@@ -386,4 +456,32 @@ sm_status sm_special_voigt_exact(sm_context* ctx, const sm_array* x, const sm_ar
         }
     }
     return sm_special_map_ternary(ctx, x, sigma, gamma, kernel, out, info);
+}
+
+sm_status sm_special_voigt_exact_f64(sm_context* ctx, const sm_array* x, const sm_array* sigma,
+                                     const sm_array* gamma, sm_special_ternary kernel,
+                                     sm_special_unary erfcx_fn, sm_array_result* out, sm_route_info* info) {
+    if (x && sigma && gamma && kernel && out && x->dtype == SM_FLOAT64 && sigma->dtype == SM_FLOAT64 &&
+        gamma->dtype == SM_FLOAT64) {
+        try {
+            array::check_route_info(info);
+            const Inputs inputs{x, sigma, gamma};
+            Shapes shapes;
+            for (size_t a = 0; a < inputs.size(); ++a) shapes[a] = array::checked_shape(inputs[a]);
+            const auto shape = special::broadcast_shape(shapes);
+            if (shape.elements > 0 && shape.elements <= UINT32_MAX) {
+                const auto lines = Lines::of(shapes, shape);
+                if (lines.length >= 64) {
+                    return api(ctx, [&] {
+                        auto result = evaluate_exact_f64_neon(ctx, inputs, lines, shape.elements, kernel, erfcx_fn);
+                        array::publish(out, std::move(result), SM_FLOAT64, shape);
+                        array::report(info, SM_EXECUTION_CPU, SM_FLOAT64);
+                    });
+                }
+            }
+        } catch (...) {
+            // Fall through to sm_special_voigt_exact for uniform error handling.
+        }
+    }
+    return sm_special_voigt_exact(ctx, x, sigma, gamma, kernel, out, info);
 }

@@ -83,4 +83,30 @@ private:
     double eps_ = 2e-10;
     alignas(64) double table_[max_centres * split][8]; // degree-7 polynomial about each interval's centre
 };
+
+// Vectorized NEON float64x2_t evaluator replicating SciPy's Faddeeva::w_re
+// (MIT-licensed Algorithm 916 + continued fraction) bit-for-bit for fixed (sigma, gamma).
+class VoigtF64Exact {
+public:
+    static bool supports(double sigma, double gamma, sm_special_unary erfcx_fn) noexcept;
+    VoigtF64Exact(double sigma, double gamma, sm_special_unary erfcx_fn) noexcept;
+    void evaluate(const double* x, uint64_t count, double* out, sm_special_ternary kernel) const noexcept;
+    void evaluate_symmetric(const double* x, uint64_t len, uint64_t begin, uint64_t end, double* out,
+                            sm_special_ternary kernel) const noexcept;
+
+private:
+    enum class Kind { scalar, lorentzian, gaussian, voigt };
+    [[gnu::noinline]] void eval_alg916_block(const double* src, const double* u, const double* ax, uint32_t n,
+                                             double* dst, sm_special_ternary kernel) const noexcept;
+    [[gnu::noinline]] void eval_cf_block(const double* u, const double* ax, uint32_t n, double* dst) const noexcept;
+    void eval_block(const double* src, uint32_t n, double* dst, sm_special_ternary kernel) const noexcept;
+
+    Kind kind_ = Kind::scalar;
+    double sigma_ = 0, gamma_ = 0;
+    double y_ = 0, y2_ = 0, erfcx_y_ = 0;
+    double neg_2a_pi_y_ = 0, half_2a_pi_y_ = 0;
+    double amp_ = 0, num_ = 0, g2_ = 0;
+    alignas(64) double denom_[51] = {};
+    alignas(64) double an_[51] = {};
+};
 } // namespace sm::detail::special

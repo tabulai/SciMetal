@@ -1,8 +1,10 @@
 """Savitzky–Golay filtering and frequency response of cascaded biquads."""
 from __future__ import annotations
 
+import ctypes
 import functools
 import math
+import threading
 
 import numpy as np
 from scipy.linalg import lapack as _scipy_lapack, lstsq as _scipy_lstsq
@@ -124,6 +126,34 @@ def _fit_savgol_edges_strict(x, out, axis, window_length, polyorder, deriv, delt
         return False
     lhs_f, scale, rcond, il, ir, deriv_scales, inv_delta, gelsd, _ = plan
     half = window_length // 2
+    order = polyorder + 1
+    if x.ndim == 2 and axis == 1:
+        left_in = x[:, :window_length]
+        right_in = x[:, -window_length:]
+        if not (np.isfinite(left_in).all() and np.isfinite(right_in).all()):
+            return False
+        nrhs = x.shape[0]
+        work = _gelsd_work(x.dtype.char, window_length, order, nrhs)
+        if work is None:
+            return False
+        lwork, iwork = work
+        b = np.empty((window_length, nrhs), dtype=x.dtype, order="F")
+        for src, coords, edge in ((left_in, il, slice(None, half)), (right_in, ir, slice(-half, None))):
+            b[...] = src.T
+            sol, _, rank, info = gelsd(lhs_f, b, lwork, iwork, cond=rcond, overwrite_a=False, overwrite_b=True)
+            if info != 0 or rank != order:
+                return False
+            coeffs = (sol[:order].T / scale).T
+            if deriv_scales is not None:
+                for f in deriv_scales:
+                    coeffs = coeffs[:-1] * f
+            vals = np.zeros((half, nrhs), dtype=coeffs.dtype)
+            for j in range(coeffs.shape[0]):
+                vals = vals * coords + coeffs[j]
+            if deriv > 0:
+                vals = vals / inv_delta
+            out[:, edge] = vals.T
+        return True
     sel = [slice(None)] * x.ndim
     sel[axis] = slice(None, window_length)
     left_in = x[tuple(sel)]
@@ -134,7 +164,6 @@ def _fit_savgol_edges_strict(x, out, axis, window_length, polyorder, deriv, delt
     swapped = axis != 0
     left_mat = (np.swapaxes(left_in, axis, 0) if swapped else left_in).reshape(window_length, -1)
     right_mat = (np.swapaxes(right_in, axis, 0) if swapped else right_in).reshape(window_length, -1)
-    order = polyorder + 1
     nrhs = left_mat.shape[1]
     work = _gelsd_work(x.dtype.char, window_length, order, nrhs)
     if work is None:
@@ -144,8 +173,9 @@ def _fit_savgol_edges_strict(x, out, axis, window_length, polyorder, deriv, delt
     if swapped:
         out_shp[0], out_shp[axis] = out_shp[axis], out_shp[0]
     out_shp[0] = half
+    b = np.empty((window_length, nrhs), dtype=x.dtype, order="F")
     for mat, coords, edge in ((left_mat, il, slice(None, half)), (right_mat, ir, slice(-half, None))):
-        b = np.array(mat, order="F", copy=True)
+        b[...] = mat
         sol, _, rank, info = gelsd(lhs_f, b, lwork, iwork, cond=rcond, overwrite_a=False, overwrite_b=True)
         if info != 0 or rank != order:
             return False
@@ -258,17 +288,89 @@ _F32_DTYPE = np.dtype(np.float32)
 _F64_DTYPE = np.dtype(np.float64)
 
 
+_SOS_CACHED_LIB = None
+_SOS_SWEEP_FN = None
+_SOS_ARRAY_SIZE = ctypes.sizeof(_native.Array)
+_SOS_GRID_SIZE = ctypes.sizeof(_native_signal.SosGrid)
+_SOS_OPTS_SIZE = ctypes.sizeof(_native.RouteOptions)
+_SOS_INFO_SIZE = ctypes.sizeof(_native.RouteInfo)
+_SOS_F32_CODE = _native.native_dtype(_F32_DTYPE)
+_SOS_F64_CODE = _native.native_dtype(_F64_DTYPE)
+
+
+class _SosScratch(threading.local):
+    def __init__(self):
+        self.arr = _native.Array(struct_size=_SOS_ARRAY_SIZE, abi_version=_native.SM_ARRAY_ABI_VERSION, ndim=2)
+        self.grid = _native_signal.SosGrid(struct_size=_SOS_GRID_SIZE, abi_version=_native_signal.SM_SIGNAL_ABI_VERSION)
+        self.opts = _native.RouteOptions(struct_size=_SOS_OPTS_SIZE, abi_version=_native.SM_ARRAY_ABI_VERSION)
+        self.info = _native.RouteInfo(struct_size=_SOS_INFO_SIZE, abi_version=_native.SM_ARRAY_ABI_VERSION)
+        self.w = _native.ArrayResult()
+        self.h = _native.ArrayResult()
+
+
+_sos_scratch = _SosScratch()
+
+
+def _sos_sweep_fast(sos, points, values, step, fs, execution=None):
+    global _SOS_CACHED_LIB, _SOS_SWEEP_FN
+    lib = _native_signal.library()
+    if lib is not _SOS_CACHED_LIB:
+        _SOS_CACHED_LIB = lib
+        _SOS_SWEEP_FN = getattr(lib, "sm_signal_sos_sweep", None)
+    entry = _SOS_SWEEP_FN
+    if entry is None:
+        raise NotAccelerated("the native library lacks the SOS sweep")
+    sc = _sos_scratch
+    flags = sos.flags
+    if flags.c_contiguous and flags.aligned:
+        arr = sc.arr
+        arr.data = sos.__array_interface__["data"][0]
+        arr.dtype = _SOS_F32_CODE if sos.dtype == _F32_DTYPE else _SOS_F64_CODE
+        arr.shape[0] = sos.shape[0]
+        arr.shape[1] = 6
+        held = sos
+    else:
+        arr, held = _native.as_native(sos)
+    grid = sc.grid
+    grid.points = points
+    grid.values = None if values is None else values.__array_interface__["data"][0]
+    grid.step = step
+    grid.sample_rate = fs
+    opts = sc.opts
+    opts.execution = _native._EXECUTIONS[_config.get_device()] if execution is None else execution
+    opts.precision = _native._PRECISIONS[_config.get_precision()]
+    info = sc.info
+    info.engine = 0
+    info.compute_dtype = 0
+    info.reserved[0] = 0
+    info.reserved[1] = 0
+    w, h = sc.w, sc.h
+    w.buffer = None
+    h.buffer = None
+    status = entry(_native.context(), ctypes.byref(arr), ctypes.byref(grid), ctypes.byref(opts),
+                   ctypes.byref(w), ctypes.byref(h), ctypes.byref(info))
+    if status != _native.SM_OK:
+        try:
+            _native.check(status)
+        except (ValueError, MemoryError) as refusal:
+            raise NotAccelerated(f"the native SOS sweep refused the call: {refusal}") from None
+    del held
+    frequencies, response = _native.to_numpy(w), _native.to_numpy(h)
+    _native.record_route("signal.freqz_sos", info)
+    return frequencies, response
+
+
 def _native_sweep(sos, worN, whole, fs, execution=None):
     """The response by the native sweep, which builds SciPy's frequency grid itself."""
     if type(worN) is np.ndarray:
-        if worN.dtype == sos.dtype and worN.flags.c_contiguous:
+        if worN.dtype == sos.dtype and worN.flags.c_contiguous and worN.flags.aligned:
             values = worN
         else:
             with np.errstate(over="ignore"):    # an infinite frequency makes the sweep decline
-                values = np.ascontiguousarray(worN, dtype=sos.dtype)
-        return _native_signal.sos_sweep(sos, values.size, values, 0.0, fs, execution=execution)
+                values = np.require(worN, dtype=sos.dtype, requirements=("C", "A"))
+        return _sos_sweep_fast(sos, values.size, values, 0.0, fs, execution=execution)
     step = (2 * math.pi if whole else math.pi) / int(worN)
-    return _native_signal.sos_sweep(sos, int(worN), None, step, fs, execution=execution)
+    return _sos_sweep_fast(sos, int(worN), None, step, fs, execution=execution)
 
 
 @functools.cache
