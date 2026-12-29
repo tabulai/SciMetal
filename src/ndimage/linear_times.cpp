@@ -27,7 +27,7 @@ double exact_cost(const LinearPlan& plan, const Pass& pass, double width, uint64
         return (50 + 330 / lanes) * (array::dtype_size(plan.in_dtype) < 4 ? 1.6 : 1) + (width - 4) * (lanes > 1 ? 15 : -20) + outgrown;
     }
     double cost = pass.symmetry == Symmetry::none ? 22 + 2.8 * taps : 22 + 6.3 * std::floor(taps / 2 + 1); // mirrored samples are added first
-    if (pass.inner > 1) cost += (width - 4) * (pass.inner >= 1024 ? 5.5 : 2.5) + outgrown;
+    if (pass.inner > 1) cost += (width - 4) * (pass.inner >= 1024 ? 6.5 : 2.5) + outgrown;
     if (row < 48) cost *= (width > 6 ? 1.75 : 1.4) * (row > 16 && row % 16 ? 1.3 : 1); // rows are mostly ends
     return cost;
 }
@@ -148,8 +148,8 @@ double single_time(const LinearPlan& plan, bool covered, bool resident) {
         // Folded L x L AMX SGEMM handles overhanging short rows (size > 2 * length, length <= 256) in microseconds.
         if (plan.chains.size() == 1 && plan.chains[0].size() == 1) {
             const Pass& p = plan.chains[0][0];
-            if (p.kind == SM_NDIMAGE_CORRELATE && p.inner == 1 && p.length >= 4 && p.length <= 256 &&
-                p.size > 2 * p.length && p.outer >= 64) {
+            if ((p.kind == SM_NDIMAGE_CORRELATE || p.kind == SM_NDIMAGE_UNIFORM) && p.inner == 1 && p.length >= 4 &&
+                p.length <= 256 && p.size > 2 * p.length && p.outer >= 64) {
                 return 80e3 + n * (15.0 + 0.35 * static_cast<double>(p.length));
             }
         }

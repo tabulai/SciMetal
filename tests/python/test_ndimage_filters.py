@@ -1389,6 +1389,32 @@ def test_a4_overhanging_windows_cpu_and_gpu(gpu):
                                     assert np.abs(ours_gpu - ref).max() <= bound
 
 
+def test_overhanging_amx_fold_all_modes():
+    """All 5 boundary modes on large overhanging rows (size > 2*length) exercising the fast AMX fold path."""
+    rng = np.random.default_rng(602)
+    w = rng.random(513)
+    w /= w.sum()
+    for dtype in (np.float32, np.float64, np.uint8, np.int16):
+        if np.issubdtype(dtype, np.integer):
+            info = np.iinfo(dtype)
+            a = rng.integers(info.min, info.max, (4096, 64), dtype=dtype, endpoint=True)
+        else:
+            a = rng.standard_normal((4096, 64)).astype(dtype)
+        scale = max(float(np.abs(a).max()), 1.0)
+        for mode in ("reflect", "constant", "nearest", "mirror", "wrap"):
+            cval = 0.75 if mode == "constant" else 0.0
+            with scimetal.precision("fast"), scimetal.device("auto"):
+                got_c = mn.correlate1d(a, w, axis=-1, mode=mode, cval=cval)
+                got_u = mn.uniform_filter1d(a, 513, axis=-1, mode=mode, cval=cval)
+            ref_c = sn.correlate1d(a, w, axis=-1, mode=mode, cval=cval)
+            ref_u = sn.uniform_filter1d(a, 513, axis=-1, mode=mode, cval=cval)
+            err_c = float(np.abs(got_c.astype(np.float64) - ref_c.astype(np.float64)).max())
+            err_u = float(np.abs(got_u.astype(np.float64) - ref_u.astype(np.float64)).max())
+            limit = 1.0 if np.issubdtype(dtype, np.integer) else 1e-5 * scale
+            assert err_c <= limit, f"correlate1d {dtype} {mode}: err={err_c}"
+            assert err_u <= limit, f"uniform_filter1d {dtype} {mode}: err={err_u}"
+
+
 @st.composite
 def random_a4_call(draw):
     ndim = draw(st.integers(1, 3))
