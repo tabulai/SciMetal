@@ -173,11 +173,11 @@ inline uint combined_f32(uint v, uint hi, uint a, uint b) {
 template <bool Max> inline float pick(float a, float b) { return select(a, b, Max ? b > a : b < a); }
 template <bool Max> inline ushort pick(ushort a, ushort b) { return Max ? max(a, b) : min(a, b); }
 template <bool Max> inline uint pick(uint a, uint b) {
-    if (tiles_strict_f32 && tiles_signed) return select(a, b, Max ? (zkey32(b) > zkey32(a)) : (zkey32(b) < zkey32(a)));
+    if (tiles_strict_f32 && tiles_signed) return select(a, b, Max ? (zkey32(b) >= zkey32(a)) : (zkey32(b) <= zkey32(a)));
     return Max ? max(a, b) : min(a, b);
 }
 template <bool Max> inline ulong pick(ulong a, ulong b) {
-    if (tiles_signed) return select(a, b, Max ? (zkey64(b) > zkey64(a)) : (zkey64(b) < zkey64(a)));
+    if (tiles_signed) return select(a, b, Max ? (zkey64(b) >= zkey64(a)) : (zkey64(b) <= zkey64(a)));
     return Max ? max(a, b) : min(a, b);
 }
 template <bool Max> inline float pick3(float a, float b, float c) { return pick<Max>(pick<Max>(a, b), c); }

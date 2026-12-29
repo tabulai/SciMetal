@@ -427,7 +427,7 @@ ShapeIndex shape_for_f64(const TileStage& stage) {
     if (is_line(stage)) return margin <= 96 ? row8 : row16;
     if (margin > 30) return row16;
     if (y == 1) return both && margin <= 20 ? tile4x2 : tile2x4;
-    if (both) return margin <= 24 ? tile4x2 : tile2x4;
+    if (both) return y >= 4 ? (margin <= 24 ? tile4x2 : tile2x4) : (y == 3 ? tile3x4 : tile2x4);
     if (y == 2) return tile2x4;
     if (y == 3) return tile3x4;
     if (y <= 6) return margin <= 24 ? tile4x2 : tile3x4;

@@ -439,7 +439,10 @@ sm_status sm_ndimage_minmax_filter(sm_context* context, const sm_array* input,
                         return;
                     }
                 }
-                throw Error(SM_ENOTSUP, "strict rectangular GPU declined; falling back to separable CPU");
+                sm::detail::BufferPtr cpu_res = ndimage::run_cpu(context, rect_plan, input->data, /*like_gpu=*/false);
+                array::publish(out, std::move(cpu_res), input->dtype, shape);
+                array::report(info, SM_EXECUTION_CPU, SM_FLOAT64, "");
+                return;
             }
         }
 #endif
@@ -514,8 +517,9 @@ sm_status sm_ndimage_dense_composite_filter(sm_context* context, const sm_array*
                 std::vector<ndimage::Pass> p2 = ndimage::build_rect_passes(shape, *second_options);
                 std::optional<ndimage::TileProgram> tiles;
                 const auto op = static_cast<ndimage::DenseComposite>(op_code);
+                ndimage::Plan rect_plan;
+                ndimage::CompositePlan cplan;
                 if (op == ndimage::DenseComposite::chain) {
-                    ndimage::Plan rect_plan;
                     rect_plan.shape = shape;
                     rect_plan.dtype = input->dtype;
                     rect_plan.out_dtype = input->dtype;
@@ -523,7 +527,6 @@ sm_status sm_ndimage_dense_composite_filter(sm_context* context, const sm_array*
                     rect_plan.passes.insert(rect_plan.passes.end(), p2.begin(), p2.end());
                     tiles = ndimage::plan_minmax_tiles(rect_plan);
                 } else {
-                    ndimage::CompositePlan cplan;
                     cplan.shape = shape;
                     cplan.in_dtype = input->dtype;
                     cplan.out_dtype = input->dtype;
@@ -549,7 +552,12 @@ sm_status sm_ndimage_dense_composite_filter(sm_context* context, const sm_array*
                         return;
                     }
                 }
-                throw Error(SM_ENOTSUP, "strict rectangular GPU declined; falling back to separable CPU");
+                sm::detail::BufferPtr cpu_res = op == ndimage::DenseComposite::chain
+                    ? ndimage::run_cpu(context, rect_plan, input->data, /*like_gpu=*/false)
+                    : ndimage::run_cpu_composite(context, cplan, input->data, /*like_gpu=*/false);
+                array::publish(out, std::move(cpu_res), input->dtype, shape);
+                array::report(info, SM_EXECUTION_CPU, SM_FLOAT64, "");
+                return;
             }
         }
 #endif

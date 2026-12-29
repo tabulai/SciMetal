@@ -1164,6 +1164,10 @@ bool run_stream_strict_2d(sm_context* context, const NetworkFilter& filter, cons
                 for (int64_t i = 0; i < left_pad; ++i) {
                     const int64_t sx = edge_l[static_cast<size_t>(i)];
                     const T v = sx < 0 ? cval : in[sx];
+                    if (sx >= 0) {
+                        if (std::isnan(v)) nan = true;
+                        if (v == T(0) && std::signbit(v)) nz = true;
+                    }
                     if constexpr (std::is_same_v<T, double>) {
                         if (out_hi) {
                             out_lo[i] = sx < 0 ? cval_lo : host_f64_lo(v);
@@ -1256,6 +1260,10 @@ bool run_stream_strict_2d(sm_context* context, const NetworkFilter& filter, cons
                 for (int64_t j = right_begin; j < ext_W; ++j) {
                     const int64_t sx = edge_r[static_cast<size_t>(j - right_begin)];
                     const T v = sx < 0 ? cval : in[sx];
+                    if (sx >= 0) {
+                        if (std::isnan(v)) nan = true;
+                        if (v == T(0) && std::signbit(v)) nz = true;
+                    }
                     if constexpr (std::is_same_v<T, double>) {
                         if (out_hi) {
                             out_lo[j] = sx < 0 ? cval_lo : host_f64_lo(v);
