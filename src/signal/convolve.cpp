@@ -51,6 +51,10 @@ bool conv2d_can_wait_flag() noexcept {
     static const bool ok = []() noexcept {
         const char* val = std::getenv("MTL_SHADER_VALIDATION");
         if (val && *val && std::strcmp(val, "0") != 0) return false;
+        const char* dbg = std::getenv("MTL_DEBUG_LAYER");
+        if (dbg && *dbg && std::strcmp(dbg, "0") != 0) return false;
+        const char* sync = std::getenv("SCIMETAL_GPU_SYNC");
+        if (sync && std::strcmp(sync, "wait") == 0) return false;
         const char* tr = std::getenv("SCIMETAL_GPU_TRACE");
         if (tr && *tr && std::strcmp(tr, "0") != 0) return false;
         return true;
@@ -292,12 +296,19 @@ bool try_run_conv2d_gpu_hetero(sm_context* context, const dense_correlate::Stenc
         const int64_t wrap_head = (!hetero && spec.mode[0] == dense_correlate::Wrap && spec.start[0] < 0)
                                       ? std::min(out_h, ((-spec.start[0] + 31) & ~int64_t{31}))
                                       : 0;
-        const uint32_t bands = (load_elems >= (uint64_t{1} << 21) && gpu_in_rows >= 256) ? 2u : 1u;
+        const uint32_t bands = (load_elems >= (uint64_t{1} << 22) && gpu_in_rows >= 512)
+                                   ? 3u
+                                   : ((load_elems >= (uint64_t{1} << 21) && gpu_in_rows >= 256) ? 2u : 1u);
 
         if (bands > 1) {
             constexpr uint32_t max_bands = 4;
             std::array<uint64_t, max_bands + 1> band_row{};
-            if (bands == 2) {
+            if (bands == 3) {
+                band_row[0] = 0;
+                band_row[1] = static_cast<uint64_t>(gpu_in_rows) * 28 / 100;
+                band_row[2] = static_cast<uint64_t>(gpu_in_rows) * 64 / 100;
+                band_row[3] = static_cast<uint64_t>(gpu_in_rows);
+            } else if (bands == 2) {
                 band_row[0] = 0;
                 band_row[1] = static_cast<uint64_t>(gpu_in_rows) * 52 / 100;
                 band_row[2] = static_cast<uint64_t>(gpu_in_rows);

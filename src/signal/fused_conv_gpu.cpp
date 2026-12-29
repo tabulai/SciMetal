@@ -231,6 +231,10 @@ bool fconv_can_wait_flag() noexcept {
     static const bool ok = []() noexcept {
         const char* val = std::getenv("MTL_SHADER_VALIDATION");
         if (val && *val && std::strcmp(val, "0") != 0) return false;
+        const char* dbg = std::getenv("MTL_DEBUG_LAYER");
+        if (dbg && *dbg && std::strcmp(dbg, "0") != 0) return false;
+        const char* sync = std::getenv("SCIMETAL_GPU_SYNC");
+        if (sync && std::strcmp(sync, "wait") == 0) return false;
         const char* tr = std::getenv("SCIMETAL_GPU_TRACE");
         if (tr && *tr && std::strcmp(tr, "0") != 0) return false;
         return true;
@@ -381,20 +385,38 @@ void cpu_rows_inverse_fold2(const float* __restrict src, uint8_t* __restrict out
 
 // Compute fold==2 column convolutions for columns [col_begin, width) directly
 // from GPU's spectrum1_/spectrum2_ into product_[0]/product_[1] on 16 P-cores!
+// Uses two L1-resident 4096-pt transforms (cyclic u=0 -> product_[0],
+// negacyclic u=2 -> product_[1]) instead of one 8192-pt transform, keeping
+// each active 4-lane FFT buffer at 128 KiB (fits Apple M1 Firestorm L1D!).
+const std::array<float, 2 * SM_FCONV_POINTS>& negacyclic_twiddles_4096() {
+    static const std::array<float, 2 * SM_FCONV_POINTS> tw = [] {
+        std::array<float, 2 * SM_FCONV_POINTS> out{};
+        constexpr double step = -std::numbers::pi / static_cast<double>(SM_FCONV_POINTS);
+        for (uint32_t r = 0; r < SM_FCONV_POINTS; ++r) {
+            const double ang = step * static_cast<double>(r);
+            out[2 * r] = static_cast<float>(std::cos(ang));
+            out[2 * r + 1] = static_cast<float>(std::sin(ang));
+        }
+        return out;
+    }();
+    return tw;
+}
+
 void cpu_cols_fold2(const float* __restrict s1, const float* __restrict s2, float* __restrict prod,
                     int64_t col_begin, int64_t width, int64_t rows1, int64_t rows2,
                     int64_t stride1, int64_t stride2, int64_t fold_offset) {
     constexpr int64_t M = SM_FCONV_POINTS;
-    constexpr int64_t N = 2 * M; // 8192-point column convolution
     const auto& tbl = lane_fft::plain_table<float>();
-    const lane_fft::Length len = lane_fft::Length::of(13);
+    const lane_fft::Length len = lane_fft::Length::of(12); // 4096-pt -> 128 KiB L1D resident!
+    const float* const tw = negacyclic_twiddles_4096().data();
     const int64_t groups = (width - col_begin) / 4;
     if (groups <= 0) return;
-    const float32x4_t half = vdupq_n_f32(0.5f);
     std::atomic<int64_t> next{0};
     parallel::run_lanes(parallel::hardware_lanes(), [&](unsigned) {
-        alignas(64) static thread_local float buf1[N * 8];
-        alignas(64) static thread_local float buf2[N * 8];
+        alignas(64) static thread_local float raw1[M * 8];
+        alignas(64) static thread_local float raw2[M * 8];
+        alignas(64) static thread_local float buf1[M * 8];
+        alignas(64) static thread_local float buf2[M * 8];
         auto load_col_4 = [&](const float* __restrict src, int64_t rows, int64_t stride, int64_t c0, float* __restrict dst) SM_INLINE_LAMBDA {
             const int64_t rtiles = (rows + 31) >> 5;
             for (int64_t rt = 0; rt < rtiles; ++rt) {
@@ -437,54 +459,223 @@ void cpu_cols_fold2(const float* __restrict s1, const float* __restrict s2, floa
                     }
                 }
             }
-            if (rows < N) std::memset(dst + rows * 8, 0, static_cast<size_t>((N - rows) * 8) * sizeof(float));
+            if (rows < M) std::memset(dst + rows * 8, 0, static_cast<size_t>((M - rows) * 8) * sizeof(float));
+        };
+        auto twist_copy = [&](const float* __restrict src, int64_t rows, float* __restrict dst) SM_INLINE_LAMBDA {
+            for (int64_t r = 0; r < rows; ++r) {
+                const float32x4_t c = vdupq_n_f32(tw[2 * r]);
+                const float32x4_t s = vdupq_n_f32(tw[2 * r + 1]);
+                const float32x4_t xr = vld1q_f32(src + r * 8);
+                const float32x4_t xi = vld1q_f32(src + r * 8 + 4);
+                vst1q_f32(dst + r * 8, vfmsq_f32(vmulq_f32(xr, c), xi, s));
+                vst1q_f32(dst + r * 8 + 4, vfmaq_f32(vmulq_f32(xr, s), xi, c));
+            }
+            if (rows < M) std::memset(dst + rows * 8, 0, static_cast<size_t>((M - rows) * 8) * sizeof(float));
+        };
+        auto store_fold = [&](const float* __restrict src, float* __restrict dst_base, int64_t c0, bool untwist) SM_INLINE_LAMBDA {
+            for (int64_t rt = 0; rt < (M >> 5); ++rt) {
+                const int64_t r_base = rt << 5;
+                float* __restrict dst = dst_base + 2 * (rt * stride1 + (c0 << 5));
+                for (int64_t rl = 0; rl < 32; rl += 4) {
+                    float32x4_t rr[4], ii[4];
+#pragma clang loop unroll(full)
+                    for (int k = 0; k < 4; ++k) {
+                        const int64_t r = r_base + rl + k;
+                        const float32x4_t xr = vld1q_f32(src + r * 8);
+                        const float32x4_t xi = vld1q_f32(src + r * 8 + 4);
+                        if (untwist) {
+                            const float32x4_t c = vdupq_n_f32(tw[2 * r]);
+                            const float32x4_t s = vdupq_n_f32(tw[2 * r + 1]);
+                            rr[k] = vfmaq_f32(vmulq_f32(xr, c), xi, s);
+                            ii[k] = vfmsq_f32(vmulq_f32(xi, c), xr, s);
+                        } else {
+                            rr[k] = xr;
+                            ii[k] = xi;
+                        }
+                    }
+                    lane_fft::transpose(rr);
+                    lane_fft::transpose(ii);
+#pragma clang loop unroll(full)
+                    for (int l = 0; l < 4; ++l) {
+                        const float32x4_t za = vzip1q_f32(rr[l], ii[l]);
+                        const float32x4_t zb = vzip2q_f32(rr[l], ii[l]);
+                        cpu::stream_pair(dst + l * 64 + rl * 2, vreinterpretq_f64_f32(za), vreinterpretq_f64_f32(zb));
+                    }
+                }
+            }
         };
         for (;;) {
             const int64_t g = next.fetch_add(1, std::memory_order_relaxed);
             if (g >= groups) break;
             const int64_t c0 = col_begin + g * 4;
-            load_col_4(s1, rows1, stride1, c0, buf1);
-            load_col_4(s2, rows2, stride2, c0, buf2);
+            load_col_4(s1, rows1, stride1, c0, raw1);
+            load_col_4(s2, rows2, stride2, c0, raw2);
+            // u = 2: negacyclic 4096-pt convolution -> product_[1] (reads raw1/raw2 into buf1/buf2)
+            twist_copy(raw1, rows1, buf1);
+            twist_copy(raw2, rows2, buf2);
             lane_fft::forward<float>(buf2, len, tbl);
             lane_fft::convolve<float>(buf1, len, tbl, lane_fft::LaneSpectrum<float>{buf2}, [] {});
-            // Fold 8192-point result into product_[0] = 0.5*(lo+hi), product_[1] = 0.5*(lo-hi)
-            // using non-temporal streaming stores to eliminate RFO traffic!
-            for (int64_t rt = 0; rt < (M >> 5); ++rt) {
-                const int64_t r_base = rt << 5;
-                float* __restrict dst0 = prod + 2 * (rt * stride1 + (c0 << 5));
-                float* __restrict dst1 = prod + 2 * (fold_offset + rt * stride1 + (c0 << 5));
-                for (int64_t rl = 0; rl < 32; rl += 4) {
-                    float32x4_t r0[4], i0[4], r1[4], i1[4];
+            store_fold(buf1, prod + 2 * fold_offset, c0, /*untwist=*/true);
+            // u = 0: cyclic 4096-pt convolution -> product_[0] (in-place on raw1/raw2, zero memcpy!)
+            lane_fft::forward<float>(raw2, len, tbl);
+            lane_fft::convolve<float>(raw1, len, tbl, lane_fft::LaneSpectrum<float>{raw2}, [] {});
+            store_fold(raw1, prod, c0, /*untwist=*/false);
+        }
+    });
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
+// Compute forward 4096-pt real right-angle row FFTs for rows [row_begin, rows_in)
+// directly from float64/float32 input into GPU's tiled spectrum1_ (tile_rows=5, tile_cols=0),
+// skipping the first_ copy buffer completely and tracking input peak/nonfinite for A5!
+void cpu_rows_forward_4096(const void* __restrict in_raw, bool wide, int64_t row_begin, int64_t rows_in,
+                           int64_t cols_in, int64_t stride1, float* __restrict spec_dst,
+                           array::ConvertReport& report) {
+    constexpr int64_t M = SM_FCONV_POINTS;
+    const auto& inv_perm = cpu_of_gpu_4096();
+    const auto& tbl = lane_fft::paired_table<float>();
+    const lane_fft::Length len = lane_fft::Length::of(12);
+    const int64_t halves = (rows_in - row_begin + 15) / 16;
+    if (halves <= 0) return;
+    std::array<array::ConvertReport, parallel::max_lanes> seen{};
+    std::atomic<int64_t> next{0};
+    parallel::run_lanes(parallel::hardware_lanes(), [&](unsigned lane) {
+        alignas(64) static thread_local float buf[4][M * 8];
+        double peak = 0.0;
+        bool nonfinite = false;
+        const float64x2_t dzero = vdupq_n_f64(0.0);
+        const float32x4_t fzero = vdupq_n_f32(0.0f);
+        for (;;) {
+            const int64_t h = next.fetch_add(1, std::memory_order_relaxed);
+            if (h >= halves) break;
+            const int64_t r0 = row_begin + h * 16;
+            const int64_t r_cnt = std::min<int64_t>(16, rows_in - r0);
+            const int64_t rt = r0 >> 5;
+            const int64_t rl = r0 & 31; // 0 or 16 -> 128B cacheline aligned!
+            const int64_t nq = (r_cnt + 3) / 4;
+            for (int64_t q = 0; q < nq; ++q) {
+                const int64_t rq0 = r0 + q * 4;
+                const int64_t active = std::min<int64_t>(4, rows_in - rq0);
+                float* __restrict b = buf[q];
+                const int64_t vec_end = (cols_in / 4) * 4;
+                const float32x4_t zf = vdupq_n_f32(0.0f);
+                if (wide) {
+                    float64x2_t p0 = dzero, p1 = dzero;
+                    const double* ptrs[4];
+                    for (int64_t l = 0; l < 4; ++l)
+                        ptrs[l] = static_cast<const double*>(in_raw) + (rq0 + std::min(l, active - 1)) * cols_in;
+                    for (int64_t j = 0; j < vec_end; j += 4) {
+                        float32x4_t v[4];
 #pragma clang loop unroll(full)
-                    for (int k = 0; k < 4; ++k) {
-                        const int64_t idx = (r_base + rl + k) * 8;
-                        const float32x4_t lr = vld1q_f32(buf1 + idx);
-                        const float32x4_t li = vld1q_f32(buf1 + idx + 4);
-                        const float32x4_t hr = vld1q_f32(buf1 + idx + M * 8);
-                        const float32x4_t hi = vld1q_f32(buf1 + idx + M * 8 + 4);
-                        r0[k] = vmulq_f32(vaddq_f32(lr, hr), half);
-                        i0[k] = vmulq_f32(vaddq_f32(li, hi), half);
-                        r1[k] = vmulq_f32(vsubq_f32(lr, hr), half);
-                        i1[k] = vmulq_f32(vsubq_f32(li, hi), half);
+                        for (int l = 0; l < 4; ++l) {
+                            if (l < active) {
+                                const auto a = cpu::stream_load<float64x2_t>(ptrs[l] + j);
+                                p0 = vmaxq_f64(p0, vabdq_f64(a.a, dzero));
+                                p1 = vmaxq_f64(p1, vabdq_f64(a.b, dzero));
+                                v[l] = vcvt_high_f32_f64(vcvt_f32_f64(a.a), a.b);
+                            } else {
+                                v[l] = zf;
+                            }
+                        }
+                        lane_fft::transpose(v);
+#pragma clang loop unroll(full)
+                        for (int k = 0; k < 4; ++k) {
+                            vst1q_f32(b + (j + k) * 8, v[k]);
+                            vst1q_f32(b + (j + k) * 8 + 4, zf);
+                        }
                     }
-                    lane_fft::transpose(r0);
-                    lane_fft::transpose(i0);
-                    lane_fft::transpose(r1);
-                    lane_fft::transpose(i1);
+                    const float64x2_t pm = vmaxq_f64(p0, p1);
+                    const double l0 = vgetq_lane_f64(pm, 0), l1 = vgetq_lane_f64(pm, 1);
+                    if (!std::isfinite(l0) || !std::isfinite(l1)) nonfinite = true;
+                    else peak = std::max(peak, std::max(l0, l1));
+                    for (int64_t j = vec_end; j < cols_in; ++j) {
+                        for (int64_t l = 0; l < 4; ++l) {
+                            const double x = (l < active) ? ptrs[l][j] : 0.0;
+                            const double ax = std::fabs(x);
+                            if (!std::isfinite(ax)) nonfinite = true;
+                            else if (ax > peak) peak = ax;
+                            b[j * 8 + l] = static_cast<float>(x);
+                            b[j * 8 + 4 + l] = 0.0f;
+                        }
+                    }
+                } else {
+                    float32x4_t pf = fzero;
+                    const float* ptrs[4];
+                    for (int64_t l = 0; l < 4; ++l)
+                        ptrs[l] = static_cast<const float*>(in_raw) + (rq0 + std::min(l, active - 1)) * cols_in;
+                    for (int64_t j = 0; j < vec_end; j += 4) {
+                        float32x4_t v[4];
 #pragma clang loop unroll(full)
-                    for (int l = 0; l < 4; ++l) {
-                        const float32x4_t z0a = vzip1q_f32(r0[l], i0[l]);
-                        const float32x4_t z0b = vzip2q_f32(r0[l], i0[l]);
-                        const float32x4_t z1a = vzip1q_f32(r1[l], i1[l]);
-                        const float32x4_t z1b = vzip2q_f32(r1[l], i1[l]);
-                        cpu::stream_pair(dst0 + l * 64 + rl * 2, vreinterpretq_f64_f32(z0a), vreinterpretq_f64_f32(z0b));
-                        cpu::stream_pair(dst1 + l * 64 + rl * 2, vreinterpretq_f64_f32(z1a), vreinterpretq_f64_f32(z1b));
+                        for (int l = 0; l < 4; ++l) {
+                            if (l < active) {
+                                v[l] = vld1q_f32(ptrs[l] + j);
+                                pf = vmaxq_f32(pf, vabdq_f32(v[l], fzero));
+                            } else {
+                                v[l] = zf;
+                            }
+                        }
+                        lane_fft::transpose(v);
+#pragma clang loop unroll(full)
+                        for (int k = 0; k < 4; ++k) {
+                            vst1q_f32(b + (j + k) * 8, v[k]);
+                            vst1q_f32(b + (j + k) * 8 + 4, zf);
+                        }
+                    }
+                    const float mv = vmaxvq_f32(pf);
+                    if (!std::isfinite(mv)) nonfinite = true;
+                    else peak = std::max(peak, static_cast<double>(mv));
+                    for (int64_t j = vec_end; j < cols_in; ++j) {
+                        for (int64_t l = 0; l < 4; ++l) {
+                            const float x = (l < active) ? ptrs[l][j] : 0.0f;
+                            const double ax = std::fabs(static_cast<double>(x));
+                            if (!std::isfinite(ax)) nonfinite = true;
+                            else if (ax > peak) peak = ax;
+                            b[j * 8 + l] = x;
+                            b[j * 8 + 4 + l] = 0.0f;
+                        }
+                    }
+                }
+                if (cols_in < M) std::memset(b + cols_in * 8, 0, static_cast<size_t>((M - cols_in) * 8) * sizeof(float));
+                lane_fft::forward<float>(b, len, tbl);
+            }
+            float* __restrict base = spec_dst + 2 * (rt * stride1 + rl);
+            if (r_cnt == 16) {
+                for (int64_t bin = 0; bin < M; ++bin) {
+                    const uint32_t p = inv_perm[static_cast<size_t>(bin)];
+                    const uint64_t p_off = static_cast<uint64_t>(p) * 8;
+                    const uint32x4_t sgn = vdupq_n_u32(static_cast<uint32_t>(__builtin_parity(p)) << 31);
+                    float* __restrict dst = base + (static_cast<uint64_t>(bin) << 6);
+#pragma clang loop unroll(full)
+                    for (int q = 0; q < 4; ++q) {
+                        const float32x4_t re = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(vld1q_f32(buf[q] + p_off)), sgn));
+                        const float32x4_t im = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(vld1q_f32(buf[q] + p_off + 4)), sgn));
+                        cpu::stream_pair(dst + q * 8, vreinterpretq_f64_f32(vzip1q_f32(re, im)),
+                                         vreinterpretq_f64_f32(vzip2q_f32(re, im)));
+                    }
+                }
+            } else {
+                for (int64_t bin = 0; bin < M; ++bin) {
+                    const uint32_t p = inv_perm[static_cast<size_t>(bin)];
+                    const uint64_t p_off = static_cast<uint64_t>(p) * 8;
+                    const float sgn = __builtin_parity(p) ? -1.0f : 1.0f;
+                    float* __restrict dst = base + (static_cast<uint64_t>(bin) << 6);
+                    for (int64_t l = 0; l < r_cnt; ++l) {
+                        dst[2 * l] = sgn * buf[l >> 2][p_off + (l & 3)];
+                        dst[2 * l + 1] = sgn * buf[l >> 2][p_off + 4 + (l & 3)];
                     }
                 }
             }
         }
+        seen[lane].has_nonfinite = nonfinite;
+        seen[lane].max_finite = peak;
+        seen[lane].max_magnitude = peak;
     });
     std::atomic_thread_fence(std::memory_order_release);
+    for (const auto& s : seen) {
+        report.has_nonfinite |= s.has_nonfinite;
+        report.max_finite = std::max(report.max_finite, s.max_finite);
+        report.max_magnitude = std::max(report.max_magnitude, s.max_magnitude);
+    }
 }
 #endif
 
@@ -713,7 +904,7 @@ private:
     // there; each batch is committed at once.
     template <class Encode>
     void load(BufferPtr& buffer, const sm_array& input, const array::Shape& shape, array::ConvertReport& report, int64_t total,
-              uint32_t bands, Encode&& encode) {
+              uint32_t bands, Encode&& encode, bool even_bands = false, uint64_t min_band0 = 0) {
         const uint32_t single = array::single_of(input.dtype);
         const uint64_t per_elem = array::is_complex(input.dtype) ? 2 : 1;
         const uint64_t scalars = shape.elements * per_elem;
@@ -725,7 +916,7 @@ private:
                 buffer = std::move(owned);
                 gpu::Batch& batch = new_batch();
                 encode(batch, bind(buffer), total);
-                batch.commit();
+                if (!batch.committed()) batch.commit();
                 // Scan magnitudes on CPU while the GPU is already executing!
                 std::array<array::ConvertReport, parallel::max_lanes> seen{};
                 parallel::parallel_for(scalars, uint64_t{1} << 18, [&](unsigned lane, uint64_t b, uint64_t e) {
@@ -741,15 +932,33 @@ private:
         if (bands > 1 && shape.elements >= min_banded_elements && total >= 512) {
             constexpr uint32_t max_bands = 16;
             bands = static_cast<uint32_t>(std::clamp<uint64_t>(bands, 1, std::min<uint64_t>(static_cast<uint64_t>(total), max_bands)));
-            buffer = array::allocate(context_, out_bytes);
+            buffer = allocate_scratch(context_, out_bytes, Fill::scratch);
             float* const target = reinterpret_cast<float*>(mutable_data(buffer.get()));
             const uint64_t row_scalars = scalars / static_cast<uint64_t>(total);
             const uint64_t band_align = (row_scalars % 16 == 0) ? 1u : 16u;
             const auto band_begin = [&](uint64_t band) -> uint64_t {
                 if (band == 0) return 0;
                 if (band >= bands) return static_cast<uint64_t>(total);
-                return std::min<uint64_t>(static_cast<uint64_t>(total),
-                                          ((static_cast<uint64_t>(total) * band / bands) / band_align) * band_align);
+                uint64_t raw = static_cast<uint64_t>(total) * band / bands;
+                // Smaller Band 0 wakes GPU sooner and starts pipelining while CPU converts the rest.
+                if (min_band0 > 0 && min_band0 < static_cast<uint64_t>(total)) {
+                    if (band == 1) {
+                        raw = min_band0;
+                    } else {
+                        const uint64_t rem = static_cast<uint64_t>(total) - min_band0;
+                        raw = min_band0 + rem * (band - 1) / (bands - 1);
+                    }
+                    const uint64_t aligned = ((raw + band_align - 1) / band_align) * band_align;
+                    return std::min<uint64_t>(static_cast<uint64_t>(total), aligned);
+                }
+                if (!even_bands && bands == 4) {
+                    static constexpr uint64_t pct[5] = {0, 16, 44, 72, 100};
+                    raw = static_cast<uint64_t>(total) * pct[band] / 100;
+                } else if (!even_bands && bands == 3) {
+                    static constexpr uint64_t pct[4] = {0, 22, 61, 100};
+                    raw = static_cast<uint64_t>(total) * pct[band] / 100;
+                }
+                return std::min<uint64_t>(static_cast<uint64_t>(total), (raw / band_align) * band_align);
             };
             const uint64_t chunk_scalars = uint64_t{1} << 16;
             std::array<uint64_t, max_bands + 1> first_chunk{};
@@ -800,7 +1009,7 @@ private:
             for (const auto& s : seen) add(report, s);
             return;
         }
-        buffer = array::allocate(context_, out_bytes);
+        buffer = allocate_scratch(context_, out_bytes, Fill::scratch);
         float* const target = reinterpret_cast<float*>(mutable_data(buffer.get()));
         std::array<array::ConvertReport, parallel::max_lanes> seen{};
         parallel::parallel_for(scalars, uint64_t{1} << 17, [&](unsigned lane, uint64_t b, uint64_t e) {
@@ -831,7 +1040,7 @@ private:
         };
         const auto side = [&](const sm_array& input, const array::Shape& shape, BufferPtr& buffer, array::ConvertReport& report) {
             const uint32_t single = array::single_of(input.dtype);
-            buffer = array::allocate(context_, shape.elements * array::dtype_size(single));
+            buffer = allocate_scratch(context_, shape.elements * array::dtype_size(single), Fill::scratch);
             return Side{static_cast<const uint8_t*>(input.data), mutable_data(buffer.get()), input.dtype, single,
                         shape.elements, (shape.elements + chunk - 1) / chunk, &report};
         };
@@ -890,7 +1099,7 @@ private:
         bool hetero = false;
         if (allow_hetero_ && cut.overlap() && !p_.reverse_out && axis.out >= (int64_t{1} << 22) &&
             axis.n2 <= (int64_t{1} << 13) && axis.crop + axis.out >= axis.n1) {
-            const int64_t cand_blocks = (cut.blocks * 90 / 100) / split_align * split_align;
+            const int64_t cand_blocks = (cut.blocks * 72 / 100) / split_align * split_align;
             const int64_t cand_out = cand_blocks * step;
             const int64_t cand_in_end = std::min(axis.n1, first + (cand_blocks - 1) * step + block);
             const int64_t cand_cpu_begin = std::max<int64_t>(0, axis.crop + cand_out - (axis.n2 - 1));
@@ -1087,31 +1296,46 @@ private:
         int64_t gpu_out_rows = rows.out;
         int64_t cpu_in_row_begin = rows.n1;
         bool hetero = false;
+        int64_t cpu_y_blks = 0;
         if (allow_hetero_ && y.overlap() && !p_.reverse_out && p_.s2.elements * 4 <= p_.s1.elements &&
             rows.out >= 1024 && rows.out * cols.out >= (int64_t{1} << 22) && rows.n2 <= 1024 && cols.n2 <= 1024 &&
             rows.crop + rows.out >= rows.n1 && y.blocks >= 4) {
-            // Keep CPU slice <= 2 y-blocks (~15-20%) so its intermediate spectra stay L2-resident!
-            const int64_t cpu_blks = std::clamp<int64_t>(y.blocks / 5, 1, 2);
-            const int64_t cand_blocks = y.blocks - cpu_blks;
-            const int64_t cand_split = cand_blocks * y.step;
-            const int64_t cand_in_rows = std::min(rows.n1, first_y + (cand_blocks - 1) * y.step + points_y);
+            // Give CPU a single-block slice that fits cleanly in ONE points_y FFT
+            // (cpu_in_rows + rows.n2 - 1 <= points_y -> zero CPU overlap-save overhead & SLC-resident!).
+            const int64_t row_align = std::max<int64_t>(lanes_x, 16);
+            const int64_t max_single_cpu = points_y - 2 * (rows.n2 - 1);
+            int64_t cand_cpu_rows = 0;
+            if (max_single_cpu >= 256 && max_single_cpu >= rows.out / 6) {
+                cand_cpu_rows = (std::min(y.step, max_single_cpu) / row_align) * row_align;
+            } else {
+                const int64_t cpu_blks = std::clamp<int64_t>(y.blocks / 4, 1, 2);
+                cand_cpu_rows = rows.out - (y.blocks - cpu_blks) * y.step;
+            }
+            const int64_t cand_split = ((rows.out - cand_cpu_rows) / row_align) * row_align;
+            const int64_t cand_blocks = ceil_div(cand_split, y.step);
+            const int64_t cand_in_rows = std::min(rows.n1, rows.crop + cand_split);
             const int64_t cand_cpu_begin = std::max<int64_t>(0, rows.crop + cand_split - (rows.n2 - 1));
             if (cand_split > 0 && cand_split < rows.out && cand_split % lanes_x == 0 &&
                 (static_cast<uint64_t>(cand_split * cols.out) * sample_bytes()) % 128 == 0 &&
+                cand_blocks >= 2 && cand_blocks <= y.blocks &&
                 cand_in_rows > 0 && cand_cpu_begin <= cand_in_rows && cand_cpu_begin < rows.n1) {
                 gpu_y_blocks = cand_blocks;
                 gpu_in_rows = cand_in_rows;
                 gpu_out_rows = cand_split;
                 cpu_in_row_begin = cand_cpu_begin;
+                cpu_y_blks = ceil_div(rows.out - cand_split, y.step);
                 hetero = true;
             }
         }
 
         const int64_t width = x.blocks * points_x, stride1 = tile_stride(width), stride2 = tile_stride(points_x);
         const auto plane_values = [&](int64_t count, int64_t stride) { return ceil_div(count, int64_t{1} << tile_rows_) * stride; };
-        const int64_t fold_offset = plane_values(y.fold > 1 ? group_points : gpu_out_rows, stride1) + 1024;
+        const bool slc_ring = y.overlap() && y.fold == 1 && !p_.reverse_out && p_.s2.elements * 4 <= p_.s1.elements &&
+                              gpu_y_blocks >= 2 && gpu_in_rows > points_y &&
+                              static_cast<uint64_t>(plane_values(gpu_in_rows, stride1)) * 8 >= (uint64_t{48} << 20);
+        const int64_t fold_offset = plane_values(y.fold > 1 ? group_points : (slc_ring ? y.step : gpu_out_rows), stride1) + 1024;
         product_ = spectrum(y.fold * fold_offset);
-        spectrum1_ = spectrum(plane_values(gpu_in_rows, stride1));
+        spectrum1_ = spectrum(plane_values(slc_ring ? points_y : gpu_in_rows, stride1));
         spectrum2_ = spectrum(plane_values(rows.n2, stride2));
         if (stored) kernel_ = spectrum(points_x * points_y);
         allocate_result();
@@ -1206,7 +1430,7 @@ private:
             if (blocks <= blocks_done) return;
             encode_columns(batch, blocks_done, blocks);
             blocks_done = blocks;
-            const int64_t kept = blocks == gpu_y_blocks ? gpu_out_rows : blocks * y.step / lanes_x * lanes_x;
+            const int64_t kept = blocks == gpu_y_blocks ? gpu_out_rows : std::min(gpu_out_rows, blocks * y.step / lanes_x * lanes_x);
             encode_inverse(batch, out_done, kept);
             out_done = std::max(out_done, kept);
         };
@@ -1220,33 +1444,117 @@ private:
                 gpu_s1.dims[1] = static_cast<uint64_t>(cols.n1);
                 gpu_s1.elements = gpu_s1.dims[0] * gpu_s1.dims[1];
             }
-            load(first_, gpu_in1, gpu_s1, report1_, gpu_in_rows, 2u, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+            const uint32_t oa_bands = (y.overlap() && gpu_y_blocks >= 3) ? 3u : 2u;
+            const uint64_t single_in_bytes = p_.complex ? 8u : 4u;
+            const uint64_t min_b0 = slc_ring ? static_cast<uint64_t>(std::clamp<int64_t>(first_y + points_y, 0, gpu_in_rows)) : 0u;
+            load(first_, gpu_in1, gpu_s1, report1_, gpu_in_rows, oa_bands, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
                 if (batches_.size() == 1) encode_second(batch, bind(second_), 0, rows.n2);
-                advance(batch, source, loaded, true);
-                if (loaded == gpu_in_rows) append_signal(batch);
-            });
-            if (hetero) {
-                Problem cpu_sub = p_;
-                sm_array cpu_in1 = *p_.in1;
-                cpu_in1.data = static_cast<const uint8_t*>(p_.in1->data) +
-                               static_cast<uint64_t>(cpu_in_row_begin * cols.n1) * array::dtype_size(p_.in1->dtype);
-                cpu_sub.in1 = &cpu_in1;
-                cpu_sub.s1.ndim = 2;
-                cpu_sub.s1.dims[0] = static_cast<uint64_t>(rows.n1 - cpu_in_row_begin);
-                cpu_sub.s1.dims[1] = static_cast<uint64_t>(cols.n1);
-                cpu_sub.s1.elements = cpu_sub.s1.dims[0] * cpu_sub.s1.dims[1];
-                cpu_sub.rows.n1 = rows.n1 - cpu_in_row_begin;
-                cpu_sub.rows.crop = rows.crop + gpu_out_rows - cpu_in_row_begin;
-                cpu_sub.rows.out = rows.out - gpu_out_rows;
-                void* const cpu_dst =
-                    mutable_data(result_.get()) + static_cast<uint64_t>(gpu_out_rows * cols.out) * sample_bytes();
-                array::ConvertReport cpu_rep1{}, cpu_rep2{};
-                if (!run_cpu_slice(context_, cpu_sub, cpu_dst, /*stream_out=*/true, cpu_rep1, cpu_rep2)) {
-                    report1_.has_nonfinite = true;
+                if (slc_ring) {
+                    const int64_t first_x = x.overlap() ? cols.crop - (cols.n2 - 1) : 0;
+                    const int64_t lead_x = x.overlap() ? cols.n2 - 1 : 0;
+                    while (blocks_done < gpu_y_blocks) {
+                        const int64_t blk = blocks_done;
+                        const int64_t need_start = first_y + blk * y.step;
+                        const int64_t need_end = need_start + points_y;
+                        const int64_t in_lo = std::clamp<int64_t>(need_start, 0, gpu_in_rows);
+                        const int64_t in_hi = std::clamp<int64_t>(need_end, in_lo, gpu_in_rows);
+                        if (loaded < in_hi) break;
+                        const int64_t in_cnt = in_hi - in_lo;
+                        const int64_t out0 = blk * y.step;
+                        const int64_t take_out = std::min(y.step, gpu_out_rows - out0);
+                        // 1. Forward rows of this block into reusable SLC-resident spectrum1_ (<=32 MiB)
+                        gpu::Binding src_blk = source;
+                        src_blk.offset += static_cast<uint64_t>(in_lo * cols.n1) * single_in_bytes;
+                        rows_forward(batch, src_blk, bind(spectrum1_), in_cnt, cols.n1, 0, in_cnt,
+                                     x.blocks, first_x, x.step, stride1, false);
+                        // 2. Column convolution -> reusable SLC-resident product_ (<=31 MiB)
+                        SMFusedColsParams cp = columns;
+                        cp.first = static_cast<int32_t>(need_start - in_lo);
+                        cp.rows1 = static_cast<int32_t>(in_cnt);
+                        cp.out_rows = static_cast<int32_t>(take_out);
+                        cp.first_block = 0;
+                        Variant cv = column_variant;
+                        cv.kernel = stored ? SM_FCONV_KERNEL_STORED : SM_FCONV_KERNEL_TRANSFORM;
+                        cv.fold = 1;
+                        cv.pieces = false;
+                        cv.inside = false;
+                        dispatch(batch, "sm_fconv_cols", cv, cp,
+                                 {bind(spectrum1_), stored ? bind(kernel_) : bind(spectrum2_), bind(product_), bind(twiddles_)},
+                                 width >> y.log_w, 1);
+                        // 3. Inverse rows from SLC-resident product_ directly into result_[out0..out0+take_out)
+                        SMFusedRowsParams rp{};
+                        fill_edge(rp.edge, shift(), 1.0 / static_cast<double>(points_x * points_y));
+                        rp.first = static_cast<int32_t>(x.overlap() ? -lead_x : -cols.crop);
+                        rp.step = static_cast<int32_t>(x.step);
+                        rp.lead = static_cast<int32_t>(lead_x);
+                        rp.rows = static_cast<int32_t>(take_out);
+                        rp.cols = static_cast<int32_t>(cols.out);
+                        rp.first_row = 0;
+                        rp.first_group = 0;
+                        rp.tile_stride = static_cast<uint32_t>(stride1);
+                        rp.fold_offset = static_cast<uint32_t>(fold_offset);
+                        rp.reverse = 0;
+                        Variant rv{.log_w = x.log_w, .wide = p_.wide};
+                        rv.tile_rows = tile_rows_;
+                        rv.tile_cols = tile_cols_;
+                        rv.fold = 1;
+                        rv.inside = !x.overlap() && cols.crop == 0 && !p_.complex && cols.out >= x.length();
+                        gpu::Binding dst_blk = bind(result_);
+                        dst_blk.offset += static_cast<uint64_t>(out0 * cols.out) * sample_bytes();
+                        if (x.fold > 1) {
+                            for (int q = 0; q < 16; ++q) {
+                                const double angle = -2.0 * std::numbers::pi * (256.0 * q + shift()) / static_cast<double>(2 * group_points);
+                                rp.edge_odd[2 * q] = static_cast<float>(std::cos(angle));
+                                rp.edge_odd[2 * q + 1] = static_cast<float>(std::sin(angle));
+                            }
+                            dispatch(batch, "sm_fconv_long_rows_inverse", rv, rp,
+                                     {bind(product_), dst_blk, bind(twiddles_)}, take_out);
+                        } else {
+                            dispatch(batch, "sm_fconv_rows_inverse", rv, rp,
+                                     {bind(product_), dst_blk, bind(twiddles_)}, x.blocks, ceil_div(take_out, lanes_x));
+                        }
+                        ++blocks_done;
+                    }
                 } else {
+                    advance(batch, source, loaded, true);
+                }
+                if (loaded == gpu_in_rows) append_signal(batch);
+            }, /*even_bands=*/y.overlap(), min_b0);
+            if (hetero) {
+                // Chunk CPU work into <=2-block strips so intermediate CPU spectra stay L2-resident!
+                const int64_t strip_rows = std::max<int64_t>(2 * y.step, 512);
+                int64_t out_pos = gpu_out_rows;
+                bool ok = true;
+                while (out_pos < rows.out) {
+                    const int64_t take_out = (cpu_y_blks <= 2) ? (rows.out - out_pos)
+                                                               : std::min(strip_rows, rows.out - out_pos);
+                    const int64_t in_begin = std::max<int64_t>(0, rows.crop + out_pos - (rows.n2 - 1));
+                    const int64_t in_end = std::min<int64_t>(rows.n1, rows.crop + out_pos + take_out);
+                    Problem cpu_sub = p_;
+                    sm_array cpu_in1 = *p_.in1;
+                    cpu_in1.data = static_cast<const uint8_t*>(p_.in1->data) +
+                                   static_cast<uint64_t>(in_begin * cols.n1) * array::dtype_size(p_.in1->dtype);
+                    cpu_sub.in1 = &cpu_in1;
+                    cpu_sub.s1.ndim = 2;
+                    cpu_sub.s1.dims[0] = static_cast<uint64_t>(in_end - in_begin);
+                    cpu_sub.s1.dims[1] = static_cast<uint64_t>(cols.n1);
+                    cpu_sub.s1.elements = cpu_sub.s1.dims[0] * cpu_sub.s1.dims[1];
+                    cpu_sub.rows.n1 = in_end - in_begin;
+                    cpu_sub.rows.crop = rows.crop + out_pos - in_begin;
+                    cpu_sub.rows.out = take_out;
+                    void* const cpu_dst =
+                        mutable_data(result_.get()) + static_cast<uint64_t>(out_pos * cols.out) * sample_bytes();
+                    array::ConvertReport cpu_rep1{}, cpu_rep2{};
+                    if (!run_cpu_slice(context_, cpu_sub, cpu_dst, /*stream_out=*/true, cpu_rep1, cpu_rep2)) {
+                        ok = false;
+                        break;
+                    }
                     add(report1_, cpu_rep1);
                     add(report2_, cpu_rep2);
+                    out_pos += take_out;
                 }
+                if (!ok) report1_.has_nonfinite = true;
+                (void)cpu_in_row_begin;
             }
             return;
         }
@@ -1259,14 +1567,13 @@ private:
             batch.commit();
             return;
         }
-        load(first_, *p_.in1, p_.s1, report1_, rows.n1, 2, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
-            advance(batch, source, loaded, false);
-        });
-        int64_t second_done = 0;
 #if defined(__aarch64__) && defined(__ARM_NEON)
-        // Heterogeneous CPU+GPU rows_inverse for large fold==2 planes (e.g. fftconvolve 4096^2 x 4096^2):
-        // After sm_fconv_cols completes, GPU computes the first ~72% of row pairs while
-        // all 16 P-cores compute the remaining ~28% of row pairs directly from product_ -> result_.
+        // Heterogeneous CPU+GPU pipeline for large fold==2 planes (e.g. fftconvolve 4096^2 x 4096^2):
+        // 1. Load in2 first -> GPU rows_forward(in2) -> GPU sm_fconv_cols_spectrum(fold=2, 0..gpu_cols),
+        //    overlapping in2's column FFT with CPU loading in1!
+        // 2. Load in1 -> GPU rows_forward(in1), then GPU sm_fconv_cols(STORED, 2x occupancy) on 0..gpu_cols
+        //    concurrently with L1-resident 4096-pt cpu_cols_fold2 on gpu_cols..width!
+        // 3. GPU sm_fconv_rows_inverse on 0..gpu_pairs concurrently with cpu_rows_inverse_fold2 on gpu_pairs..4096!
         const bool hetero_inv = allow_hetero_ && y.fold == 2 && x.log_w == 0 && x.fold == 1 && x.blocks == 1 &&
                                 y.log_w == 0 && !p_.complex && !p_.reverse_out && rows.crop == 0 && cols.crop == 0 &&
                                 rows.out > group_points && rows.out <= 2 * group_points &&
@@ -1275,10 +1582,19 @@ private:
         const bool hetero_inv = false;
 #endif
         if (hetero_inv) {
-            constexpr int64_t gpu_pairs = 2688; // ~66% GPU / 34% CPU (multiple of 32)
-            constexpr int64_t gpu_cols = 3456;  // ~84% GPU / 16% CPU (multiple of 4)
+            const int64_t gpu_pairs = p_.wide ? 2688 : 2880; // multiple of 32
+            constexpr int64_t gpu_cols = 3648;               // ~89.1% GPU / 10.9% CPU (multiple of 4)
             const bool hetero_cols = !stored && rows.n1 <= group_points && rows.n2 <= group_points &&
                                      gpu_cols < width;
+            bool stored_fold2 = false;
+            if (hetero_cols) {
+                try {
+                    kernel_ = spectrum(2 * gpu_cols * group_points);
+                    stored_fold2 = true;
+                } catch (const Error& err) {
+                    if (err.status != SM_EOOM) throw;
+                }
+            }
             const float* const s1_host = reinterpret_cast<const float*>(mutable_data(spectrum1_.get()));
             const float* const s2_host = reinterpret_cast<const float*>(mutable_data(spectrum2_.get()));
             float* const prod_host = reinterpret_cast<float*>(mutable_data(product_.get()));
@@ -1316,43 +1632,116 @@ private:
                 inv_batch.commit();
             };
 
-            load(second_, *p_.in2, p_.s2, report2_, rows.n2, p_.reverse2 ? 1 : 3,
-                 [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
-                const int64_t ready = loaded == rows.n2 ? loaded : loaded / lanes_x * lanes_x;
-                encode_second(batch, source, second_done, ready);
-                second_done = ready;
-                if (loaded == rows.n2) {
-                    const int64_t first_x = x.overlap() ? cols.crop - (cols.n2 - 1) : 0;
-                    rows_forward(batch, bind(first_), bind(spectrum1_), gpu_in_rows, cols.n1, rows_done, gpu_in_rows,
-                                 x.blocks, first_x, x.step, stride1, false);
-                    rows_done = gpu_in_rows;
-                    if (hetero_cols) {
+            int64_t second_done = 0;
+            if (stored_fold2) {
+                // Phase 1: Load in2 -> rows_forward(in2) -> cols_spectrum(in2, 0..gpu_cols),
+                // overlapping in2's column FFT with CPU loading & transforming in1!
+                load(second_, *p_.in2, p_.s2, report2_, rows.n2, p_.reverse2 ? 1 : 3,
+                     [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+                    const int64_t ready = loaded == rows.n2 ? loaded : loaded / lanes_x * lanes_x;
+                    encode_second(batch, source, second_done, ready);
+                    second_done = ready;
+                    if (loaded == rows.n2) {
+                        SMFusedColsParams sp = columns;
+                        sp.first_block = 0;
+                        Variant sv = column_variant;
+                        sv.fold = 2;
+                        sv.pieces = false;
+                        sv.inside = (rows.n2 >= group_points);
+                        dispatch(batch, "sm_fconv_cols_spectrum", sv, sp,
+                                 {bind(spectrum2_), bind(kernel_), bind(twiddles_)}, 2, gpu_cols);
+                    }
+                });
+                // Phase 2: Split in1 forward rows across GPU [0, gpu_r1) and CPU [gpu_r1, rows.n1)!
+                // CPU transforms its tail rows directly from in1 -> spectrum1_ (zero first_ copy!)
+                // while GPU finishes cols_spectrum(in2) + rows_forward(in1, 0..gpu_r1)!
+                const bool hetero_rows1 = cols.n1 <= group_points && rows.n1 >= 2048;
+                const int64_t gpu_r1 = hetero_rows1 ? ((rows.n1 * 56 / 100) & ~int64_t{31}) : rows.n1;
+                sm_array gpu_in1 = *p_.in1;
+                array::Shape gpu_s1 = p_.s1;
+                if (gpu_r1 < rows.n1) {
+                    gpu_s1.ndim = 2;
+                    gpu_s1.dims[0] = static_cast<uint64_t>(gpu_r1);
+                    gpu_s1.dims[1] = static_cast<uint64_t>(cols.n1);
+                    gpu_s1.elements = gpu_s1.dims[0] * gpu_s1.dims[1];
+                }
+                load(first_, gpu_in1, gpu_s1, report1_, gpu_r1, 2,
+                     [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+                    const int64_t ready = loaded == gpu_r1 ? loaded : loaded / lanes_x * lanes_x;
+                    rows_forward(batch, source, bind(spectrum1_), gpu_r1, cols.n1, rows_done, ready,
+                                 x.blocks, 0, x.step, stride1, false);
+                    rows_done = std::max(rows_done, ready);
+                    if (loaded == gpu_r1) {
                         if (use_flag_) append_signal_slot(batch, 0);
                         rows_batch = &batch;
                         batch.commit();
-                        gpu::Batch& cb = new_batch();
-                        SMFusedColsParams params = columns;
-                        params.first_block = 0;
-                        Variant variant = column_variant;
-                        variant.kernel = SM_FCONV_KERNEL_TRANSFORM;
-                        variant.fold = 2;
-                        variant.pieces = false;
-                        variant.inside = (gpu_in_rows >= group_points && rows.n2 >= group_points);
-                        dispatch(cb, "sm_fconv_cols", variant, params,
-                                 {bind(spectrum1_), bind(spectrum2_), bind(product_), bind(twiddles_)},
-                                 2, gpu_cols);
-                        if (use_flag_) append_signal_slot(cb, 1);
-                        cols_batch = &cb;
-                        cb.commit();
-                    } else {
-                        encode_columns(batch, 0, gpu_y_blocks);
-                        if (use_flag_) append_signal_slot(batch, 1);
-                        cols_batch = &batch;
-                        batch.commit();
-                        enqueue_inv();
                     }
+                });
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                if (gpu_r1 < rows.n1) {
+                    cpu_rows_forward_4096(p_.in1->data, array::is_double(p_.in1->dtype), gpu_r1, rows.n1, cols.n1,
+                                          stride1, reinterpret_cast<float*>(mutable_data(spectrum1_.get())), report1_);
+                    __builtin_arm_dmb(0xF);
                 }
-            });
+#endif
+                if (values_fit()) {
+                    gpu::Batch& cb = new_batch();
+                    SMFusedColsParams sp = columns;
+                    sp.first_block = 0;
+                    Variant cv = column_variant;
+                    cv.kernel = SM_FCONV_KERNEL_STORED;
+                    cv.fold = 2;
+                    cv.pieces = false;
+                    cv.inside = (gpu_in_rows >= group_points);
+                    dispatch(cb, "sm_fconv_cols", cv, sp,
+                             {bind(spectrum1_), bind(kernel_), bind(product_), bind(twiddles_)},
+                             2, gpu_cols);
+                    if (use_flag_) append_signal_slot(cb, 1);
+                    cols_batch = &cb;
+                    cb.commit();
+                }
+            } else {
+                load(first_, *p_.in1, p_.s1, report1_, rows.n1, 2, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+                    advance(batch, source, loaded, false);
+                });
+                load(second_, *p_.in2, p_.s2, report2_, rows.n2, p_.reverse2 ? 1 : 3,
+                     [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+                    const int64_t ready = loaded == rows.n2 ? loaded : loaded / lanes_x * lanes_x;
+                    encode_second(batch, source, second_done, ready);
+                    second_done = ready;
+                    if (loaded == rows.n2) {
+                        const int64_t first_x = x.overlap() ? cols.crop - (cols.n2 - 1) : 0;
+                        rows_forward(batch, bind(first_), bind(spectrum1_), gpu_in_rows, cols.n1, rows_done, gpu_in_rows,
+                                     x.blocks, first_x, x.step, stride1, false);
+                        rows_done = gpu_in_rows;
+                        if (hetero_cols) {
+                            if (use_flag_) append_signal_slot(batch, 0);
+                            rows_batch = &batch;
+                            batch.commit();
+                            gpu::Batch& cb = new_batch();
+                            SMFusedColsParams params = columns;
+                            params.first_block = 0;
+                            Variant variant = column_variant;
+                            variant.kernel = SM_FCONV_KERNEL_TRANSFORM;
+                            variant.fold = 2;
+                            variant.pieces = false;
+                            variant.inside = (gpu_in_rows >= group_points && rows.n2 >= group_points);
+                            dispatch(cb, "sm_fconv_cols", variant, params,
+                                     {bind(spectrum1_), bind(spectrum2_), bind(product_), bind(twiddles_)},
+                                     2, gpu_cols);
+                            if (use_flag_) append_signal_slot(cb, 1);
+                            cols_batch = &cb;
+                            cb.commit();
+                        } else {
+                            encode_columns(batch, 0, gpu_y_blocks);
+                            if (use_flag_) append_signal_slot(batch, 1);
+                            cols_batch = &batch;
+                            batch.commit();
+                            enqueue_inv();
+                        }
+                    }
+                });
+            }
             if (values_fit()) {
                 if (hetero_cols && rows_batch) {
                     if (use_flag_) {
@@ -1388,6 +1777,10 @@ private:
             }
             return;
         }
+        load(first_, *p_.in1, p_.s1, report1_, rows.n1, 2, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
+            advance(batch, source, loaded, false);
+        });
+        int64_t second_done = 0;
         load(second_, *p_.in2, p_.s2, report2_, rows.n2, p_.reverse2 ? 1 : 2, [&](gpu::Batch& batch, const gpu::Binding& source, int64_t loaded) {
             const int64_t ready = loaded == rows.n2 ? loaded : loaded / lanes_x * lanes_x;
             encode_second(batch, source, second_done, ready);

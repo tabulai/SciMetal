@@ -918,8 +918,8 @@ private:
         const Region spectrum1 = region(cut_x.blocks * block1), spectrum2 = region(block2);
         const Region product = region(cut_x.blocks * block_out);
         const Region local = region((std::max(row_batch / L * nx, 2 * ny) + 64) * P, threads_);
-        // Only bypass L2 cache with non-temporal stores when spectra exceed L2 (~32+ MiB).
-        const bool stream_spectra = static_cast<uint64_t>(cut_x.blocks * (block1 + block_out)) * sizeof(T) >= (uint64_t{36} << 20);
+        // Only bypass caches with non-temporal stores when spectra exceed M1 Ultra SLC (~96 MiB).
+        const bool stream_spectra = static_cast<uint64_t>(cut_x.blocks * (block1 + block_out)) * sizeof(T) >= (uint64_t{96} << 20);
         const Vec<T> scale = scale_of(nx * ny);
         run_phases<3>(threads_, {rtiles1 + rtiles2, groups, rtiles_out},
                       [&](int phase, int64_t item, unsigned lane) noexcept {
