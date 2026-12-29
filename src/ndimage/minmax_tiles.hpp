@@ -62,6 +62,11 @@ BufferPtr run_minmax_tiles(sm_context*, const TileProgram&, const sm_array& inpu
                            const std::function<std::string(const array::ConvertReport&)>& refuse,
                            bool allow_cpu_fallback, bool nans_to_cpu, std::string& reason);
 
+// Bit-exact IEEE-754 strict float32/float64 execution of a TileProgram on the Metal GPU
+// (preserves subnormals, exact +-0.0 window order, and exact rounded combine ops).
+// Returns null if NaNs or non-representable cval are present so the caller runs exact CPU.
+BufferPtr run_minmax_tiles_strict(sm_context*, const TileProgram&, const sm_array& input);
+
 // Runs a 2-D float32/float64 TileProgram on output rows [y_begin, y_end) on the
 // CPU performance cores in exact float32 arithmetic (bit-identical to the GPU
 // tiled kernels), populating `report` for the rows read. Used for heterogeneous

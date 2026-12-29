@@ -131,6 +131,45 @@ bool gpu_network_ready(const RankPlan& plan, std::chrono::microseconds patience)
     return network_ready(plan, plan.rank, patience);
 }
 
+BufferPtr run_gpu_dense_minmax_strict(sm_context* context, const DenseMinMaxPlan& plan, const sm_array& input) {
+    if (plan.in_dtype != plan.out_dtype || (plan.in_dtype != SM_FLOAT64 && plan.in_dtype != SM_FLOAT32)) return {};
+    if (plan.taps.has_structure || plan.shape.ndim < 2 || plan.shape.ndim > 3) return {};
+    if (plan.shape.elements < (uint64_t{1} << 18) || storage_kind(context) != SM_BUFFER_METAL) return {};
+    const size_t k = plan.taps.taps.size();
+    const size_t min_taps = plan.in_dtype == SM_FLOAT64 ? 17u : 13u;
+    if (k < min_taps) return {};
+    if (plan.mode == SM_NDIMAGE_CONSTANT && std::isnan(plan.cval)) return {};
+    GpuOperationScope operation(context, true);
+    const uint32_t rank = plan.is_max ? static_cast<uint32_t>(k) - 1u : 0u;
+    const NetworkFilter filter{plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, rank, plan.mode,
+                               static_cast<float>(plan.cval), /*loose=*/false, /*specials=*/false,
+                               /*exact_strict=*/true, /*cval_f64=*/plan.cval};
+    if (BufferPtr output = run_gpu_network(context, filter, input)) {
+        operation.complete();
+        return output;
+    }
+    return {};
+}
+
+BufferPtr run_gpu_rank_strict(sm_context* context, const RankPlan& plan, const sm_array& input) {
+    if (plan.in_dtype != plan.out_dtype || (plan.in_dtype != SM_FLOAT64 && plan.in_dtype != SM_FLOAT32)) return {};
+    if (plan.taps.has_structure || plan.shape.ndim < 2 || plan.shape.ndim > 3) return {};
+    if (plan.shape.elements < (uint64_t{1} << 18) || storage_kind(context) != SM_BUFFER_METAL) return {};
+    const size_t k = plan.taps.taps.size();
+    const size_t min_taps = plan.in_dtype == SM_FLOAT64 ? 9u : 13u;
+    if (k < min_taps) return {};
+    if (plan.mode == SM_NDIMAGE_CONSTANT && std::isnan(plan.cval)) return {};
+    GpuOperationScope operation(context, true);
+    const NetworkFilter filter{plan.shape, plan.taps, plan.in_dtype, plan.out_dtype, plan.rank, plan.mode,
+                               static_cast<float>(plan.cval), /*loose=*/false, /*specials=*/false,
+                               /*exact_strict=*/true, /*cval_f64=*/plan.cval};
+    if (BufferPtr output = run_gpu_network(context, filter, input)) {
+        operation.complete();
+        return output;
+    }
+    return {};
+}
+
 BufferPtr run_gpu_dense_minmax(sm_context* context, const DenseMinMaxPlan& plan, const sm_array& input,
                                const GpuMorphOptions& options, std::string& overflow_reason) {
     const bool allow_cpu_fallback = options.allow_cpu_fallback;

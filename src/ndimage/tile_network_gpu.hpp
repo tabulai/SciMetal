@@ -16,6 +16,8 @@ struct NetworkFilter {
     float cval; // the boundary constant as an input value
     bool loose = false; // a zero may be of either sign where a window holds both
     bool specials = false; // infinities and NaNs are welcome, and NaNs rank above every number
+    bool exact_strict = false; // bit-exact strict GPU (Float64 ulong keys / Float32 int keys; NaNs fall back)
+    double cval_f64 = 0.0; // exact float64 boundary constant for exact_strict Float64
 };
 
 // Runs the filter if its network is compiled; null otherwise, and for inputs

@@ -113,6 +113,9 @@ BufferPtr run_gpu_dense_minmax(sm_context*, const DenseMinMaxPlan&, const sm_arr
                                const GpuMorphOptions&, std::string& overflow_reason);
 BufferPtr run_gpu_rank(sm_context*, const RankPlan&, const sm_array& input,
                        const GpuMorphOptions&, std::string& overflow_reason);
+// Bit-exact strict Metal GPU selection networks (Float64 ulong keys / Float32 int keys).
+BufferPtr run_gpu_dense_minmax_strict(sm_context*, const DenseMinMaxPlan&, const sm_array& input);
+BufferPtr run_gpu_rank_strict(sm_context*, const RankPlan&, const sm_array& input);
 // Whether they have a kernel compiled for the footprint and rank; `patience`: see tile_network_gpu.hpp.
 bool gpu_network_ready(const DenseMinMaxPlan&, std::chrono::microseconds patience);
 bool gpu_network_ready(const RankPlan&, std::chrono::microseconds patience);

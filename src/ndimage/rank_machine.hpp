@@ -226,8 +226,8 @@ template<class T, size_t RegBytes = register_bytes> struct Steps {
     template<int A, int B, int First, int Count, class InA, class InB>
     static SM_SIMD_INLINE void merge_loop(const InA in_a, const InB in_b, T* const out, size_t n) noexcept {
         size_t t = 0;
-        if constexpr (A + B > 20) {
-            // Split evens-then-odds partial merge (zero vector & GP register spills!).
+        if constexpr (A + B >= 16 && Count < A + B) {
+            // Split evens-then-odds partial merge (zero vector & GP register spills, pruned comparators!).
             for (; t < n; t += W) partial_merge_one<A, B, First, Count>(in_a, in_b, out, t);
             return;
         }

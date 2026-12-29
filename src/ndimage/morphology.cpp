@@ -4,6 +4,9 @@
 #include "order_simd.hpp"
 #include "order_times.hpp"
 #include "morphology_kernels.h"
+#if defined(SM_ENABLE_METAL)
+#include "minmax_tiles.hpp"
+#endif
 #include "core/router.hpp"
 #include "sm/detail/parallel.hpp"
 
@@ -149,6 +152,41 @@ bool taps_fit_gpu(const array::Shape& shape, const MorphTapTable& taps) noexcept
     }
     return true;
 }
+
+#if defined(SM_ENABLE_METAL)
+constexpr uint64_t strict_rect_gpu_min_elements = uint64_t{8} << 20;
+
+std::vector<Pass> build_rect_passes(const array::Shape& shape, const sm_ndimage_minmax_options& opt) {
+    if (opt.struct_size != sizeof(sm_ndimage_minmax_options) || opt.abi_version != SM_NDIMAGE_ABI_VERSION)
+        throw Error(SM_EINVAL, "minmax filter options size or ABI version mismatch");
+    if (opt.reserved0 || opt.reserved[0] || opt.reserved[1])
+        throw Error(SM_EINVAL, "minmax filter options reserved fields must be zero");
+    if (opt.mode > SM_NDIMAGE_CONSTANT) throw Error(SM_EINVAL, "unknown boundary mode");
+    std::vector<Pass> passes;
+    passes.reserve(shape.ndim);
+    for (uint32_t d = 0; d < shape.ndim; ++d) {
+        if (opt.fshape[d] < 1 || opt.fshape[d] > SM_NDIMAGE_MAX_WINDOW)
+            throw Error(SM_EINVAL, "footprint extent must be 1 to 2^30");
+        const int64_t sz = static_cast<int64_t>(opt.fshape[d]);
+        if (opt.origins[d] < -(sz / 2) || opt.origins[d] > (sz - 1) / 2)
+            throw Error(SM_EINVAL, "filter origin must satisfy -(size / 2) <= origin <= (size - 1) / 2");
+        if (sz <= 1) continue;
+        Pass pass;
+        pass.kind = opt.is_max ? SM_NDIMAGE_MAXIMUM : SM_NDIMAGE_MINIMUM;
+        pass.mode = opt.mode;
+        pass.cval = opt.cval;
+        pass.size = opt.fshape[d];
+        pass.length = shape.dims[d];
+        pass.outer = pass.inner = 1;
+        for (uint32_t a = 0; a < d; ++a) pass.outer *= shape.dims[a];
+        for (uint32_t a = d + 1; a < shape.ndim; ++a) pass.inner *= shape.dims[a];
+        pass.before = static_cast<uint64_t>(sz / 2 + opt.origins[d]);
+        pass.after = static_cast<uint64_t>(sz - sz / 2 - 1 - opt.origins[d]);
+        passes.push_back(pass);
+    }
+    return passes;
+}
+#endif
 
 // Validates an array and the options of a dense min/max filter over it.
 DenseMinMaxPlan make_dense_minmax_plan(const sm_array* input, const sm_ndimage_minmax_options* minmax_options) {
@@ -381,6 +419,33 @@ sm_status sm_ndimage_minmax_filter(sm_context* context, const sm_array* input,
         if (!out) throw Error(SM_EINVAL, "null output");
         array::check_route_info(info);
         array::check_options(options);
+#if defined(SM_ENABLE_METAL)
+        if (minmax_options && !minmax_options->footprint && !minmax_options->structure &&
+            options->precision == SM_PRECISION_STRICT && options->execution == SM_EXECUTION_AUTO &&
+            input && (input->dtype == SM_FLOAT64 || input->dtype == SM_FLOAT32) &&
+            (minmax_options->out_dtype == 0 || minmax_options->out_dtype == input->dtype)) {
+            const array::Shape shape = array::checked_shape(input);
+            if (shape.elements >= ndimage::strict_rect_gpu_min_elements && shape.ndim >= 1 && shape.ndim <= 3 &&
+                reinterpret_cast<uintptr_t>(input->data) % array::dtype_size(input->dtype) == 0) {
+                ndimage::Plan rect_plan;
+                rect_plan.shape = shape;
+                rect_plan.dtype = input->dtype;
+                rect_plan.out_dtype = input->dtype;
+                rect_plan.passes = ndimage::build_rect_passes(shape, *minmax_options);
+                if (const auto tiles = ndimage::plan_minmax_tiles(rect_plan)) {
+                    if (sm::detail::BufferPtr res = ndimage::run_minmax_tiles_strict(context, *tiles, *input)) {
+                        array::publish(out, std::move(res), input->dtype, shape);
+                        array::report(info, SM_EXECUTION_GPU, input->dtype, "");
+                        return;
+                    }
+                }
+                sm::detail::BufferPtr cpu_res = ndimage::run_cpu(context, rect_plan, input->data, /*like_gpu=*/false);
+                array::publish(out, std::move(cpu_res), input->dtype, shape);
+                array::report(info, SM_EXECUTION_CPU, SM_FLOAT64, "");
+                return;
+            }
+        }
+#endif
         const ndimage::DenseMinMaxPlan plan = ndimage::make_dense_minmax_plan(input, minmax_options);
         const array::Shape& shape = plan.shape;
         const uint32_t out_dtype = plan.out_dtype;
@@ -404,8 +469,21 @@ sm_status sm_ndimage_minmax_filter(sm_context* context, const sm_array* input,
         sm::detail::BufferPtr result;
         uint32_t engine = SM_EXECUTION_CPU, compute_dtype = input->dtype;
         std::string reason;
-        if (!shape.elements) result = array::allocate(context, 0);
-        else result = ndimage::run_dense_minmax(context, plan, *input, decision, options->execution == SM_EXECUTION_AUTO, loose, engine, compute_dtype, reason);
+        if (!shape.elements) {
+            result = array::allocate(context, 0);
+        } else {
+#if defined(SM_ENABLE_METAL)
+            if (options->precision == SM_PRECISION_STRICT && options->execution == SM_EXECUTION_AUTO) {
+                result = ndimage::run_gpu_dense_minmax_strict(context, plan, *input);
+                if (result) {
+                    engine = SM_EXECUTION_GPU;
+                    compute_dtype = input->dtype;
+                }
+            }
+#endif
+            if (!result)
+                result = ndimage::run_dense_minmax(context, plan, *input, decision, options->execution == SM_EXECUTION_AUTO, loose, engine, compute_dtype, reason);
+        }
         array::publish(out, std::move(result), out_dtype, shape);
         array::report(info, engine, compute_dtype, reason.c_str());
     });
@@ -422,6 +500,67 @@ sm_status sm_ndimage_dense_composite_filter(sm_context* context, const sm_array*
         if (!out) throw Error(SM_EINVAL, "null output");
         array::check_route_info(info);
         array::check_options(options);
+#if defined(SM_ENABLE_METAL)
+        if (first_options && second_options &&
+            !first_options->footprint && !first_options->structure &&
+            !second_options->footprint && !second_options->structure &&
+            options->precision == SM_PRECISION_STRICT && options->execution == SM_EXECUTION_AUTO &&
+            input && (input->dtype == SM_FLOAT64 || input->dtype == SM_FLOAT32) &&
+            (first_options->out_dtype == 0 || first_options->out_dtype == input->dtype) &&
+            (second_options->out_dtype == 0 || second_options->out_dtype == input->dtype)) {
+            if (op_code < SM_NDIMAGE_DENSE_CHAIN || op_code > SM_NDIMAGE_DENSE_BLACK_TOPHAT)
+                throw Error(SM_EINVAL, "unknown dense composite operation");
+            const array::Shape shape = array::checked_shape(input);
+            if (shape.elements >= ndimage::strict_rect_gpu_min_elements && shape.ndim >= 1 && shape.ndim <= 3 &&
+                reinterpret_cast<uintptr_t>(input->data) % array::dtype_size(input->dtype) == 0) {
+                std::vector<ndimage::Pass> p1 = ndimage::build_rect_passes(shape, *first_options);
+                std::vector<ndimage::Pass> p2 = ndimage::build_rect_passes(shape, *second_options);
+                std::optional<ndimage::TileProgram> tiles;
+                const auto op = static_cast<ndimage::DenseComposite>(op_code);
+                ndimage::Plan rect_plan;
+                ndimage::CompositePlan cplan;
+                if (op == ndimage::DenseComposite::chain) {
+                    rect_plan.shape = shape;
+                    rect_plan.dtype = input->dtype;
+                    rect_plan.out_dtype = input->dtype;
+                    rect_plan.passes = std::move(p1);
+                    rect_plan.passes.insert(rect_plan.passes.end(), p2.begin(), p2.end());
+                    tiles = ndimage::plan_minmax_tiles(rect_plan);
+                } else {
+                    cplan.shape = shape;
+                    cplan.in_dtype = input->dtype;
+                    cplan.out_dtype = input->dtype;
+                    if (op == ndimage::DenseComposite::gradient) {
+                        cplan.combine_op = SM_NDIMAGE_COMBINE_SUB;
+                        cplan.chains = {std::move(p1), std::move(p2)};
+                    } else if (op == ndimage::DenseComposite::laplace) {
+                        cplan.combine_op = SM_NDIMAGE_COMBINE_MORPH_LAPLACE;
+                        cplan.chains = {std::move(p1), std::move(p2)};
+                    } else {
+                        cplan.combine_op = SM_NDIMAGE_COMBINE_SUB;
+                        std::vector<ndimage::Pass> ch = std::move(p1);
+                        ch.insert(ch.end(), p2.begin(), p2.end());
+                        if (op == ndimage::DenseComposite::white_tophat) cplan.chains = {{}, std::move(ch)};
+                        else cplan.chains = {std::move(ch), {}};
+                    }
+                    tiles = ndimage::plan_minmax_tiles(cplan);
+                }
+                if (tiles) {
+                    if (sm::detail::BufferPtr res = ndimage::run_minmax_tiles_strict(context, *tiles, *input)) {
+                        array::publish(out, std::move(res), input->dtype, shape);
+                        array::report(info, SM_EXECUTION_GPU, input->dtype, "");
+                        return;
+                    }
+                }
+                sm::detail::BufferPtr cpu_res = op == ndimage::DenseComposite::chain
+                    ? ndimage::run_cpu(context, rect_plan, input->data, /*like_gpu=*/false)
+                    : ndimage::run_cpu_composite(context, cplan, input->data, /*like_gpu=*/false);
+                array::publish(out, std::move(cpu_res), input->dtype, shape);
+                array::report(info, SM_EXECUTION_CPU, SM_FLOAT64, "");
+                return;
+            }
+        }
+#endif
         const ndimage::DenseMinMaxPlan first = ndimage::make_dense_minmax_plan(input, first_options);
         const ndimage::DenseMinMaxPlan second = ndimage::make_dense_minmax_plan(input, second_options);
         if (op_code < SM_NDIMAGE_DENSE_CHAIN || op_code > SM_NDIMAGE_DENSE_BLACK_TOPHAT)
@@ -592,8 +731,21 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
             sm::detail::BufferPtr result;
             uint32_t engine = SM_EXECUTION_CPU, compute_dtype = input->dtype;
             std::string reason;
-            if (!shape.elements) result = array::allocate(context, 0);
-            else result = ndimage::run_dense_minmax(context, mm, *input, decision, options->execution == SM_EXECUTION_AUTO, loose, engine, compute_dtype, reason);
+            if (!shape.elements) {
+                result = array::allocate(context, 0);
+            } else {
+#if defined(SM_ENABLE_METAL)
+                if (options->precision == SM_PRECISION_STRICT && options->execution == SM_EXECUTION_AUTO) {
+                    result = ndimage::run_gpu_dense_minmax_strict(context, mm, *input);
+                    if (result) {
+                        engine = SM_EXECUTION_GPU;
+                        compute_dtype = input->dtype;
+                    }
+                }
+#endif
+                if (!result)
+                    result = ndimage::run_dense_minmax(context, mm, *input, decision, options->execution == SM_EXECUTION_AUTO, loose, engine, compute_dtype, reason);
+            }
             array::publish(out, std::move(result), out_dtype, shape);
             array::report(info, engine, compute_dtype, reason.c_str());
             return;
@@ -626,8 +778,16 @@ sm_status sm_ndimage_rank_filter(sm_context* context, const sm_array* input,
             result = array::allocate(context, 0);
         } else {
 #if defined(SM_ENABLE_METAL)
-            result = ndimage::run_rank_in_single(context, plan, *input, decision, options->execution == SM_EXECUTION_AUTO, loose, engine, reason);
-            if (result) compute_dtype = SM_FLOAT32;
+            if (options->precision == SM_PRECISION_STRICT && options->execution == SM_EXECUTION_AUTO) {
+                result = ndimage::run_gpu_rank_strict(context, plan, *input);
+                if (result) {
+                    engine = SM_EXECUTION_GPU;
+                    compute_dtype = input->dtype;
+                }
+            } else {
+                result = ndimage::run_rank_in_single(context, plan, *input, decision, options->execution == SM_EXECUTION_AUTO, loose, engine, reason);
+                if (result) compute_dtype = SM_FLOAT32;
+            }
 #else
             if (decision.engine == SM_EXECUTION_GPU) throw Error(SM_ENOTSUP, "GPU execution needs a Metal build");
 #endif
