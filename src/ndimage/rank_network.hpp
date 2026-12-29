@@ -39,14 +39,18 @@ struct PartialMerge {
 };
 inline constexpr PartialMerge partial_merges[] = {
     {3, 3, 1, 4, false},     // 3x3 median: a pair of columns
-    {10, 10, 7, 6, false},   // 5x5 median: two pairs of columns
-    {10, 10, 1, 6, false},   // 5x5 lower quartile
-    {10, 10, 13, 6, false},  // 5x5 upper quartile
+    {10, 10, 7, 6, true},    // 5x5 median: two pairs of columns (consecutive registers -> 2 GP ptrs)
+    {10, 10, 7, 6, false},
+    {10, 10, 1, 6, true},    // 5x5 lower quartile
+    {10, 10, 1, 6, false},
+    {10, 10, 13, 6, true},   // 5x5 upper quartile
+    {10, 10, 13, 6, false},
     {14, 14, 3, 22, true},   // 7x7 median: two pairs of columns, then a third
     {22, 14, 14, 8, true},
-    {9, 9, 4, 10, false},    // 3x3x3 median: a pair of columns
+    {9, 9, 4, 10, true},     // 3x3x3 median: a pair of columns (consecutive registers -> 2 GP ptrs)
+    {9, 9, 4, 10, false},
 };
-inline constexpr int max_sort = 9, max_merge = 8, max_select = 8;
+inline constexpr int max_sort = 9, max_merge = 8, max_select = 10;
 
 // Entry t of an operand is entry t + shift of a register, or of a source array if value < 0:
 // ~value = source row * phases + phase.

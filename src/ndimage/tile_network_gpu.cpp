@@ -35,7 +35,22 @@ using tiles::Value;
 struct Kernel {
     enum State { Pending, Ready, Unavailable } state = Pending;
     std::array<uint32_t, 3> tile{}, box{};
-    MTL::ComputePipelineState* pipeline = nullptr;
+    Value value = Value::Float32;
+    Store store = Store::Float32;
+    std::unique_ptr<tiles::Program> program; // kept only for Float32 lazy exact-kernel compile
+    MTL::ComputePipelineState* pipeline = nullptr; // exact for ints, native-float for Float32
+    std::atomic<MTL::ComputePipelineState*> exact_pipeline{nullptr};
+    std::mutex exact_mutex;
+
+    MTL::ComputePipelineState* get_exact() {
+        if (value != Value::Float32) return pipeline;
+        if (auto* p = exact_pipeline.load(std::memory_order_acquire)) return p;
+        std::lock_guard lock(exact_mutex);
+        if (auto* p = exact_pipeline.load(std::memory_order_relaxed)) return p;
+        const auto pipelines = gpu::compile_pipelines(tiles::kernel_source(*program, value, store, /*native_float=*/false), {"filter"});
+        exact_pipeline.store(pipelines[0], std::memory_order_release);
+        return pipelines[0];
+    }
 
     // An input the network must leave to the general kernels has cost part of a call
     // by then. After two in a row only some of the calls try again, each 4th to 16th.
@@ -119,11 +134,16 @@ private:
             lock.unlock();
             Kernel::State state = Kernel::Unavailable;
             try {
-                if (const auto program = tiles::build_for_gpu(job.window, job.rank, job.value == Value::Float32, job.room)) {
-                    const auto pipelines = gpu::compile_pipelines(tiles::kernel_source(*program, job.value, job.store), {"filter"});
+                if (auto program = tiles::build_for_gpu(job.window, job.rank, job.value == Value::Float32, job.room)) {
+                    const bool native_float = job.value == Value::Float32;
+                    const auto pipelines = gpu::compile_pipelines(
+                        tiles::kernel_source(*program, job.value, job.store, native_float), {"filter"});
+                    job.kernel->value = job.value;
+                    job.kernel->store = job.store;
                     job.kernel->tile = program->tile;
                     job.kernel->box = program->box;
                     job.kernel->pipeline = pipelines[0];
+                    if (native_float) job.kernel->program = std::move(program);
                     state = Kernel::Ready;
                 }
             } catch (...) { // the general kernels go on serving this filter
@@ -209,9 +229,9 @@ bool has_network(const NetworkFilter& filter, Job& job, ExtendedLayout& layout, 
            static_cast<uint64_t>(layout.elements()) <= 4 * elements + (1 << 16);
 }
 
-void encode(sm_context* context, gpu::Batch& batch, const Kernel& kernel, const Params& params, const sm_buffer* source,
-            const sm_buffer* output, const sm_buffer* mixed) {
-    const uint32_t capacity = static_cast<uint32_t>(kernel.pipeline->maxTotalThreadsPerThreadgroup());
+void encode(sm_context* context, gpu::Batch& batch, MTL::ComputePipelineState* pso, const Params& params,
+            const sm_buffer* source, const sm_buffer* output, const sm_buffer* mixed) {
+    const uint32_t capacity = static_cast<uint32_t>(pso->maxTotalThreadsPerThreadgroup());
     uint32_t wide = 16, high = 16;
     // Threads beyond the last tile would be idle: most of them for the colours of an image.
     if (params.tiles[2] < wide) wide = std::max(params.tiles[2], 1u), high = std::max(256 / wide / 32 * 32, 16u);
@@ -224,7 +244,7 @@ void encode(sm_context* context, gpu::Batch& batch, const Kernel& kernel, const 
     grid.groups[1] = (params.tiles[1] + high - 1) / high;
     grid.groups[2] = params.tiles[0];
     const gpu::Binding buffers[] = {gpu::bind(source, context), gpu::bind(output, context), gpu::bind(mixed, context)};
-    batch.dispatch(kernel.pipeline, &params, sizeof params, buffers, 3, grid);
+    batch.dispatch(pso, &params, sizeof params, buffers, 3, grid);
 }
 
 // Runs an input that lies in device memory already, such as an earlier result:
@@ -232,7 +252,7 @@ void encode(sm_context* context, gpu::Batch& batch, const Kernel& kernel, const 
 // edges need extended copies. False when the values need the general kernels;
 // nothing when the array is too small to have an inside.
 std::optional<bool> run_in_place(sm_context* context, const NetworkFilter& filter, const sm_array& input,
-                                 const BufferPtr& owned, const ExtendedLayout& layout, const Kernel& kernel, bool native,
+                                 const BufferPtr& owned, const ExtendedLayout& layout, Kernel& kernel, bool native,
                                  const void* constant, const sm_buffer* output, const sm_buffer* mixed) {
     std::array<int64_t, 3> low{}, high{}; // the outputs whose windows stay inside
     for (int d = 0; d < 3; ++d) {
@@ -275,13 +295,16 @@ std::optional<bool> run_in_place(sm_context* context, const NetworkFilter& filte
         return params;
     };
 
+    // Resident GPU inputs are not pre-scanned for -0.0; always use the exact key() kernel
+    // for float32 so -0.0 < +0.0 matches CPU/non-resident calls bit-for-bit.
+    MTL::ComputePipelineState* const pso = native ? kernel.pipeline : kernel.get_exact();
     std::unique_ptr<gpu::Input> single;
     if (!native) single = std::make_unique<gpu::Input>(context, input, filter.shape, /*raw_bool=*/true);
     BufferPtr edges;
     gpu::Batch inside(context), border(context); // destroyed first: they wait
     if (single) single->encode(inside);
     const int64_t row = layout.dims[2], plane = layout.dims[1] * row;
-    encode(context, inside, kernel,
+    encode(context, inside, pso,
            region(low, {high[0] - low[0], high[1] - low[1], high[2] - low[2]}, row, plane,
                   layout.start[0] * plane + layout.start[1] * row + layout.start[2]),
            single ? single->get() : owned.get(), output, mixed);
@@ -291,7 +314,7 @@ std::optional<bool> run_in_place(sm_context* context, const NetworkFilter& filte
         int64_t offset = 0;
         for (const ExtendedLayout& box : boxes) {
             const int64_t box_row = box.length(2), box_plane = box.length(1) * box_row;
-            encode(context, border, kernel,
+            encode(context, border, pso,
                    region(box.first, box.count, box_row, box_plane,
                           offset - box.first[0] * box_plane - box.first[1] * box_row - box.first[2]),
                    edges.get(), output, mixed);
@@ -300,7 +323,8 @@ std::optional<bool> run_in_place(sm_context* context, const NetworkFilter& filte
         border.commit_and_wait();
     }
     inside.wait();
-    return !single || single->refusal([&](const array::ConvertReport& report) -> std::string {
+    if (!single) return true;
+    return single->refusal([&](const array::ConvertReport& report) -> std::string {
         const char* error = report.filter_input_range_error();
         return error ? error : report.has_nonfinite && !filter.specials ? "not finite" : "";
     }, true).empty();
@@ -386,29 +410,40 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
     const int slow = layout.dims[0] > 1 ? 0 : 1;
     const uint32_t tile_rows = params.tiles[slow], tile = kernel->tile[slow], reach = kernel->box[slow];
     const uint32_t bands = elements >= (uint64_t{1} << 22) && tile_rows >= 64 ? 4 : 1;
-    std::vector<std::unique_ptr<gpu::Batch>> batches;
-    uint32_t done = 0;
-    const auto ready = [&](int64_t loaded, bool negative_zero) {
-        uint32_t end = tile_rows;
-        if (loaded < layout.length(slow)) {
-            end = loaded < reach ? 0 : static_cast<uint32_t>((loaded - reach) / tile + 1) / 16 * 16;
-            if (end <= done) return;
-        }
-        Params band = params;
-        band.first[slow] = static_cast<int32_t>(done * tile);
-        band.tiles[slow] = end - done;
-        band.negative_zero = negative_zero && !filter.loose;
-        done = end;
-        batches.push_back(std::make_unique<gpu::Batch>(context));
-        encode(context, *batches.back(), *kernel, band, source.get(), output.get(), mixed.get());
-        batches.back()->commit();
+    const bool try_float = !native;
+    auto run_stream = [&](bool use_float, bool allow_specials) -> bool {
+        std::vector<std::unique_ptr<gpu::Batch>> batches;
+        uint32_t done = 0;
+        const auto ready = [&](int64_t loaded, bool negative_zero) {
+            uint32_t end = tile_rows;
+            if (loaded < layout.length(slow)) {
+                end = loaded < reach ? 0 : static_cast<uint32_t>((loaded - reach) / tile + 1) / 16 * 16;
+                if (end <= done) return;
+            }
+            Params band = params;
+            band.first[slow] = static_cast<int32_t>(done * tile);
+            band.tiles[slow] = end - done;
+            band.negative_zero = negative_zero && !filter.loose;
+            done = end;
+            MTL::ComputePipelineState* const pso =
+                (use_float && !negative_zero) ? kernel->pipeline : kernel->get_exact();
+            batches.push_back(std::make_unique<gpu::Batch>(context));
+            encode(context, *batches.back(), pso, band, source.get(), output.get(), mixed.get());
+            batches.back()->commit();
+        };
+        const bool ok = load_extended(input, layout, native, allow_specials, &constant, source.get(), bands, ready);
+        if (ok && !batches.empty()) batches.back()->wait();
+        batches.clear();
+        return ok;
     };
-    const bool ordinary = load_extended(input, layout, native, filter.specials, &constant, source.get(), bands, ready);
+    bool ordinary = run_stream(try_float, try_float ? false : filter.specials);
+    if (!ordinary && try_float && filter.specials) {
+        // Rare path: input holds NaN/Inf in specials mode; re-run with exact int-key kernel.
+        std::memset(mutable_data(mixed.get()), 0, 16);
+        ordinary = run_stream(false, true);
+    }
     trace_mark("loaded");
-    if (ordinary)
-        for (auto& batch : batches) batch->wait();
     trace_mark("waited");
-    batches.clear(); // waits
     return finish(ordinary);
 }
 

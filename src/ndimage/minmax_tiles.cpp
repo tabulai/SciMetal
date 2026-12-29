@@ -577,6 +577,132 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
     if (native && array::dtype_size(input.dtype) == width) owned = find_owned(context, input.data, input_bytes);
     if (!native && (array::is_small_int(input.dtype) || find_owned(context, input.data, input_bytes)))
         direct = std::make_unique<gpu::Input>(context, input, program.shape, /*raw_bool=*/true);
+
+    // Heterogeneous 16P+64GPU co-execution for large non-resident float32/float64 2D arrays in AUTO fast mode:
+    // GPU handles [0, gpu_rows) (narrowing only gpu_rows + halo), while 16 P-cores concurrently execute
+    // [gpu_rows, H) in exact float32 arithmetic directly from input -> output!
+    // Skip tall windows (size_y > 31) where halo overhead dominates the small CPU tail.
+    const auto finite_cval = [](const TileStage& st) {
+        return (st.mode_x != SM_NDIMAGE_CONSTANT && st.mode_y != SM_NDIMAGE_CONSTANT) ||
+               std::isfinite(static_cast<float>(st.cval));
+    };
+    const bool try_hetero =
+        allow_cpu_fallback && !owned && !direct && !native && !cast && !nans &&
+        (input.dtype == SM_FLOAT64 || input.dtype == SM_FLOAT32) &&
+        program.out_dtype == input.dtype &&
+        elements >= (uint64_t{4} << 20) &&
+        !program.stages.empty() && program.stages.size() <= 2 &&
+        program.stages[0].size_y <= 31 && finite_cval(program.stages[0]) &&
+        program.stages[0].slices == 1 && program.stages[0].height >= 512 &&
+        program.stages[0].width >= 512 && program.stages[0].stride_x == 1 &&
+        program.stages[0].mode_y != SM_NDIMAGE_WRAP &&
+        (program.stages.size() == 1 ||
+         (program.stages[1].size_y <= 31 && finite_cval(program.stages[1]) &&
+          program.stages[0].combine == SM_NDIMAGE_TILES_STORE &&
+          program.stages[1].source == program.stages[0].destination &&
+          program.stages[1].slices == 1 &&
+          program.stages[1].height == program.stages[0].height &&
+          program.stages[1].width == program.stages[0].width &&
+          program.stages[1].stride_x == 1 &&
+          program.stages[1].mode_y != SM_NDIMAGE_WRAP &&
+          (program.stages[1].combine == SM_NDIMAGE_TILES_STORE ||
+           program.stages[1].combine == SM_NDIMAGE_TILES_A_MINUS_V ||
+           program.stages[1].combine == SM_NDIMAGE_TILES_V_MINUS_A)));
+
+    if (try_hetero) {
+        const uint64_t H = program.stages[0].height, Wd = program.stages[0].width;
+        const uint64_t after0 = program.stages[0].size_y - 1 - program.stages[0].before_y;
+        const uint64_t after1 = program.stages.size() == 2 ? (program.stages[1].size_y - 1 - program.stages[1].before_y) : 0;
+        const uint64_t top_halo = program.stages[0].before_y + (program.stages.size() == 2 ? program.stages[1].before_y : 0);
+        const double gpu_share = 0.86;
+        const uint64_t align = 64;
+        const uint64_t gpu_rows = static_cast<uint64_t>(static_cast<double>(H) * gpu_share) / align * align;
+        // Derive exact worst-case GPU overread rows from each stage's tile/blocks shape
+        // (`blocks` threadgroups run all 8 SIMD groups even past end_row; tiles run `tile.rows`).
+        const auto stage_overread = [](const TileStage& st) -> uint64_t {
+            uint64_t worst = 0;
+            for (bool care : {false, true}) {
+                const ShapeIndex sh = shape_for(st, care);
+                const uint64_t rows_per_tile = tile_shapes[sh].rows;
+                const bool is_blocks = sh == blocks8 || sh == blocks16 || sh == blocks8x3;
+                worst = std::max(worst, is_blocks ? 8 * rows_per_tile : rows_per_tile);
+            }
+            return worst;
+        };
+        const uint64_t m0 = stage_overread(stages[0]);
+        const uint64_t m1 = stages.size() > 1 ? stage_overread(stages[1]) : 0;
+        const uint64_t s0_end = stages.size() == 1 ? gpu_rows : (gpu_rows + after1 + m1);
+        const uint64_t in_end = s0_end + after0 + (chained ? after1 : 0) + m0;
+        if (gpu_rows >= 256 && in_end + 64 < H && gpu_rows > top_halo + 64) {
+            array::Shape gpu_in_shape = program.shape;
+            gpu_in_shape.dims[0] = in_end;
+            gpu_in_shape.elements = in_end * Wd;
+            constexpr double hetero_shares[] = {0.25};
+            size_t h_next = 0;
+            const auto advance_hetero = [&](gpu::Batch& batch, uint64_t loaded_rows_cnt, bool final_load) {
+                bool any = false;
+                ready[input_slot] = loaded_rows_cnt * Wd;
+                for (size_t i = 0; i < stages.size(); ++i) {
+                    const TileStage& stage = stages[i];
+                    const uint64_t target = (i + 1 == stages.size()) ? gpu_rows : s0_end;
+                    uint64_t end = final_load ? target : std::min(reachable(stage, ready[stage.source]), target);
+                    if (!final_load && stage.combine != SM_NDIMAGE_TILES_STORE)
+                        end = std::min({end, ready[stage.operand_a] / Wd, ready[stage.operand_b] / Wd});
+                    if (end <= done[i]) continue;
+                    encode_part(batch, stage, {done[i], end});
+                    done[i] = end;
+                    ready[stage.destination] = end * Wd;
+                    any = true;
+                }
+                return any;
+            };
+            const auto on_loaded = [&](const sm_buffer* source, uint64_t loaded) {
+                const double share = static_cast<double>(loaded) / static_cast<double>(in_end);
+                if (loaded < in_end && (h_next == std::size(hetero_shares) || share < hetero_shares[h_next])) return;
+                bound[input_slot] = source;
+                if (nonfinite_loaded.load(std::memory_order_relaxed)) return;
+                auto batch = std::make_unique<gpu::Batch>(context);
+                if (!advance_hetero(*batch, loaded, loaded == in_end)) return;
+                while (h_next < std::size(hetero_shares) && share >= hetero_shares[h_next]) ++h_next;
+                batches.push_back(std::move(batch));
+                batches.back()->commit();
+            };
+            // Narrow ONLY [0, in_end) and commit GPU batches for [0, gpu_rows).
+            array::load_single_banded(context, input, gpu_in_shape, buffers[input_slot], &report,
+                                      /*raw_bool=*/true, in_end, 12, on_loaded, &nonfinite_loaded);
+            const bool gpu_ok = !report.has_nonfinite && !report.overflowed && !report.inexact_int;
+            bool cpu_ok = false;
+            array::ConvertReport cpu_report;
+            if (gpu_ok) {
+                // Concurrently execute [gpu_rows, H) on all 16 P-cores while 64 GPU cores finish [0, gpu_rows)!
+                cpu_ok = run_cpu_minmax_tiles_rows(program, input, mutable_data(buffers[result_slot].get()),
+                                                   gpu_rows, H, cpu_report);
+                report.overflowed |= cpu_report.overflowed;
+                report.inexact_int |= cpu_report.inexact_int;
+                report.has_nonfinite |= cpu_report.has_nonfinite;
+                report.max_finite = std::max(report.max_finite, cpu_report.max_finite);
+                report.max_magnitude = std::max(report.max_magnitude, cpu_report.max_magnitude);
+            }
+            for (auto& batch : batches) batch->wait();
+            batches.clear();
+            if (gpu_ok && cpu_ok && !report.has_nonfinite) {
+                reason = check(report);
+                if (!reason.empty()) return BufferPtr{};
+                operation.complete();
+                return std::move(buffers[result_slot]);
+            }
+            // Rare fallback (NaN/Inf/overflow/subnormal encountered): reset state and run full-image path below.
+            std::fill(done.begin(), done.end(), 0);
+            std::fill(ready.begin(), ready.end(), 0);
+            nonfinite_loaded.store(false, std::memory_order_relaxed);
+            nonfinite = false;
+            error = nullptr;
+            report = {};
+            buffers[input_slot].reset();
+            bound[input_slot] = nullptr;
+        }
+    }
+
     if (owned || direct) {
         bound[input_slot] = owned ? owned.get() : direct->get();
         batches.push_back(std::make_unique<gpu::Batch>(context));

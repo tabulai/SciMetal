@@ -29,6 +29,11 @@ template<class T> struct Lanes;
         static SM_SIMD_INLINE V min(V a, V b) noexcept { return vminq_##S(a, b); }                      \
         static SM_SIMD_INLINE V max(V a, V b) noexcept { return vmaxq_##S(a, b); }                      \
         static SM_SIMD_INLINE V add(V a, V b) noexcept { return vaddq_##S(a, b); } /* integers wrap */  \
+        static SM_SIMD_INLINE V sub(V a, V b) noexcept { return vsubq_##S(a, b); } /* integers wrap */  \
+        template<int Shift> static SM_SIMD_INLINE V ext(V a, V b) noexcept {                            \
+            if constexpr (Shift == 0) return a;                                                         \
+            else return vextq_##S(a, b, Shift);                                                         \
+        }                                                                                               \
         static SM_SIMD_INLINE V uzp1(V a, V b) noexcept { return vuzp1q_##S(a, b); }                    \
         static SM_SIMD_INLINE V uzp2(V a, V b) noexcept { return vuzp2q_##S(a, b); }                    \
         static SM_SIMD_INLINE V zip1(V a, V b) noexcept { return vzip1q_##S(a, b); }                    \
@@ -59,11 +64,39 @@ SM_DEFINE_LANES(double, float64x2_t, 2, f64)
         static SM_SIMD_INLINE V min(V a, V b) noexcept { return vbslq_##S(vcltq_##S(a, b), a, b); }     \
         static SM_SIMD_INLINE V max(V a, V b) noexcept { return vbslq_##S(vcgtq_##S(a, b), a, b); }     \
         static SM_SIMD_INLINE V add(V a, V b) noexcept { return vaddq_##S(a, b); }                      \
+        static SM_SIMD_INLINE V sub(V a, V b) noexcept { return vsubq_##S(a, b); }                      \
+        template<int Shift> static SM_SIMD_INLINE V ext(V a, V b) noexcept {                            \
+            if constexpr (Shift == 0) return a;                                                         \
+            else return vextq_##S(a, b, Shift);                                                         \
+        }                                                                                               \
         static SM_SIMD_INLINE V select(V mask, V x, V y) noexcept { return select_bits(mask, x, y); }   \
     };
 SM_DEFINE_LANES(int64_t, int64x2_t, s64)
 SM_DEFINE_LANES(uint64_t, uint64x2_t, u64)
 #undef SM_DEFINE_LANES
+
+// Non-temporal 32-byte store pair (`stnp`) for large write-only outputs (>=12 MiB),
+// avoiding DRAM Read-For-Ownership traffic and L2 cache eviction of ring/suffix buffers.
+template<class T, bool Stream>
+SM_SIMD_INLINE void store_pair(T* p, typename Lanes<T>::V a, typename Lanes<T>::V b) noexcept {
+#if defined(__aarch64__)
+    if constexpr (Stream) {
+        struct Block32 { char bytes[32]; };
+        asm volatile("stnp %q1, %q2, [%3]"
+                     : "=m"(*reinterpret_cast<Block32*>(p))
+                     : "w"(a), "w"(b), "r"(p));
+        return;
+    }
+#endif
+    Lanes<T>::store(p, a);
+    Lanes<T>::store(p + Lanes<T>::count, b);
+}
+
+SM_SIMD_INLINE void stream_fence() noexcept {
+#if defined(__aarch64__)
+    asm volatile("dmb ishst" ::: "memory");
+#endif
+}
 
 // Loads and stores of N interleaved sequences, N from 2 to 4.
 template<int N> struct Interleaved;
@@ -114,6 +147,85 @@ inline bool all_nonzero_numbers(const double* p, size_t n) noexcept {
     const uint64x2_t both = vandq_u64(vandq_u64(ok[0], ok[1]), vandq_u64(ok[2], ok[3]));
     return rest && (vgetq_lane_u64(both, 0) & vgetq_lane_u64(both, 1)) != 0;
 }
+
+// Tracks whether every vector passed to update() holds only nonzero numbers (no NaN, no +/-0.0).
+template<class T> struct NonzeroTracker {
+    SM_SIMD_INLINE void update(typename Lanes<T>::V) noexcept {}
+    SM_SIMD_INLINE void update2(typename Lanes<T>::V, typename Lanes<T>::V) noexcept {}
+    SM_SIMD_INLINE void update4(typename Lanes<T>::V, typename Lanes<T>::V, typename Lanes<T>::V, typename Lanes<T>::V) noexcept {}
+    SM_SIMD_INLINE void update_notnan(typename Lanes<T>::V) noexcept {}
+    SM_SIMD_INLINE void update_notnan2(typename Lanes<T>::V, typename Lanes<T>::V) noexcept {}
+    SM_SIMD_INLINE void update_notnan4(typename Lanes<T>::V, typename Lanes<T>::V, typename Lanes<T>::V, typename Lanes<T>::V) noexcept {}
+    SM_SIMD_INLINE void update_scalar(T) noexcept {}
+    SM_SIMD_INLINE void update_scalar_notnan(T) noexcept {}
+    SM_SIMD_INLINE bool all_nonzero() const noexcept { return true; }
+};
+template<> struct NonzeroTracker<float> {
+    uint32x4_t ok0 = vdupq_n_u32(~0u), ok1 = vdupq_n_u32(~0u), ok2 = vdupq_n_u32(~0u), ok3 = vdupq_n_u32(~0u);
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    bool scalar_ok = true;
+    SM_SIMD_INLINE void update(float32x4_t v) noexcept { ok0 = vandq_u32(ok0, vcagtq_f32(v, zero)); }
+    SM_SIMD_INLINE void update2(float32x4_t a, float32x4_t b) noexcept {
+        ok0 = vandq_u32(ok0, vcagtq_f32(a, zero));
+        ok1 = vandq_u32(ok1, vcagtq_f32(b, zero));
+    }
+    SM_SIMD_INLINE void update4(float32x4_t a, float32x4_t b, float32x4_t c, float32x4_t d) noexcept {
+        ok0 = vandq_u32(ok0, vcagtq_f32(a, zero));
+        ok1 = vandq_u32(ok1, vcagtq_f32(b, zero));
+        ok2 = vandq_u32(ok2, vcagtq_f32(c, zero));
+        ok3 = vandq_u32(ok3, vcagtq_f32(d, zero));
+    }
+    SM_SIMD_INLINE void update_notnan(float32x4_t v) noexcept { ok0 = vandq_u32(ok0, vceqq_f32(v, v)); }
+    SM_SIMD_INLINE void update_notnan2(float32x4_t a, float32x4_t b) noexcept {
+        ok0 = vandq_u32(ok0, vceqq_f32(a, a));
+        ok1 = vandq_u32(ok1, vceqq_f32(b, b));
+    }
+    SM_SIMD_INLINE void update_notnan4(float32x4_t a, float32x4_t b, float32x4_t c, float32x4_t d) noexcept {
+        ok0 = vandq_u32(ok0, vceqq_f32(a, a));
+        ok1 = vandq_u32(ok1, vceqq_f32(b, b));
+        ok2 = vandq_u32(ok2, vceqq_f32(c, c));
+        ok3 = vandq_u32(ok3, vceqq_f32(d, d));
+    }
+    SM_SIMD_INLINE void update_scalar(float x) noexcept { scalar_ok &= (x > 0.0f || x < 0.0f); }
+    SM_SIMD_INLINE void update_scalar_notnan(float x) noexcept { scalar_ok &= (x == x); }
+    SM_SIMD_INLINE bool all_nonzero() const noexcept {
+        return scalar_ok && vminvq_u32(vandq_u32(vandq_u32(ok0, ok1), vandq_u32(ok2, ok3))) != 0;
+    }
+};
+template<> struct NonzeroTracker<double> {
+    uint64x2_t ok0 = vdupq_n_u64(~uint64_t{0}), ok1 = vdupq_n_u64(~uint64_t{0});
+    uint64x2_t ok2 = vdupq_n_u64(~uint64_t{0}), ok3 = vdupq_n_u64(~uint64_t{0});
+    const float64x2_t zero = vdupq_n_f64(0.0);
+    bool scalar_ok = true;
+    SM_SIMD_INLINE void update(float64x2_t v) noexcept { ok0 = vandq_u64(ok0, vcagtq_f64(v, zero)); }
+    SM_SIMD_INLINE void update2(float64x2_t a, float64x2_t b) noexcept {
+        ok0 = vandq_u64(ok0, vcagtq_f64(a, zero));
+        ok1 = vandq_u64(ok1, vcagtq_f64(b, zero));
+    }
+    SM_SIMD_INLINE void update4(float64x2_t a, float64x2_t b, float64x2_t c, float64x2_t d) noexcept {
+        ok0 = vandq_u64(ok0, vcagtq_f64(a, zero));
+        ok1 = vandq_u64(ok1, vcagtq_f64(b, zero));
+        ok2 = vandq_u64(ok2, vcagtq_f64(c, zero));
+        ok3 = vandq_u64(ok3, vcagtq_f64(d, zero));
+    }
+    SM_SIMD_INLINE void update_notnan(float64x2_t v) noexcept { ok0 = vandq_u64(ok0, vceqq_f64(v, v)); }
+    SM_SIMD_INLINE void update_notnan2(float64x2_t a, float64x2_t b) noexcept {
+        ok0 = vandq_u64(ok0, vceqq_f64(a, a));
+        ok1 = vandq_u64(ok1, vceqq_f64(b, b));
+    }
+    SM_SIMD_INLINE void update_notnan4(float64x2_t a, float64x2_t b, float64x2_t c, float64x2_t d) noexcept {
+        ok0 = vandq_u64(ok0, vceqq_f64(a, a));
+        ok1 = vandq_u64(ok1, vceqq_f64(b, b));
+        ok2 = vandq_u64(ok2, vceqq_f64(c, c));
+        ok3 = vandq_u64(ok3, vceqq_f64(d, d));
+    }
+    SM_SIMD_INLINE void update_scalar(double x) noexcept { scalar_ok &= (x > 0.0 || x < 0.0); }
+    SM_SIMD_INLINE void update_scalar_notnan(double x) noexcept { scalar_ok &= (x == x); }
+    SM_SIMD_INLINE bool all_nonzero() const noexcept {
+        const uint64x2_t both = vandq_u64(vandq_u64(ok0, ok1), vandq_u64(ok2, ok3));
+        return scalar_ok && (vgetq_lane_u64(both, 0) & vgetq_lane_u64(both, 1)) != 0;
+    }
+};
 // True when some value is a NaN.
 inline bool has_nan(const float* p, size_t n) noexcept {
     uint32x4_t ok[4] = {vdupq_n_u32(~0u), vdupq_n_u32(~0u), vdupq_n_u32(~0u), vdupq_n_u32(~0u)};

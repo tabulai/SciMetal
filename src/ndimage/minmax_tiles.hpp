@@ -61,4 +61,11 @@ bool minmax_tiles_keep_integers(const CompositePlan&) noexcept;
 BufferPtr run_minmax_tiles(sm_context*, const TileProgram&, const sm_array& input,
                            const std::function<std::string(const array::ConvertReport&)>& refuse,
                            bool allow_cpu_fallback, bool nans_to_cpu, std::string& reason);
+
+// Runs a 2-D float32/float64 TileProgram on output rows [y_begin, y_end) on the
+// CPU performance cores in exact float32 arithmetic (bit-identical to the GPU
+// tiled kernels), populating `report` for the rows read. Used for heterogeneous
+// 16P+64GPU co-execution on non-resident arrays in SM_EXECUTION_AUTO fast mode.
+bool run_cpu_minmax_tiles_rows(const TileProgram&, const sm_array& input, void* output,
+                               uint64_t y_begin, uint64_t y_end, array::ConvertReport& report);
 } // namespace sm::detail::ndimage
