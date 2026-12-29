@@ -64,7 +64,8 @@ std::unique_ptr<Program> build(const Window&, uint32_t rank, std::array<uint32_t
 // no longer than `room` along any axis: the outputs there are, of which 8 are enough.
 constexpr uint32_t longest_tile = 8;
 std::unique_ptr<Program> build_for_gpu(const Window&, uint32_t rank, bool wide,
-                                       std::array<uint32_t, 3> room = {longest_tile, longest_tile, longest_tile});
+                                       std::array<uint32_t, 3> room = {longest_tile, longest_tile, longest_tile},
+                                       bool wide64 = false);
 
 // The windows with a stored search, and the operations each program must have.
 struct StoredCheck {

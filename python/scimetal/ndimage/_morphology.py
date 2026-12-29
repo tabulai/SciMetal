@@ -266,11 +266,57 @@ def _prepare_minmax_spec(array, size, footprint, structure, mode, cval, origin, 
     return False, (tuple(fshape), origins_exp, fp_exp, ss, mode_code, cval_f), warn_ignored
 
 
+def _strict_rect_gpu_eligible(array: np.ndarray, out_dtype) -> bool:
+    min_ndim = 2 if array.dtype == np.float64 else 1
+    return (
+        array.size >= (8 << 20)
+        and min_ndim <= array.ndim <= 3
+        and out_dtype == array.dtype
+        and array.dtype in (np.float32, np.float64)
+        and get_precision() == "strict"
+        and get_device() == "auto"
+        and _native.has_metal()
+    )
+
+
+def _passes_to_rect_spec(ndim: int, passes: list):
+    """Convert a uniform-mode separable min/max pass list to a dense-rect spec, or None."""
+    if not passes:
+        return None
+    kind0, _, mode0, _, _, _, cval0 = passes[0]
+    if np.isnan(cval0):
+        return None
+    fshape = [1] * ndim
+    origins = [0] * ndim
+    seen = set()
+    for kind, axis, mode_code, origin, size, _, cval_f in passes:
+        if kind != kind0 or mode_code != mode0 or cval_f != cval0 or axis in seen:
+            return None
+        seen.add(axis)
+        fshape[axis] = size
+        origins[axis] = origin
+    return (kind0 == _nd.MAXIMUM, tuple(fshape), origins, None, None, mode0, cval0)
+
+
 def _run_minmax_spec(function: str, array: np.ndarray, separable: bool, spec, is_max: bool,
                      target, out_dtype, warn_ignored: bool) -> np.ndarray:
     if warn_ignored:
         warnings.warn("ignoring size because footprint is set", UserWarning, stacklevel=3)
     if separable:
+        if _strict_rect_gpu_eligible(array, out_dtype):
+            rect = _passes_to_rect_spec(array.ndim, spec)
+            # Single-stage small rectangular windows (<= 24) run faster on 16-core NEON van Herk CPU;
+            # large windows (>= 25, e.g. 101x101) win big on the 64-core Metal GPU.
+            if rect is not None and max(rect[1]) >= 25:
+                try:
+                    result = _nd.minmax_filter(function, array, *rect, out_dtype=out_dtype)
+                except NotAccelerated:
+                    pass
+                else:
+                    if target is None:
+                        return result
+                    target[...] = result
+                    return target
         return _run(function, array, spec, target, out_dtype)
     fshape, origins, fp_exp, ss, mode_code, cval_f = spec
     result = _nd.minmax_filter(function, array, is_max, fshape, origins, fp_exp, ss,
@@ -303,14 +349,14 @@ def _dense_composite(function: str, array: np.ndarray, op: int, dilation, erosio
 def minimum_filter1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0, origin=0):
     array, target, out_dtype = _arrays(input, output, window_ns=_MINMAX_NS)
     passes = [_minmax_pass(array.ndim, _nd.MINIMUM, size, axis, mode, cval, origin)]
-    return _run("ndimage.minimum_filter1d", array, passes, target, out_dtype)
+    return _run_minmax_spec("ndimage.minimum_filter1d", array, True, passes, False, target, out_dtype, False)
 
 
 @accelerated("ndimage.maximum_filter1d")
 def maximum_filter1d(input, size, axis=-1, output=None, mode="reflect", cval=0.0, origin=0):
     array, target, out_dtype = _arrays(input, output, window_ns=_MINMAX_NS)
     passes = [_minmax_pass(array.ndim, _nd.MAXIMUM, size, axis, mode, cval, origin)]
-    return _run("ndimage.maximum_filter1d", array, passes, target, out_dtype)
+    return _run_minmax_spec("ndimage.maximum_filter1d", array, True, passes, True, target, out_dtype, False)
 
 
 @accelerated("ndimage.minimum_filter")
@@ -611,6 +657,20 @@ def _grey_open_or_close(function: str, input, size, footprint, structure, output
         if len(fused) <= _nd.SM_NDIMAGE_MAX_PASSES:
             if warn_er:
                 warnings.warn("ignoring size because footprint is set", UserWarning, stacklevel=3)
+            if _strict_rect_gpu_eligible(array, out_dtype) and _nd.has_dense_composite():
+                r_er = _passes_to_rect_spec(array.ndim, spec_er)
+                r_di = _passes_to_rect_spec(array.ndim, spec_di)
+                if r_er is not None and r_di is not None:
+                    first, second = (r_er, r_di) if opening else (r_di, r_er)
+                    try:
+                        result = _nd.dense_composite_filter(function, array, _nd.DENSE_CHAIN, first, second)
+                    except NotAccelerated:
+                        pass
+                    else:
+                        if target is None:
+                            return result
+                        target[...] = result
+                        return target
             return _run(function, array, fused, target, out_dtype)
 
     if warn_er:
@@ -659,6 +719,20 @@ def morphological_gradient(input, size=None, footprint=None, structure=None, out
     if sep_di and sep_er and out_dtype == array.dtype:
         if warn_di:
             warnings.warn("ignoring size because footprint is set", UserWarning, stacklevel=2)
+        if _strict_rect_gpu_eligible(array, out_dtype) and _nd.has_dense_composite():
+            r_di = _passes_to_rect_spec(array.ndim, spec_di)
+            r_er = _passes_to_rect_spec(array.ndim, spec_er)
+            if r_di is not None and r_er is not None:
+                try:
+                    result = _nd.dense_composite_filter(
+                        "ndimage.morphological_gradient", array, _nd.DENSE_GRADIENT, r_di, r_er)
+                except NotAccelerated:
+                    pass
+                else:
+                    if target is None:
+                        return result
+                    target[...] = result
+                    return target
         result = _nd.composite_filter(
             "ndimage.morphological_gradient", array, [spec_di, spec_er], _nd.COMBINE_SUB, out_dtype=out_dtype)
         if target is None:
@@ -699,6 +773,20 @@ def morphological_laplace(input, size=None, footprint=None, structure=None, outp
     if sep_di and sep_er and out_dtype == array.dtype:
         if warn_di:
             warnings.warn("ignoring size because footprint is set", UserWarning, stacklevel=2)
+        if _strict_rect_gpu_eligible(array, out_dtype) and _nd.has_dense_composite():
+            r_di = _passes_to_rect_spec(array.ndim, spec_di)
+            r_er = _passes_to_rect_spec(array.ndim, spec_er)
+            if r_di is not None and r_er is not None:
+                try:
+                    result = _nd.dense_composite_filter(
+                        "ndimage.morphological_laplace", array, _nd.DENSE_LAPLACE, r_di, r_er)
+                except NotAccelerated:
+                    pass
+                else:
+                    if target is None:
+                        return result
+                    target[...] = result
+                    return target
         result = _nd.composite_filter(
             "ndimage.morphological_laplace", array, [spec_di, spec_er], _nd.COMBINE_MORPH_LAPLACE, out_dtype=out_dtype)
         if target is None:
@@ -736,6 +824,21 @@ def _tophat(function: str, input, size, footprint, structure, output, mode, cval
         if len(chain) <= _nd.SM_NDIMAGE_MAX_PASSES:
             if warn_er:
                 warnings.warn("ignoring size because footprint is set", UserWarning, stacklevel=3)
+            if _strict_rect_gpu_eligible(array, out_dtype) and _nd.has_dense_composite():
+                r_er = _passes_to_rect_spec(array.ndim, spec_er)
+                r_di = _passes_to_rect_spec(array.ndim, spec_di)
+                if r_er is not None and r_di is not None:
+                    first, second = (r_er, r_di) if white else (r_di, r_er)
+                    op = _nd.DENSE_WHITE_TOPHAT if white else _nd.DENSE_BLACK_TOPHAT
+                    try:
+                        result = _nd.dense_composite_filter(function, array, op, first, second)
+                    except NotAccelerated:
+                        pass
+                    else:
+                        if target is None:
+                            return result
+                        target[...] = result
+                        return target
             chains = [[], chain] if white else [chain, []]
             combine_op = _nd.COMBINE_XOR if array.dtype == np.bool_ else _nd.COMBINE_SUB
             result = _nd.composite_filter(function, array, chains, combine_op, out_dtype=out_dtype)

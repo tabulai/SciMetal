@@ -12,6 +12,8 @@ constant bool tiles_edges [[function_constant(5)]];
 constant bool tiles_nans [[function_constant(6)]];
 constant bool tiles_flat [[function_constant(7)]];
 constant bool tiles_signed [[function_constant(8)]];
+constant bool tiles_strict_f32 [[function_constant(9)]];
+constant bool tiles_exact_fp [[function_constant(10)]];
 constant bool tiles_min = tiles_op != SM_NDIMAGE_TILES_MAX;
 constant bool tiles_max = tiles_op != SM_NDIMAGE_TILES_MIN;
 constant bool tiles_reads_a = tiles_combine != SM_NDIMAGE_TILES_STORE && tiles_combine != SM_NDIMAGE_TILES_RANGE;
@@ -36,37 +38,197 @@ struct Extension {
     bool off(int pos) const thread { return pos < 0 || pos >= length; }
 };
 
+// Bit-exact IEEE-754 float32 / float64 ordering & software rounded add/sub for strict GPU mode.
+inline uint key32(uint u) { return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u); }
+inline uint bits32(uint k) { return (k & 0x80000000u) != 0u ? (k & 0x7FFFFFFFu) : ~k; }
+inline uint zkey32(uint u) {
+    const uint z = (u == 0x80000000u) ? 0u : u;
+    return (z & 0x80000000u) != 0u ? ~z : (z | 0x80000000u);
+}
+inline uint unorder32(uint v) { return tiles_signed ? v : bits32(v); }
+
+inline ulong key64(ulong u) { return (u & 0x8000000000000000ul) != 0ul ? ~u : (u | 0x8000000000000000ul); }
+inline ulong bits64(ulong k) { return (k & 0x8000000000000000ul) != 0ul ? (k & 0x7FFFFFFFFFFFFFFFul) : ~k; }
+inline ulong zkey64(ulong u) {
+    const ulong z = (u == 0x8000000000000000ul) ? 0ul : u;
+    return (z & 0x8000000000000000ul) != 0ul ? ~z : (z | 0x8000000000000000ul);
+}
+inline ulong unorder64(ulong v) { return tiles_signed ? v : bits64(v); }
+
+inline float  s_shfl_rot_down(float  v, ushort s) { return simd_shuffle_rotate_down(v, s); }
+inline ushort s_shfl_rot_down(ushort v, ushort s) { return simd_shuffle_rotate_down(v, s); }
+inline uint   s_shfl_rot_down(uint   v, ushort s) { return simd_shuffle_rotate_down(v, s); }
+inline ulong  s_shfl_rot_down(ulong  v, ushort s) { return as_type<ulong>(simd_shuffle_rotate_down(as_type<uint2>(v), s)); }
+inline float  s_shfl(float  v, ushort s) { return simd_shuffle(v, s); }
+inline ushort s_shfl(ushort v, ushort s) { return simd_shuffle(v, s); }
+inline uint   s_shfl(uint   v, ushort s) { return simd_shuffle(v, s); }
+inline ulong  s_shfl(ulong  v, ushort s) { return as_type<ulong>(simd_shuffle(as_type<uint2>(v), s)); }
+
+inline uint f32_add(uint a, uint b) {
+    uint sa = a >> 31, sb = b >> 31;
+    uint abs_a = a & 0x7FFFFFFFu;
+    uint abs_b = b & 0x7FFFFFFFu;
+    if (abs_a < abs_b) {
+        uint t = a; a = b; b = t;
+        t = sa; sa = sb; sb = t;
+        t = abs_a; abs_a = abs_b; abs_b = t;
+    }
+    const uint ea = abs_a >> 23;
+    const uint eb = abs_b >> 23;
+    if (ea == 0xFFu) {
+        if (abs_a > 0x7F800000u) return a | 0x00400000u;
+        if (eb == 0xFFu && sa != sb) return 0x7FC00000u;
+        return a;
+    }
+    if (abs_b == 0u) {
+        if (abs_a == 0u) return (sa & sb) << 31;
+        return a;
+    }
+    uint ma = (abs_a & 0x007FFFFFu) | (ea != 0u ? 0x00800000u : 0u);
+    uint mb = (abs_b & 0x007FFFFFu) | (eb != 0u ? 0x00800000u : 0u);
+    int exp_a = ea != 0u ? int(ea) : 1;
+    const int exp_b = eb != 0u ? int(eb) : 1;
+    ma <<= 3;
+    mb <<= 3;
+    const uint diff = uint(exp_a - exp_b);
+    if (diff >= 27u) {
+        mb = 1u;
+    } else if (diff > 0u) {
+        const uint sticky = (mb << (32u - diff)) != 0u ? 1u : 0u;
+        mb = (mb >> diff) | sticky;
+    }
+    if (sa == sb) {
+        uint m = ma + mb;
+        if (ea == 0u && eb == 0u) {
+            if (m < (1u << 26)) return (sa << 31) | (m >> 3);
+            return (sa << 31) | (1u << 23) | ((m >> 3) & 0x007FFFFFu);
+        }
+        if (m >= (1u << 27)) {
+            const uint sticky = m & 1u;
+            m = (m >> 1) | sticky;
+            exp_a += 1;
+        }
+        uint q = m >> 3;
+        const uint grs = m & 7u;
+        if (grs > 4u || (grs == 4u && (q & 1u) != 0u)) {
+            q += 1u;
+            if (q == (1u << 24)) {
+                q >>= 1;
+                exp_a += 1;
+            }
+        }
+        if (exp_a >= 0xFF) return (sa << 31) | 0x7F800000u;
+        return (sa << 31) | (uint(exp_a) << 23) | (q & 0x007FFFFFu);
+    } else {
+        if (abs_a == abs_b) return 0u;
+        uint m = ma - mb;
+        const int shift = int(clz(m)) - 5;
+        if (shift > 0) {
+            if (exp_a - shift >= 1) {
+                m <<= uint(shift);
+                exp_a -= shift;
+            } else {
+                m <<= uint(exp_a - 1);
+                uint q = m >> 3;
+                const uint grs = m & 7u;
+                if (grs > 4u || (grs == 4u && (q & 1u) != 0u)) q += 1u;
+                return (sa << 31) | q;
+            }
+        }
+        uint q = m >> 3;
+        const uint grs = m & 7u;
+        if (grs > 4u || (grs == 4u && (q & 1u) != 0u)) {
+            q += 1u;
+            if (q == (1u << 24)) {
+                q >>= 1;
+                exp_a += 1;
+            }
+        }
+        return (sa << 31) | (uint(exp_a) << 23) | (q & 0x007FFFFFu);
+    }
+}
+inline uint f32_sub(uint a, uint b) { return f32_add(a, b ^ 0x80000000u); }
+
+inline uint combined_f32(uint v, uint hi, uint a, uint b) {
+    if (!tiles_exact_fp) {
+        const float fv = as_type<float>(v), fhi = as_type<float>(hi), fa = as_type<float>(a), fb = as_type<float>(b);
+        if (tiles_combine == SM_NDIMAGE_TILES_V_MINUS_A) return as_type<uint>(fv - fa);
+        if (tiles_combine == SM_NDIMAGE_TILES_A_MINUS_V) return as_type<uint>(fa - fv);
+        if (tiles_combine == SM_NDIMAGE_TILES_LAPLACE) return as_type<uint>(((fa + fv) - fb) - fb);
+        if (tiles_combine == SM_NDIMAGE_TILES_RANGE) return as_type<uint>(fhi - fv);
+        if (tiles_combine == SM_NDIMAGE_TILES_RANGE_LAPLACE) return as_type<uint>(((fhi + fv) - fa) - fa);
+        return v;
+    }
+    if (tiles_combine == SM_NDIMAGE_TILES_V_MINUS_A) return f32_sub(v, a);
+    if (tiles_combine == SM_NDIMAGE_TILES_A_MINUS_V) return f32_sub(a, v);
+    if (tiles_combine == SM_NDIMAGE_TILES_LAPLACE) return f32_sub(f32_sub(f32_add(a, v), b), b);
+    if (tiles_combine == SM_NDIMAGE_TILES_RANGE) return f32_sub(hi, v);
+    if (tiles_combine == SM_NDIMAGE_TILES_RANGE_LAPLACE) return f32_sub(f32_sub(f32_add(hi, v), a), a);
+    return v;
+}
+
 // `a` precedes `b` in the window: it stays unless b is strictly better, and a
 // NaN b never is. Floats keep exact window-order signed-zero/NaN semantics via
 // select; unsigned integer keys have total order and use hardware min/max/min3/max3.
 template <bool Max> inline float pick(float a, float b) { return select(a, b, Max ? b > a : b < a); }
 template <bool Max> inline ushort pick(ushort a, ushort b) { return Max ? max(a, b) : min(a, b); }
-template <bool Max> inline uint pick(uint a, uint b) { return Max ? max(a, b) : min(a, b); }
+template <bool Max> inline uint pick(uint a, uint b) {
+    if (tiles_strict_f32 && tiles_signed) return select(a, b, Max ? (zkey32(b) > zkey32(a)) : (zkey32(b) < zkey32(a)));
+    return Max ? max(a, b) : min(a, b);
+}
+template <bool Max> inline ulong pick(ulong a, ulong b) {
+    if (tiles_signed) return select(a, b, Max ? (zkey64(b) > zkey64(a)) : (zkey64(b) < zkey64(a)));
+    return Max ? max(a, b) : min(a, b);
+}
 template <bool Max> inline float pick3(float a, float b, float c) { return pick<Max>(pick<Max>(a, b), c); }
 template <bool Max> inline ushort pick3(ushort a, ushort b, ushort c) { return Max ? max3(a, b, c) : min3(a, b, c); }
-template <bool Max> inline uint pick3(uint a, uint b, uint c) { return Max ? max3(a, b, c) : min3(a, b, c); }
+template <bool Max> inline uint pick3(uint a, uint b, uint c) {
+    if (tiles_strict_f32 && tiles_signed) return pick<Max>(pick<Max>(a, b), c);
+    return Max ? max3(a, b, c) : min3(a, b, c);
+}
+template <bool Max> inline ulong pick3(ulong a, ulong b, ulong c) { return pick<Max>(pick<Max>(a, b), c); }
 // The same where a may be a NaN, which loses, and b is none.
 template <bool Max> inline float pick_first(float a, float b) { return select(b, a, Max ? a >= b : a <= b); }
 template <bool Max> inline ushort pick_first(ushort a, ushort b) { return Max ? max(a, b) : min(a, b); }
-template <bool Max> inline uint pick_first(uint a, uint b) { return Max ? max(a, b) : min(a, b); }
+template <bool Max> inline uint pick_first(uint a, uint b) { return pick<Max>(a, b); }
+template <bool Max> inline ulong pick_first(ulong a, ulong b) { return pick<Max>(a, b); }
 
 inline bool is_nan(float v) { return isnan(v); }
 inline bool is_nan(ushort) { return false; }
 inline bool is_nan(uint) { return false; }
+inline bool is_nan(ulong) { return false; }
 // Loses against every element, or ties.
 template <bool Max> inline float never(float) { return Max ? -INFINITY : INFINITY; }
 template <bool Max> inline ushort never(ushort) { return Max ? 0 : 0xFFFF; }
-template <bool Max> inline uint never(uint) { return Max ? 0u : ~0u; }
+template <bool Max> inline uint never(uint) {
+    if (tiles_strict_f32 && tiles_signed) return Max ? 0xFF800000u : 0x7F800000u;
+    return Max ? 0u : ~0u;
+}
+template <bool Max> inline ulong never(ulong) {
+    if (tiles_signed) return Max ? 0xFFF0000000000000ul : 0x7FF0000000000000ul;
+    return Max ? 0ul : ~0ul;
+}
 template <bool Max, typename A> inline A ignore_nan(A v) { return tiles_nans && is_nan(v) ? never<Max>(v) : v; }
 
 // An element as the filters compare it: signed integers, which share the
-// kernels of the unsigned ones, have their sign bit flipped.
+// kernels of the unsigned ones, have their sign bit flipped. Strict float32/64
+// use order-preserving unsigned keys when no -0.0 exists, or raw bits with zkey when -0.0 exists.
 inline float ordered(float v) { return v; }
 inline ushort ordered(uchar v) { return tiles_signed ? v ^ 0x80 : v; }
 inline ushort ordered(ushort v) { return tiles_signed ? v ^ 0x8000 : v; }
-inline uint ordered(uint v) { return tiles_signed ? v ^ 0x80000000u : v; }
+inline uint ordered(uint v) {
+    if (tiles_strict_f32) return tiles_signed ? v : key32(v);
+    return tiles_signed ? v ^ 0x80000000u : v;
+}
+inline ulong ordered(ulong v) { return tiles_signed ? v : key64(v); }
 template <typename S> inline auto cval_as(constant SMNdimageTilesParams& p) { return ordered(S(p.integer_cval)); }
 template <> inline auto cval_as<float>(constant SMNdimageTilesParams& p) { return p.cval; }
+template <> inline auto cval_as<uint>(constant SMNdimageTilesParams& p) {
+    return ordered(tiles_strict_f32 ? as_type<uint>(p.cval) : uint(p.integer_cval));
+}
+template <> inline auto cval_as<ulong>(constant SMNdimageTilesParams& p) {
+    return ordered(ulong(p.cval_f64_lo) | (ulong(p.cval_f64_hi) << 32));
+}
 
 // The bits of double(as_type<float>(b)): branchless fast path for finite normal floats.
 inline ulong widen_slow(uint b) {
@@ -110,10 +272,17 @@ inline void store(device ushort* dst, uint at, ushort v, ushort hi, ushort a, us
 }
 inline ulong extended(uint v) { return tiles_signed ? ulong(long(int(v))) : ulong(v); }
 inline void store(device uint* dst, uint at, uint v, uint hi, uint a, uint b) {
+    if (tiles_strict_f32) {
+        dst[at] = combined_f32(unorder32(v), unorder32(hi), a, b);
+        return;
+    }
     v = ordered(v);
     hi = ordered(hi);
     if (tiles_wide) reinterpret_cast<device ulong*>(dst)[at] = combined(extended(v), extended(hi), extended(a), extended(b));
     else dst[at] = combined(v, hi, a, b);
+}
+inline void store(device ulong* dst, uint at, ulong v, ulong, ulong, ulong) {
+    dst[at] = unorder64(v);
 }
 template <typename S, typename A>
 inline void finish(device S* dst, device const S* operand_a, device const S* operand_b, uint at, A v, A hi) {
@@ -128,8 +297,9 @@ template <bool Max, typename A, uint N, uint C>
 inline void widen_window(thread A (&v)[N][C], uint size, uint stride, uint lane, uint rows = N) {
     uint have = 1u;
     while (have < size) {
-        // Base-3 widening with hardware min3/max3 for integer keys (single AGX instruction).
-        if (!is_same<A, float>::value && have * 2u < size && have * 2u * stride < 32u) {
+        // Base-3 widening with hardware min3/max3 for 16/32-bit integer keys (single AGX instruction).
+        if ((is_same<A, ushort>::value || (is_same<A, uint>::value && !(tiles_strict_f32 && tiles_signed))) &&
+            have * 2u < size && have * 2u * stride < 32u) {
             const uint s1 = have * stride;
             const uint s2 = min(have * 2u, size - have) * stride;
             if (s2 < 32u) {
@@ -138,8 +308,8 @@ inline void widen_window(thread A (&v)[N][C], uint size, uint stride, uint lane,
                 for (uint r = 0; r < rows; ++r) {
                     A t1[C], t2[C];
                     for (uint c = 0; c < C; ++c) {
-                        t1[c] = simd_shuffle_rotate_down(v[r][c], ushort(s1));
-                        t2[c] = simd_shuffle_rotate_down(v[r][c], ushort(s2));
+                        t1[c] = s_shfl_rot_down(v[r][c], ushort(s1));
+                        t2[c] = s_shfl_rot_down(v[r][c], ushort(s2));
                     }
                     for (uint c = 0; c < C; ++c) {
                         const A v1 = same1 || c + 1u == C ? t1[c] : t1[c + 1u];
@@ -156,7 +326,7 @@ inline void widen_window(thread A (&v)[N][C], uint size, uint stride, uint lane,
         const bool same = lane + shift < 32u; // else the next register's lane
         for (uint r = 0; r < rows; ++r) {
             A turned[C];
-            for (uint c = 0; c < C; ++c) turned[c] = simd_shuffle_rotate_down(v[r][c], ushort(shift));
+            for (uint c = 0; c < C; ++c) turned[c] = s_shfl_rot_down(v[r][c], ushort(shift));
             for (uint c = 0; c < C; ++c) v[r][c] = pick<Max>(v[r][c], same || c + 1u == C ? turned[c] : turned[c + 1u]);
         }
     }
@@ -174,7 +344,7 @@ inline void widen_window(thread A (&v)[N][C], uint size, uint stride, uint lane,
             if (C > 8u && (shift & 256u)) for (uint c = 0; c + 8u < C; ++c) moved[c] = moved[c + 8u];
             if (turn != 0u) {
                 A turned[C];
-                for (uint c = 0; c < C; ++c) turned[c] = simd_shuffle_rotate_down(moved[c], ushort(turn));
+                for (uint c = 0; c < C; ++c) turned[c] = s_shfl_rot_down(moved[c], ushort(turn));
                 for (uint c = 0; c < C; ++c) moved[c] = same || c + 1u == C ? turned[c] : turned[c + 1u];
             }
             for (uint c = 0; c < C; ++c) v[r][c] = pick<Max>(v[r][c], moved[c]);
@@ -380,6 +550,7 @@ SM_TILES_SHAPES(f32, float, float)
 SM_TILES_SHAPES(u8, uchar, ushort)
 SM_TILES_SHAPES(u16, ushort, ushort)
 SM_TILES_SHAPES(u32, uint, uint)
+SM_TILES_SHAPES(f64, ulong, ulong)
 
 // --- Tall windows ----------------------------------------------------------
 namespace {
@@ -488,6 +659,7 @@ SM_BLOCKS_SHAPES(f32, float, float)
 SM_BLOCKS_SHAPES(u8, uchar, ushort)
 SM_BLOCKS_SHAPES(u16, ushort, ushort)
 SM_BLOCKS_SHAPES(u32, uint, uint)
+SM_BLOCKS_SHAPES(f64, ulong, ulong)
 
 // --- Openings and closings in one dispatch ---------------------------------
 
@@ -577,9 +749,9 @@ kernel void sm_ndimage_minmax_chain(constant SMNdimageTilesParams& p [[buffer(0)
             const ushort from = ushort(uint(there) & 31u);
             const bool constant_there = tiles_cval && p.mode_x == 4u && along.off(x);
             for (uint r = 0; r < between; ++r) {
-                A v = simd_shuffle(w[r][c], from);
-                if (c > 0u) v = select(v, simd_shuffle(w[r][c - 1u], from), there < 0);
-                if (c + 1u < C) v = select(v, simd_shuffle(w[r][c + 1u], from), there > 31);
+                A v = s_shfl(w[r][c], from);
+                if (c > 0u) v = select(v, s_shfl(w[r][c - 1u], from), there < 0);
+                if (c + 1u < C) v = select(v, s_shfl(w[r][c + 1u], from), there > 31);
                 w[r][c] = select(v, cval, constant_there);
             }
         }
@@ -611,6 +783,7 @@ SM_CHAIN_SHAPES(f32, float, float)
 SM_CHAIN_SHAPES(u8, uchar, ushort)
 SM_CHAIN_SHAPES(u16, ushort, ushort)
 SM_CHAIN_SHAPES(u32, uint, uint)
+SM_CHAIN_SHAPES(f64, ulong, ulong)
 
 // Wide horizontal-only hierarchical TG kernel (size_y == 1, 32 <= size_x <= 384):
 // 256 threads x 4 cols = 1024 cols/TG, 5.25 KiB TG (high occupancy), ~4.5 picks/pixel, exact window order.
@@ -718,3 +891,4 @@ SM_VH_KERNELS(f32, float, float)
 SM_VH_KERNELS(u8, uchar, ushort)
 SM_VH_KERNELS(u16, ushort, ushort)
 SM_VH_KERNELS(u32, uint, uint)
+SM_VH_KERNELS(f64, ulong, ulong)

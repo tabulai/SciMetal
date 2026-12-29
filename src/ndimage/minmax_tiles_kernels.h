@@ -80,10 +80,11 @@ struct SMNdimageTilesParams {
     sm_u32 stride_reciprocal;         // 2^32 / stride_x rounded up: mulhi(u, .) is u / stride_x
     sm_u32 pixels;                    // width / stride_x
     sm_u32 before_x2, before_y2;      // chains: window elements before the second filter's output
+    sm_u32 cval_f64_lo, cval_f64_hi;  // float64 exact cval bits (little-endian)
 };
 
 #ifndef __METAL_VERSION__
-static_assert(sizeof(SMNdimageTilesParams) == 88,
+static_assert(sizeof(SMNdimageTilesParams) == 96,
               "SMNdimageTilesParams layout changed: update minmax_tiles_kernels.h and the kernels together");
 #endif
 

@@ -12,7 +12,7 @@
 
 namespace sm::detail::ndimage::tiles {
 
-enum class Value : uint8_t { Float32, Int8, UInt8, Int16, UInt16 };
+enum class Value : uint8_t { Float32, Float64, Int8, UInt8, Int16, UInt16 };
 enum class Store : uint8_t { Native, Float32, Float64, Int32, UInt32 };
 
 struct Params { // mirrored in the kernel text; three axes, slowest first
@@ -31,6 +31,7 @@ static_assert(sizeof(Params) == 64);
 // to 1 when -0 occurs in a tile with a zero result.
 // When `native_float` is true (for Value::Float32 on finite inputs), emits a
 // pure native-float kernel without key()/bits() conversion or zero-sign scan.
-std::string kernel_source(const Program&, Value, Store, bool native_float = false);
+std::string kernel_source(const Program&, Value, Store, bool native_float = false,
+                          const Window* window = nullptr, uint32_t rank = 0);
 
 } // namespace sm::detail::ndimage::tiles

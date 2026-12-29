@@ -702,7 +702,8 @@ std::unique_ptr<Program> build(const Window& window, uint32_t rank, std::array<u
     return builder.program(mirrored);
 }
 
-std::unique_ptr<Program> build_for_gpu(const Window& window, uint32_t rank, bool wide, std::array<uint32_t, 3> room) {
+std::unique_ptr<Program> build_for_gpu(const Window& window, uint32_t rank, bool wide, std::array<uint32_t, 3> room,
+                                       bool wide64) {
     const uint32_t size = static_cast<uint32_t>(window.taps.size());
     const bool extreme = rank == 0 || rank + 1 == size;
     // Eight outputs per thread, spread over the axes along which windows
@@ -736,11 +737,12 @@ std::unique_ptr<Program> build_for_gpu(const Window& window, uint32_t rank, bool
             for (int i = 0; i < Points::words; ++i) all.bits[i] |= points.bits[i];
         return static_cast<uint32_t>(all.count());
     };
-    const std::array<uint32_t, 3> tile = extreme || loads(large) <= (wide ? 84 : 200) ? large : small;
+    const uint32_t max_large_loads = wide64 ? 72u : wide ? 84u : 200u;
+    const std::array<uint32_t, 3> tile = extreme || loads(large) <= max_large_loads ? large : small;
     if (!extreme && loads(tile) > 256) return nullptr;
     Search search;
     search.effort = extreme ? 50'000 : size <= 9 ? 300'000 : 1'500'000;
-    search.registers = wide ? 60 : 120;
+    search.registers = wide64 ? 36 : wide ? 60 : 120;
     return build(window, rank, tile, search);
 }
 
