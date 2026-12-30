@@ -1762,7 +1762,11 @@ void run_stage(const array::Shape& shape, std::vector<Chain> chains, std::vector
     st.ring_rows = st.down ? st.down->taps.size + 1 : 0;
     st.cuts = {0};
     if (st.down) {
-        constexpr int64_t ring_bytes = 112 << 10;
+        // Leave L1 space for entering rows on single vertical FIR passes.
+        // Unpaired taps read every row of the ring for each output pair.
+        const bool vertical = !st.across && st.chains.size() == 1 && floats &&
+                              st.down->taps.symmetry == Symmetry::none;
+        const int64_t ring_bytes = (vertical ? 96 : 112) << 10;
         const int64_t max_pitch = ring_bytes / static_cast<int64_t>(8 * st.ring_rows);
         const int64_t halo = overlap ? st.before + st.after : 0;
         const int64_t fit = (max_pitch - halo) & ~int64_t{15};

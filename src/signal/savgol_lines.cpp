@@ -533,13 +533,32 @@ SM_INLINE void single_stride4_2(const float* a, const float* b, float32x4_t w,
     }
 }
 
-template <bool Odd, bool Stream, class T>
+template <bool Odd, bool Stream, size_t Window = 0, class T>
 SM_INLINE void single_outputs(const float* x, const float* w, size_t taps, T* out,
                               float32x4_t& out_peak, float32x4_t& in_peak) noexcept {
+    if constexpr (Window != 0) taps = Window;
     const size_t half = taps / 2;
     float32x4_t sum[8], other[8];
     SM_UNROLL for (size_t i = 0; i < 8; ++i) sum[i] = other[i] = vdupq_n_f32(0.0f);
-    for (size_t m = 0; m < 4 && m < half; ++m) {
+    if constexpr (Window == 31 || Window == 51) {
+        // Each vector holds one stride-four group. Preserve the two sums
+        // and their tap order, including the shorter group at the end.
+        const auto packed = vld4q_f32(w);
+        if constexpr (Window == 31) {
+            single_stride4_4<Odd, true>(x, x + 30, packed.val[0], sum, other, in_peak);
+            single_stride4_4<Odd, false>(x + 1, x + 29, packed.val[1], sum, other, in_peak);
+            single_stride4_4<Odd, false>(x + 2, x + 28, packed.val[2], sum, other, in_peak);
+            single_stride4_3<Odd, false>(x + 3, x + 27, packed.val[3], sum, other, in_peak);
+        } else {
+            const auto rest = vld4q_f32(w + 16);
+            single_stride4_4<Odd, true>(x, x + 50, packed.val[0], sum, other, in_peak);
+            single_stride4_3<Odd, false>(x + 16, x + 34, rest.val[0], sum, other, in_peak);
+            SM_UNROLL for (size_t m = 1; m < 4; ++m) {
+                single_stride4_4<Odd, false>(x + m, x + 50 - m, packed.val[m], sum, other, in_peak);
+                single_stride4_2<Odd, false>(x + m + 16, x + 34 - m, rest.val[m], sum, other, in_peak);
+            }
+        }
+    } else for (size_t m = 0; m < 4 && m < half; ++m) {
         size_t k = m;
         bool tracked = (m != 0);
         for (; k + 12 < half; k += 16) {
@@ -612,7 +631,7 @@ inline float largest_tail(const float* x, size_t n) noexcept {
 }
 
 template <bool Odd, bool Stream, class T>
-void single_run(const float* x, size_t samples, const float* w, size_t taps, T* out, size_t n,
+void single_run(const float* x, size_t samples, const float* __restrict__ w, size_t taps, T* out, size_t n,
                 float& in_max, float& out_max) noexcept { // n >= single_block
     float32x4_t out_peak = vdupq_n_f32(0.0f), in_peak = vdupq_n_f32(0.0f);
     size_t at = 0;
@@ -626,8 +645,18 @@ void single_run(const float* x, size_t samples, const float* w, size_t taps, T* 
             at = (step + single_block <= n) ? step : single_block;
         }
     }
-    for (; at + single_block <= n; at += single_block)
-        single_outputs<Odd, Stream>(x + at, w, taps, out + at, out_peak, in_peak);
+    // Hoist the weights and omit the variable tap loop on common windows.
+    // Keep each loop out of line so it gets its own register allocation.
+    const auto bulk = [&]<size_t Window>() __attribute__((noinline)) {
+        for (; at + single_block <= n; at += single_block)
+            single_outputs<Odd, Stream, Window>(x + at, w, taps, out + at, out_peak, in_peak);
+    };
+    switch (taps) {
+    case 15: bulk.template operator()<15>(); break;
+    case 31: bulk.template operator()<31>(); break;
+    case 51: bulk.template operator()<51>(); break;
+    default: bulk.template operator()<0>(); break;
+    }
     if (at < n)
         single_outputs<Odd, false>(x + n - single_block, w, taps, out + n - single_block, out_peak, in_peak);
     // Cover the trailing taps - 1 input samples not reached by x + at (for m = 0).
