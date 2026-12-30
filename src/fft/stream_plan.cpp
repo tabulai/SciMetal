@@ -587,11 +587,9 @@ private:
         }
         const double lines = std::max(run(in, in_bytes), out == 1 ? 1.0 : run(out, out_bytes));
         // Unpadded mega-stride result writes contend on GPU TLB/DRAM banks;
-        // c2c 32-pt passes run via zero-TG coalesced sm_fft_simd32, while r2c odd-row
-        // strides still favor <= 16-stream zero-TG final digits.
-        const uint32_t tlb_limit = (request_.transform == Transform::c2c) ? 64u : 32u;
+        // 32-pt passes run via zero-TG coalesced sm_fft_simd32 across all transforms.
         const double result_tlb =
-            (step.to == Slot::result && out * out_bytes >= (uint64_t{2} << 20) && size >= tlb_limit) ? 1.55 : 1.0;
+            (step.to == Slot::result && out * out_bytes >= (uint64_t{2} << 20) && size >= 64u) ? 1.55 : 1.0;
         // Zero-TG simd_shuffle_xor passes (sm_fft_simd32 / sm_fft_simd64) avoid all
         // threadgroup memory and barriers on large-stride stages (stride >= 512 points).
         const double simd_bonus = (in >= 512 && out > 1 && (size == 32 || size == 64)) ? 0.88 : 1.0;
@@ -724,6 +722,7 @@ private:
                 if (band >= 0 && !steps_.front().hidden) continue; // nothing gained
                 const uint32_t max_bands =
                     band == no_band ? 1u
+                    : (request_.transform == Transform::r2c && request_.wide && !exact_ && band_extent() * band_inner() < rows_ * in_row_) ? 4u
                     : (band < static_cast<int32_t>(first_row_digit_) && digits_[static_cast<size_t>(band)].axis < 0 &&
                        rows_ * row_work_ * 8 >= (uint64_t{256} << 20)) ? 32u : 16u;
                 for (uint32_t bands = band == no_band ? 1 : 2; bands <= max_bands; bands *= 2) {

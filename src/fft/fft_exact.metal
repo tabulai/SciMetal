@@ -382,6 +382,36 @@ SM_FFT_EXACT(1024)
 SM_FFT_EXACT(2048)
 SM_FFT_EXACT(4096)
 
+// Single-group exact pass (Q2 == Q3 == Q4 == 1, !pair_spectrum): ZERO threadgroup memory!
+template <uint A, uint B>
+static inline void first_group_direct(uint t, thread const Group& g, Source in, Target out,
+                                      constant MSFFTPassParams& p, Roots roots) {
+  constexpr uint Q = A * B;
+  for (uint u = t; u < W; u += fc_threads) {
+    const Column c = column_of(u, in_b_first);
+    const bool present = live(g, c, p);
+    const uint at = at_column(g.in, p.in, c), key = at_column(g.point, p.point, c);
+    float2 v[Q];
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < Q; ++r) v[r] = present ? load_point(in, at, r, key, p) : float2(0.0f);
+    transform<A, B>(v, {fc_g1, fc_prior, 1u}, {at_column(g.prior, p.prior, c), 1u, 0u, key}, p, roots);
+    store_outputs<Q>(v, c, 0u, 1u, g, out, p);
+  }
+}
+
+[[kernel]] void sm_fft_exact_0(Source in [[buffer(0)]], Target out [[buffer(1)]],
+                               constant MSFFTPassParams& p [[buffer(2)]], Roots roots [[buffer(3)]],
+                               uint3 group [[threadgroup_position_in_grid]],
+                               uint t [[thread_index_in_threadgroup]]) {
+  const Group g = group_of(group, p);
+  switch (fc_g1 & 255u) {
+#define SM_DIRECT(A, B) case A | B << 4: first_group_direct<A, B>(t, g, in, out, p, roots); break;
+    SM_GROUPS(SM_DIRECT)
+#undef SM_DIRECT
+    default: break;
+  }
+}
+
 #ifndef SM_FFT_SHARED
 [[kernel]] void sm_fft_exact_roots(device float2* roots [[buffer(0)]], uint i [[thread_position_in_grid]]) {
   if (i == 0u || i >= 2u * SM_FFT_ROOTS) return;
