@@ -1,0 +1,507 @@
+run,precision,device,workload,v0.1.3_ms,routing_ms,final_ms,speedup_vs_v0.1.3,speedup_vs_routing,v0.1.3_engine,final_engine,same_bytes_as_v0.1.3
+broad,strict,auto,ndimage.gaussian_filter s3 4096x4096 f8,3.8202495,3.8600420,3.8565630,0.990584,1.000902,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_filter s10 4096x4096 f8,12.8941250,10.9677915,10.9070000,1.182188,1.005574,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_filter1d s3 ax-1 4096x4096 f8,1.7021875,1.6958750,1.6962500,1.003500,0.999779,cpu,cpu,True
+broad,strict,auto,ndimage.uniform_filter 9 4096x4096 f8,1.7385830,1.6647290,1.7244375,1.008203,0.965375,cpu,cpu,True
+broad,strict,auto,ndimage.uniform_filter1d 9 ax0 4096x4096 f8,1.0410420,1.0403745,1.0571040,0.984806,0.984174,cpu,cpu,True
+broad,strict,auto,ndimage.correlate1d 9t ax-1 4096x4096 f8,1.0277920,1.0328335,1.0084375,1.019193,1.024192,cpu,cpu,True
+broad,strict,auto,ndimage.convolve1d 9t ax0 4096x4096 f8,1.2205415,1.3301455,1.2024585,1.015038,1.106188,cpu,cpu,True
+broad,strict,auto,ndimage.sobel  4096x4096 f8,1.4292085,1.4148960,1.4232500,1.004187,0.994130,cpu,cpu,True
+broad,strict,auto,ndimage.prewitt  4096x4096 f8,1.4686250,1.4122915,1.4155000,1.037531,0.997733,cpu,cpu,True
+broad,strict,auto,ndimage.laplace  4096x4096 f8,1.7686660,1.2875415,1.2943540,1.366447,0.994737,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_laplace s3 4096x4096 f8,7.5081665,7.3643335,7.1236455,1.053978,1.033787,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_gradient_magnitude s3 4096x4096 f8,7.6330210,7.2020205,7.1939375,1.061035,1.001124,cpu,cpu,True
+broad,strict,auto,ndimage.correlate 5x5 4096x4096 f8,1.7368540,1.8740840,1.6538125,1.050212,1.133190,cpu,cpu,True
+broad,strict,auto,ndimage.convolve 5x5 4096x4096 f8,1.7080000,1.8786460,1.6935000,1.008562,1.109327,cpu,cpu,True
+broad,strict,auto,ndimage.minimum_filter 15 4096x4096 f8,2.4099170,1.4658960,1.4616460,1.648769,1.002908,cpu,cpu,True
+broad,strict,auto,ndimage.maximum_filter 101 4096x4096 f8,4.5761460,2.2868750,2.3377500,1.957500,0.978238,cpu,gpu,True
+broad,strict,auto,ndimage.minimum_filter1d 15 ax-1 4096x4096 f8,1.3853960,1.0879585,1.0837915,1.278286,1.003845,cpu,cpu,True
+broad,strict,auto,ndimage.maximum_filter1d 15 ax0 4096x4096 f8,1.7075630,1.6146460,1.6728750,1.020736,0.965192,cpu,cpu,True
+broad,strict,auto,ndimage.maximum_filter disk5 4096x4096 f8,1.9232085,1.3753130,1.3622710,1.411766,1.009574,cpu,cpu,True
+broad,strict,auto,ndimage.median_filter 3x3 4096x4096 f8,2.6083540,1.5221460,1.5245000,1.710957,0.998456,cpu,gpu,True
+broad,strict,auto,ndimage.median_filter 5x5 4096x4096 f8,5.1867915,2.5821665,2.4968330,2.077348,1.034177,cpu,gpu,True
+broad,strict,auto,ndimage.median_filter 7x7 4096x4096 f8,9.2153955,4.0647920,4.1407500,2.225538,0.981656,cpu,gpu,True
+broad,strict,auto,ndimage.percentile_filter p25 5x5 4096x4096 f8,5.5953130,2.3425000,2.3837710,2.347253,0.982687,cpu,gpu,True
+broad,strict,auto,ndimage.rank_filter r3 3x3 4096x4096 f8,2.5452290,1.5109585,1.4784165,1.721591,1.022011,cpu,gpu,True
+broad,strict,auto,ndimage.grey_erosion 15 4096x4096 f8,2.4476880,1.4726045,1.4730625,1.661632,0.999689,cpu,cpu,True
+broad,strict,auto,ndimage.grey_dilation disk7 4096x4096 f8,2.4967920,2.2775630,2.3007295,1.085218,0.989931,cpu,gpu,True
+broad,strict,auto,ndimage.grey_opening 15 4096x4096 f8,4.4677710,2.3840835,2.3861875,1.872347,0.999118,cpu,gpu,True
+broad,strict,auto,ndimage.grey_closing 15 4096x4096 f8,4.3440205,2.4097295,2.3772915,1.827298,1.013645,cpu,gpu,True
+broad,strict,auto,ndimage.morphological_gradient 15 4096x4096 f8,4.4488335,2.7943125,2.7702295,1.605944,1.008694,cpu,gpu,True
+broad,strict,auto,ndimage.morphological_laplace 15 4096x4096 f8,4.4630835,3.2104585,3.1920830,1.398173,1.005757,cpu,gpu,True
+broad,strict,auto,ndimage.white_tophat 15 4096x4096 f8,5.7766250,2.8035830,2.8262295,2.043933,0.991987,cpu,gpu,True
+broad,strict,auto,ndimage.black_tophat 15 4096x4096 f8,5.6579165,2.8206875,2.8185410,2.007392,1.000762,cpu,gpu,True
+broad,strict,auto,ndimage.gaussian_filter s3 4096x4096 f4,3.7013330,2.8495830,2.8689375,1.290141,0.993254,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_filter s10 4096x4096 f4,10.3658960,5.2027920,5.3285000,1.945368,0.976408,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_filter1d s3 ax-1 4096x4096 f4,1.5774585,1.5680420,1.5685625,1.005671,0.999668,cpu,cpu,True
+broad,strict,auto,ndimage.uniform_filter 9 4096x4096 f4,1.4758125,1.4301455,1.4088125,1.047558,1.015143,cpu,cpu,True
+broad,strict,auto,ndimage.uniform_filter1d 9 ax0 4096x4096 f4,0.7745830,0.7640210,0.7771665,0.996676,0.983085,cpu,cpu,True
+broad,strict,auto,ndimage.correlate1d 9t ax-1 4096x4096 f4,0.6652500,0.6530620,0.6578750,1.011210,0.992684,cpu,cpu,True
+broad,strict,auto,ndimage.convolve1d 9t ax0 4096x4096 f4,0.9858545,0.9867920,0.9358955,1.053381,1.054383,cpu,cpu,True
+broad,strict,auto,ndimage.sobel  4096x4096 f4,1.1575420,0.9538130,0.9541455,1.213171,0.999652,cpu,cpu,True
+broad,strict,auto,ndimage.prewitt  4096x4096 f4,1.1568335,0.9544790,0.9567500,1.209128,0.997626,cpu,cpu,True
+broad,strict,auto,ndimage.laplace  4096x4096 f4,1.3626040,0.7172500,0.7326665,1.859788,0.978958,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_laplace s3 4096x4096 f4,7.4094170,3.7234585,3.9389165,1.881080,0.945300,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_gradient_magnitude s3 4096x4096 f4,7.4428130,4.3709160,4.0726670,1.827503,1.073232,cpu,cpu,True
+broad,strict,auto,ndimage.correlate 5x5 4096x4096 f4,1.5322915,1.7290415,1.5306455,1.001075,1.129616,cpu,cpu,True
+broad,strict,auto,ndimage.convolve 5x5 4096x4096 f4,1.5383755,1.7307500,1.5303335,1.005255,1.130963,cpu,cpu,True
+broad,strict,auto,ndimage.minimum_filter 15 4096x4096 f4,0.9686880,0.7369585,0.7375205,1.313439,0.999238,cpu,cpu,True
+broad,strict,auto,ndimage.maximum_filter 101 4096x4096 f4,2.1101040,1.1691460,1.1787290,1.790152,0.991870,cpu,gpu,True
+broad,strict,auto,ndimage.minimum_filter1d 15 ax-1 4096x4096 f4,0.6600630,0.6106875,0.6173540,1.069181,0.989201,cpu,cpu,True
+broad,strict,auto,ndimage.maximum_filter1d 15 ax0 4096x4096 f4,0.8292500,0.7690410,0.7539170,1.099922,1.020061,cpu,cpu,True
+broad,strict,auto,ndimage.maximum_filter disk5 4096x4096 f4,0.9429790,0.8430410,0.8033750,1.173772,1.049374,cpu,gpu,True
+broad,strict,auto,ndimage.median_filter 3x3 4096x4096 f4,1.1622915,0.6886045,0.6834585,1.700603,1.007529,cpu,cpu,True
+broad,strict,auto,ndimage.median_filter 5x5 4096x4096 f4,2.4140415,1.0137080,1.0252915,2.354493,0.988702,cpu,gpu,True
+broad,strict,auto,ndimage.median_filter 7x7 4096x4096 f4,4.6221880,1.6588750,1.6756670,2.758417,0.989979,cpu,gpu,True
+broad,strict,auto,ndimage.percentile_filter p25 5x5 4096x4096 f4,2.6087710,0.9459370,0.9585625,2.721545,0.986829,cpu,gpu,True
+broad,strict,auto,ndimage.rank_filter r3 3x3 4096x4096 f4,1.1953125,1.0297085,1.0356045,1.154217,0.994307,cpu,cpu,True
+broad,strict,auto,ndimage.grey_erosion 15 4096x4096 f4,0.9804790,0.7285415,0.7392495,1.326317,0.985515,cpu,cpu,True
+broad,strict,auto,ndimage.grey_dilation disk7 4096x4096 f4,1.1905630,0.8798335,0.8727920,1.364086,1.008068,cpu,gpu,True
+broad,strict,auto,ndimage.grey_opening 15 4096x4096 f4,2.4503960,1.3192085,1.3249165,1.849472,0.995692,cpu,gpu,True
+broad,strict,auto,ndimage.grey_closing 15 4096x4096 f4,2.4654165,1.3293750,1.3228125,1.863769,1.004961,cpu,gpu,True
+broad,strict,auto,ndimage.morphological_gradient 15 4096x4096 f4,2.4326665,1.1153540,1.1210000,2.170086,0.994963,cpu,gpu,True
+broad,strict,auto,ndimage.morphological_laplace 15 4096x4096 f4,2.3771670,1.1674795,1.1641870,2.041912,1.002828,cpu,gpu,True
+broad,strict,auto,ndimage.white_tophat 15 4096x4096 f4,3.1020620,1.4770415,1.4854165,2.088345,0.994362,cpu,gpu,True
+broad,strict,auto,ndimage.black_tophat 15 4096x4096 f4,3.0925625,1.4803750,1.4902285,2.075227,0.993388,cpu,gpu,True
+broad,strict,auto,ndimage.gaussian_filter s3 1024x1024 f8,0.3016250,0.2933335,0.2925420,1.031049,1.002706,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_filter s10 1024x1024 f8,1.0471460,0.9644165,0.9945000,1.052937,0.969750,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_filter1d s3 ax-1 1024x1024 f8,0.1356040,0.1301460,0.1298750,1.044112,1.002087,cpu,cpu,True
+broad,strict,auto,ndimage.uniform_filter 9 1024x1024 f8,0.1812295,0.1665625,0.1620415,1.118414,1.027900,cpu,cpu,True
+broad,strict,auto,ndimage.uniform_filter1d 9 ax0 1024x1024 f8,0.1241665,0.1201875,0.1202290,1.032750,0.999655,cpu,cpu,True
+broad,strict,auto,ndimage.correlate1d 9t ax-1 1024x1024 f8,0.0752500,0.0680000,0.0677500,1.110701,1.003690,cpu,cpu,True
+broad,strict,auto,ndimage.convolve1d 9t ax0 1024x1024 f8,0.0965415,0.0882505,0.0892085,1.082201,0.989261,cpu,cpu,True
+broad,strict,auto,ndimage.sobel  1024x1024 f8,0.1045205,0.0983120,0.0970420,1.077065,1.013087,cpu,cpu,True
+broad,strict,auto,ndimage.prewitt  1024x1024 f8,0.1046250,0.0984165,0.0974585,1.073534,1.009830,cpu,cpu,True
+broad,strict,auto,ndimage.laplace  1024x1024 f8,0.1256460,0.0798545,0.0824790,1.523370,0.968180,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_laplace s3 1024x1024 f8,0.6618540,0.4949795,0.4946870,1.337925,1.000591,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_gradient_magnitude s3 1024x1024 f8,0.6363330,0.5483335,0.5505835,1.155743,0.995913,cpu,cpu,True
+broad,strict,auto,ndimage.correlate 5x5 1024x1024 f8,0.1361665,0.1457715,0.1278960,1.064666,1.139766,cpu,cpu,True
+broad,strict,auto,ndimage.convolve 5x5 1024x1024 f8,0.1362915,0.1483545,0.1288955,1.057380,1.150967,cpu,cpu,True
+broad,strict,auto,ndimage.minimum_filter 15 1024x1024 f8,0.1547285,0.1204170,0.1198960,1.290523,1.004345,cpu,cpu,True
+broad,strict,auto,ndimage.maximum_filter 101 1024x1024 f8,0.3347295,0.1750415,0.1958125,1.709439,0.893924,cpu,cpu,True
+broad,strict,auto,ndimage.minimum_filter1d 15 ax-1 1024x1024 f8,0.1010420,0.0669580,0.0615205,1.642412,1.088385,cpu,cpu,True
+broad,strict,auto,ndimage.maximum_filter1d 15 ax0 1024x1024 f8,0.1221875,0.0957080,0.0969995,1.259671,0.986685,cpu,cpu,True
+broad,strict,auto,ndimage.maximum_filter disk5 1024x1024 f8,0.1416040,0.1038125,0.1056255,1.340623,0.982836,cpu,cpu,True
+broad,strict,auto,ndimage.median_filter 3x3 1024x1024 f8,0.1571250,0.0963125,0.0961040,1.634948,1.002170,cpu,cpu,True
+broad,strict,auto,ndimage.median_filter 5x5 1024x1024 f8,0.3239995,0.2930625,0.3130210,1.035073,0.936239,cpu,cpu,True
+broad,strict,auto,ndimage.median_filter 7x7 1024x1024 f8,0.5946460,0.5191870,0.5413330,1.098485,0.959090,cpu,gpu,True
+broad,strict,auto,ndimage.percentile_filter p25 5x5 1024x1024 f8,0.3304375,0.3068955,0.3067290,1.077295,1.000543,cpu,cpu,True
+broad,strict,auto,ndimage.rank_filter r3 3x3 1024x1024 f8,0.1710415,0.1529380,0.1528545,1.118982,1.000546,cpu,cpu,True
+broad,strict,auto,ndimage.grey_erosion 15 1024x1024 f8,0.1525415,0.1152915,0.1228340,1.241851,0.938596,cpu,cpu,True
+broad,strict,auto,ndimage.grey_dilation disk7 1024x1024 f8,0.1582705,0.1468545,0.1372920,1.152802,1.069651,cpu,cpu,True
+broad,strict,auto,ndimage.grey_opening 15 1024x1024 f8,0.3829170,0.2388335,0.2329375,1.643862,1.025312,cpu,cpu,True
+broad,strict,auto,ndimage.grey_closing 15 1024x1024 f8,0.4225830,0.2313960,0.2287290,1.847527,1.011660,cpu,cpu,True
+broad,strict,auto,ndimage.morphological_gradient 15 1024x1024 f8,0.3763335,0.2390625,0.2575210,1.461370,0.928322,cpu,cpu,True
+broad,strict,auto,ndimage.morphological_laplace 15 1024x1024 f8,0.3712295,0.2468130,0.2601455,1.427007,0.948750,cpu,cpu,True
+broad,strict,auto,ndimage.white_tophat 15 1024x1024 f8,0.5489165,0.2444790,0.2483540,2.210218,0.984397,cpu,cpu,True
+broad,strict,auto,ndimage.black_tophat 15 1024x1024 f8,0.5583330,0.2460210,0.2500210,2.233144,0.984001,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_filter s3 4096x4096 u1,3.9609165,2.0688955,2.0881670,1.896839,0.990771,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_filter s3 4096x4096 u2,4.0335415,2.9811875,2.9776665,1.354598,1.001182,cpu,cpu,True
+broad,strict,auto,ndimage.median_filter 3x3 4096x4096 u1,0.2953960,0.2233125,0.2232290,1.323287,1.000374,cpu,cpu,True
+broad,strict,auto,ndimage.minimum_filter 15 4096x4096 u1,0.2364995,0.1942500,0.1991875,1.187321,0.975212,cpu,cpu,True
+broad,strict,auto,ndimage.correlate 5x5 4096x4096 u1,1.5270420,1.7161880,1.5297915,0.998203,1.121844,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_filter s2 512x512x512 f8,31.1832915,29.0296670,29.1329165,1.070380,0.996456,cpu,cpu,True
+broad,strict,auto,ndimage.gaussian_filter s2 256x256x256 f4,3.8000625,2.7613540,2.7700835,1.371822,0.996849,cpu,cpu,True
+broad,strict,auto,ndimage.median_filter 3x3x3 256x256x256 f4,4.2132080,1.4732290,1.5171045,2.777138,0.971079,cpu,gpu,True
+broad,strict,auto,ndimage.distance_transform_edt random 2048,0.2700000,0.1953330,0.1980625,1.363206,0.986219,cpu,cpu,True
+broad,strict,auto,ndimage.distance_transform_edt solid 2048,0.3962290,0.2090625,0.2120210,1.868820,0.986046,cpu,cpu,True
+broad,strict,auto,ndimage.label random 2048,0.2492290,0.2109585,0.2092915,1.190822,1.007965,cpu,cpu,True
+broad,strict,auto,fft.fft 16777216 c8,3.5766670,3.0171665,2.6368130,1.356436,1.144247,gpu,gpu,True
+broad,strict,auto,fft.fft 1048576 c8,0.5304790,0.3154375,0.3177295,1.669593,0.992786,gpu,gpu,True
+broad,strict,auto,fft.fft 4096x4096 c8,1.6519160,1.0406465,1.0519375,1.570356,0.989266,gpu,gpu,True
+broad,strict,auto,fft.ifft 16777216 c8,3.5833755,2.4489585,2.4672290,1.452389,0.992595,gpu,gpu,True
+broad,strict,auto,fft.fft2 4096x4096 c8,2.4478960,1.9070415,1.9837500,1.233974,0.961332,gpu,gpu,True
+broad,strict,auto,fft.ifft2 4096x4096 c8,2.4512920,1.9362705,1.9262290,1.272586,1.005213,gpu,gpu,True
+broad,strict,auto,fft.fftn 256x256x256 c8,2.3903540,1.8642085,1.9173125,1.246721,0.972303,gpu,gpu,True
+broad,strict,auto,fft.ifftn 256x256x256 c8,2.4986250,1.8857080,1.8516665,1.349393,1.018384,gpu,gpu,True
+broad,strict,auto,fft.fft 16777216 c16,26.9862505,13.2710415,13.2567285,2.035664,1.001080,scipy,scipy,True
+broad,strict,auto,fft.fft 1048576 c16,2.0117915,1.6884375,1.7098125,1.176615,0.987499,scipy,scipy,True
+broad,strict,auto,fft.fft 4096x4096 c16,5.0138535,3.8363545,3.8666040,1.296707,0.992177,scipy,scipy,True
+broad,strict,auto,fft.ifft 16777216 c16,27.0956250,13.1705205,13.0043125,2.083588,1.012781,scipy,scipy,True
+broad,strict,auto,fft.fft2 4096x4096 c16,16.3498125,9.3973750,9.4558335,1.729072,0.993818,scipy,scipy,True
+broad,strict,auto,fft.ifft2 4096x4096 c16,16.8044790,9.5080840,9.5422500,1.761060,0.996420,scipy,scipy,True
+broad,strict,auto,fft.fftn 256x256x256 c16,13.0169165,13.2596875,12.8047080,1.016573,1.035532,scipy,scipy,True
+broad,strict,auto,fft.ifftn 256x256x256 c16,13.3036040,12.8822500,12.9793750,1.024980,0.992517,scipy,scipy,True
+broad,strict,auto,fft.fft 65536 c16,0.2795000,0.0889375,0.0874370,3.196587,1.017161,scipy,scipy,True
+broad,strict,auto,fft.fft 1000000 c16,2.2044580,1.4941875,1.4884790,1.481014,1.003835,scipy,scipy,True
+broad,strict,auto,fft.fft 1024x1024 c16,0.4147500,0.2515835,0.2495420,1.662045,1.008181,scipy,scipy,True
+broad,strict,auto,fft.fft2 1024x1024 c16,0.9909585,1.0108130,0.9967085,0.994231,1.014151,scipy,scipy,True
+broad,strict,auto,fft.rfft 4194304 f4,0.8709585,0.6966870,0.7072920,1.231399,0.985006,gpu,gpu,True
+broad,strict,auto,fft.rfft 4096x4096 f4,1.2097295,0.6739375,0.6939380,1.743282,0.971178,gpu,gpu,True
+broad,strict,auto,fft.rfft2 4096x4096 f4,1.9074795,1.3655830,1.3703750,1.391940,0.996503,gpu,gpu,True
+broad,strict,auto,fft.rfftn 256x256x256 f4,1.7482500,1.3646665,1.3706250,1.275513,0.995653,gpu,gpu,True
+broad,strict,auto,fft.rfft 4194304 f8,8.3477080,3.4588750,3.5160000,2.374206,0.983753,scipy,scipy,True
+broad,strict,auto,fft.rfft 4096x4096 f8,2.6506040,2.4222085,2.4523125,1.080859,0.987724,scipy,scipy,True
+broad,strict,auto,fft.rfft2 4096x4096 f8,7.4223540,5.8917085,5.8799995,1.262305,1.001991,scipy,scipy,True
+broad,strict,auto,fft.rfftn 256x256x256 f8,6.4148540,6.7457295,6.2767080,1.022009,1.074724,scipy,scipy,True
+broad,strict,auto,fft.rfft 3000000 f8,5.3230630,5.2266660,5.2245835,1.018849,1.000399,scipy,scipy,True
+broad,strict,auto,fft.irfft 4194304 c8,0.8779580,0.7405835,0.7397705,1.186798,1.001099,gpu,gpu,True
+broad,strict,auto,fft.irfft2 4096x4096 c8,1.7049375,1.2822080,1.2963540,1.315179,0.989088,gpu,gpu,True
+broad,strict,auto,fft.irfftn 256x256x256 c8,1.8290420,1.5110205,1.5158335,1.206625,0.996825,gpu,gpu,True
+broad,strict,auto,fft.irfft 4194304 c16,14.7328755,13.9288125,12.9580625,1.136966,1.074915,scipy,scipy,True
+broad,strict,auto,fft.irfft2 4096x4096 c16,18.1309375,8.5190835,8.4796045,2.138182,1.004656,scipy,scipy,True
+broad,strict,auto,fft.irfftn 256x256x256 c16,7.9913960,8.0485210,8.0336250,0.994743,1.001854,scipy,scipy,True
+broad,strict,auto,signal.fftconvolve 4096^2 x 4096^2 f8,170.9977920,44.1564795,44.5518540,3.838175,0.991126,scipy,cpu,False
+broad,strict,auto,signal.fftconvolve 2^20 x 2^20 f8,21.8160000,2.3122710,2.3635835,9.230053,0.978290,scipy,cpu,False
+broad,strict,auto,signal.oaconvolve 2^24 x 1025 f8,43.2233125,4.9298330,4.8973335,8.825887,1.006636,scipy,cpu,False
+broad,strict,auto,signal.oaconvolve 4096^2 x 65^2 f8,63.8767295,10.7818745,10.5973130,6.027635,1.017416,scipy,cpu,False
+broad,strict,auto,signal.convolve 2^24 x 1025 f8,125.3172915,4.9533960,4.9973335,25.076832,0.991208,scipy,cpu,False
+broad,strict,auto,signal.correlate 2^20 x 63 f8,0.2955210,0.2138540,0.2117500,1.395613,1.009936,cpu,cpu,False
+broad,strict,auto,signal.convolve2d 4096^2 x 5^2 f8,1.9808335,2.0292495,2.0048330,0.988029,1.012179,cpu,cpu,True
+broad,strict,auto,signal.correlate2d 4096^2 x 5^2 f8,2.0046250,1.9682500,1.9842710,1.010258,0.991926,cpu,cpu,True
+broad,strict,auto,signal.fftconvolve 4096^2 x 4096^2 f4,22.9943330,22.7666670,22.9503750,1.001915,0.991995,gpu,gpu,True
+broad,strict,auto,signal.fftconvolve 2^20 x 2^20 f4,1.7628125,1.6077290,1.6338125,1.078956,0.984035,gpu,gpu,True
+broad,strict,auto,signal.oaconvolve 2^24 x 1025 f4,4.8073955,4.9297085,4.9036875,0.980363,1.005306,gpu,gpu,True
+broad,strict,auto,signal.oaconvolve 4096^2 x 65^2 f4,8.0579375,6.5191250,6.6440835,1.212799,0.981193,gpu,gpu,True
+broad,strict,auto,signal.convolve 2^24 x 1025 f4,4.8837290,4.8764375,4.8361045,1.009848,1.008340,gpu,gpu,True
+broad,strict,auto,signal.correlate 2^20 x 63 f4,0.1703540,0.1539590,0.1687500,1.009505,0.912350,cpu,cpu,True
+broad,strict,auto,signal.convolve2d 4096^2 x 5^2 f4,1.1668335,1.1213955,1.1195000,1.042281,1.001693,cpu,cpu,True
+broad,strict,auto,signal.correlate2d 4096^2 x 5^2 f4,1.1723750,1.1111045,1.1110625,1.055184,1.000038,cpu,cpu,True
+broad,strict,auto,signal.choose_conv_method 4096^2 x 65^2,0.0021670,0.0024585,0.0024375,0.889026,1.008615,cpu,cpu,True
+broad,strict,auto,signal.savgol_filter 64x65536 31 f4,1.0096045,0.5989165,0.6091670,1.657353,0.983173,cpu,cpu,True
+broad,strict,auto,signal.savgol_filter 4096x4096 31 f4,7.3257290,4.5465205,4.5398125,1.613663,1.001478,cpu,cpu,True
+broad,strict,auto,signal.freqz_sos 24x65536,0.1853335,0.1053125,0.1054585,1.757407,0.998616,cpu,cpu,True
+broad,strict,auto,special.voigt_profile 2^20,4.4263960,0.0859375,0.0845000,52.383385,1.017012,cpu,cpu,True
+broad,strict,auto,special.voigt_profile 2^24,67.4710415,1.0670000,1.0496875,64.277265,1.016493,cpu,cpu,True
+broad,fast,auto,ndimage.gaussian_filter s3 4096x4096 f8,1.8320000,1.4497085,1.4830000,1.235334,0.977551,gpu,gpu,True
+broad,fast,auto,ndimage.gaussian_filter s10 4096x4096 f8,3.0671460,2.5681040,2.5487915,1.203373,1.007577,gpu,gpu,True
+broad,fast,auto,ndimage.gaussian_filter1d s3 ax-1 4096x4096 f8,1.5045205,1.0131870,1.0238545,1.469467,0.989581,gpu,gpu,True
+broad,fast,auto,ndimage.uniform_filter 9 4096x4096 f8,1.4405415,1.1400835,1.1409375,1.262595,0.999251,gpu,gpu,True
+broad,fast,auto,ndimage.uniform_filter1d 9 ax0 4096x4096 f8,1.2588750,1.0423535,1.0438335,1.206011,0.998582,gpu,gpu,True
+broad,fast,auto,ndimage.correlate1d 9t ax-1 4096x4096 f8,1.0536875,1.0166045,1.0387085,1.014421,0.978720,cpu,cpu,True
+broad,fast,auto,ndimage.convolve1d 9t ax0 4096x4096 f8,1.2066665,1.0556665,1.0607290,1.137582,0.995227,cpu,gpu,False
+broad,fast,auto,ndimage.sobel  4096x4096 f8,1.4622085,1.1327085,1.1133335,1.313361,1.017403,cpu,gpu,False
+broad,fast,auto,ndimage.prewitt  4096x4096 f8,1.4610210,1.1216465,1.1401250,1.281457,0.983793,cpu,gpu,False
+broad,fast,auto,ndimage.laplace  4096x4096 f8,1.3600000,1.2321665,1.2529170,1.085467,0.983438,gpu,gpu,True
+broad,fast,auto,ndimage.gaussian_laplace s3 4096x4096 f8,2.5417500,1.9298960,1.9289165,1.317709,1.000508,gpu,gpu,True
+broad,fast,auto,ndimage.gaussian_gradient_magnitude s3 4096x4096 f8,2.5105205,1.9823960,1.9635835,1.278540,1.009581,gpu,gpu,True
+broad,fast,auto,ndimage.correlate 5x5 4096x4096 f8,1.5390630,1.1663330,1.1711045,1.314198,0.995926,gpu,gpu,True
+broad,fast,auto,ndimage.convolve 5x5 4096x4096 f8,1.5576880,1.1652710,1.1767085,1.323767,0.990280,gpu,gpu,True
+broad,fast,auto,ndimage.minimum_filter 15 4096x4096 f8,1.5909375,1.2406670,1.2386250,1.284438,1.001649,gpu,gpu,True
+broad,fast,auto,ndimage.maximum_filter 101 4096x4096 f8,1.8750830,1.4851250,1.4752710,1.271009,1.006679,gpu,gpu,True
+broad,fast,auto,ndimage.minimum_filter1d 15 ax-1 4096x4096 f8,1.4266875,1.1047710,1.0833125,1.316968,1.019808,cpu,cpu,True
+broad,fast,auto,ndimage.maximum_filter1d 15 ax0 4096x4096 f8,1.7577920,1.5827500,1.5794790,1.112894,1.002071,cpu,cpu,True
+broad,fast,auto,ndimage.maximum_filter disk5 4096x4096 f8,1.4904585,1.2829370,1.2561245,1.186553,1.021345,gpu,gpu,True
+broad,fast,auto,ndimage.median_filter 3x3 4096x4096 f8,1.3758125,1.1981250,1.1802705,1.165676,1.015127,gpu,gpu,True
+broad,fast,auto,ndimage.median_filter 5x5 4096x4096 f8,1.4173330,1.1835835,1.2075205,1.173755,0.980177,gpu,gpu,True
+broad,fast,auto,ndimage.median_filter 7x7 4096x4096 f8,2.1135415,1.5776670,1.5842085,1.334131,0.995871,gpu,gpu,True
+broad,fast,auto,ndimage.percentile_filter p25 5x5 4096x4096 f8,1.4155205,1.1751460,1.1975420,1.182022,0.981298,gpu,gpu,True
+broad,fast,auto,ndimage.rank_filter r3 3x3 4096x4096 f8,1.3528540,1.1693755,1.1639170,1.162329,1.004690,gpu,gpu,True
+broad,fast,auto,ndimage.grey_erosion 15 4096x4096 f8,1.5904580,1.2562290,1.2619785,1.260289,0.995444,gpu,gpu,True
+broad,fast,auto,ndimage.grey_dilation disk7 4096x4096 f8,1.4232500,1.1985835,1.1808540,1.205272,1.015014,gpu,gpu,True
+broad,fast,auto,ndimage.grey_opening 15 4096x4096 f8,1.8660205,1.5362290,1.5444795,1.208187,0.994658,gpu,gpu,True
+broad,fast,auto,ndimage.grey_closing 15 4096x4096 f8,1.8556040,1.5512295,1.5577505,1.191207,0.995814,gpu,gpu,True
+broad,fast,auto,ndimage.morphological_gradient 15 4096x4096 f8,1.6011040,1.3062085,1.2962085,1.235221,1.007715,gpu,gpu,True
+broad,fast,auto,ndimage.morphological_laplace 15 4096x4096 f8,1.6569795,1.3460210,1.3218335,1.253546,1.018298,gpu,gpu,True
+broad,fast,auto,ndimage.white_tophat 15 4096x4096 f8,2.0378330,1.7223330,1.7215205,1.183740,1.000472,gpu,gpu,True
+broad,fast,auto,ndimage.black_tophat 15 4096x4096 f8,1.9888960,1.7181460,1.7035205,1.167521,1.008585,gpu,gpu,True
+broad,fast,auto,ndimage.gaussian_filter s3 4096x4096 f4,1.5421670,1.2891870,1.2562710,1.227575,1.026201,gpu,gpu,True
+broad,fast,auto,ndimage.gaussian_filter s10 4096x4096 f4,2.8652295,2.4557290,2.4321460,1.178066,1.009696,gpu,gpu,True
+broad,fast,auto,ndimage.gaussian_filter1d s3 ax-1 4096x4096 f4,1.0694160,0.7405210,0.7395205,1.446094,1.001353,gpu,gpu,True
+broad,fast,auto,ndimage.uniform_filter 9 4096x4096 f4,1.0692915,0.8487290,0.8696250,1.229601,0.975971,gpu,gpu,True
+broad,fast,auto,ndimage.uniform_filter1d 9 ax0 4096x4096 f4,0.7871670,0.6428335,0.6590840,1.194335,0.975344,cpu,gpu,True
+broad,fast,auto,ndimage.correlate1d 9t ax-1 4096x4096 f4,0.6577495,0.5183540,0.5197500,1.265511,0.997314,cpu,gpu,False
+broad,fast,auto,ndimage.convolve1d 9t ax0 4096x4096 f4,0.9456870,0.6658540,0.6501040,1.454670,1.024227,cpu,gpu,False
+broad,fast,auto,ndimage.sobel  4096x4096 f4,0.8006250,0.7196045,0.7480000,1.070354,0.962038,cpu,gpu,True
+broad,fast,auto,ndimage.prewitt  4096x4096 f4,0.8267290,0.7391045,0.7525210,1.098613,0.982171,cpu,gpu,True
+broad,fast,auto,ndimage.laplace  4096x4096 f4,0.9776255,0.9082920,0.9210415,1.061435,0.986158,cpu,gpu,True
+broad,fast,auto,ndimage.gaussian_laplace s3 4096x4096 f4,2.4035000,1.7345625,1.7133335,1.402821,1.012390,gpu,gpu,True
+broad,fast,auto,ndimage.gaussian_gradient_magnitude s3 4096x4096 f4,2.4116665,1.7749375,1.7708545,1.361866,1.002306,gpu,gpu,True
+broad,fast,auto,ndimage.correlate 5x5 4096x4096 f4,1.3412920,0.8421670,0.8440000,1.589209,0.997828,gpu,gpu,True
+broad,fast,auto,ndimage.convolve 5x5 4096x4096 f4,1.3206245,0.8381875,0.8267080,1.597450,1.013886,gpu,gpu,True
+broad,fast,auto,ndimage.minimum_filter 15 4096x4096 f4,0.9954170,0.7217500,0.7208960,1.380805,1.001185,cpu,cpu,True
+broad,fast,auto,ndimage.maximum_filter 101 4096x4096 f4,1.5910625,1.1491665,1.1361875,1.400352,1.011423,gpu,gpu,True
+broad,fast,auto,ndimage.minimum_filter1d 15 ax-1 4096x4096 f4,0.6590000,0.6033120,0.6008540,1.096772,1.004091,cpu,cpu,True
+broad,fast,auto,ndimage.maximum_filter1d 15 ax0 4096x4096 f4,0.8223750,0.7934165,0.7646460,1.075498,1.037626,cpu,cpu,True
+broad,fast,auto,ndimage.maximum_filter disk5 4096x4096 f4,0.9406460,0.8028545,0.7841250,1.199612,1.023886,cpu,cpu,True
+broad,fast,auto,ndimage.median_filter 3x3 4096x4096 f4,1.0047500,0.6946460,0.6768960,1.484349,1.026223,gpu,cpu,True
+broad,fast,auto,ndimage.median_filter 5x5 4096x4096 f4,1.1715830,0.9101875,0.8957920,1.307874,1.016070,gpu,gpu,True
+broad,fast,auto,ndimage.median_filter 7x7 4096x4096 f4,2.0059165,1.4138540,1.4227290,1.409908,0.993762,gpu,gpu,True
+broad,fast,auto,ndimage.percentile_filter p25 5x5 4096x4096 f4,1.1243540,0.8442710,0.8748960,1.285129,0.964996,gpu,gpu,True
+broad,fast,auto,ndimage.rank_filter r3 3x3 4096x4096 f4,0.9713335,0.7982085,0.7681460,1.264517,1.039136,gpu,gpu,True
+broad,fast,auto,ndimage.grey_erosion 15 4096x4096 f4,0.9635835,0.7212295,0.7177920,1.342427,1.004789,cpu,cpu,True
+broad,fast,auto,ndimage.grey_dilation disk7 4096x4096 f4,1.0788960,0.8547290,0.8667495,1.244761,0.986132,gpu,gpu,True
+broad,fast,auto,ndimage.grey_opening 15 4096x4096 f4,1.5225415,1.2000625,1.2313330,1.236499,0.974604,gpu,gpu,True
+broad,fast,auto,ndimage.grey_closing 15 4096x4096 f4,1.5365000,1.2353745,1.2331665,1.245979,1.001791,gpu,gpu,True
+broad,fast,auto,ndimage.morphological_gradient 15 4096x4096 f4,1.3706670,1.0060205,1.0013335,1.368842,1.004681,gpu,gpu,True
+broad,fast,auto,ndimage.morphological_laplace 15 4096x4096 f4,1.4006455,1.0764165,1.0263745,1.364653,1.048756,gpu,gpu,True
+broad,fast,auto,ndimage.white_tophat 15 4096x4096 f4,1.6788335,1.3466875,1.3950625,1.203411,0.965324,gpu,gpu,True
+broad,fast,auto,ndimage.black_tophat 15 4096x4096 f4,1.6595630,1.3650210,1.3967500,1.188160,0.977284,gpu,gpu,True
+broad,fast,auto,ndimage.gaussian_filter s3 1024x1024 f8,0.2941250,0.2911460,0.2900000,1.014224,1.003952,cpu,cpu,True
+broad,fast,auto,ndimage.gaussian_filter s10 1024x1024 f8,0.5700830,0.4982295,0.5010415,1.137796,0.994388,cpu,cpu,True
+broad,fast,auto,ndimage.gaussian_filter1d s3 ax-1 1024x1024 f8,0.1362290,0.1311250,0.1293125,1.053487,1.014016,cpu,cpu,True
+broad,fast,auto,ndimage.uniform_filter 9 1024x1024 f8,0.1807290,0.1678125,0.1700415,1.062852,0.986891,cpu,cpu,True
+broad,fast,auto,ndimage.uniform_filter1d 9 ax0 1024x1024 f8,0.1227080,0.1230000,0.1208545,1.015337,1.017753,cpu,cpu,True
+broad,fast,auto,ndimage.correlate1d 9t ax-1 1024x1024 f8,0.0737705,0.0659585,0.0657085,1.122693,1.003805,cpu,cpu,True
+broad,fast,auto,ndimage.convolve1d 9t ax0 1024x1024 f8,0.0978335,0.0887920,0.0890835,1.098222,0.996728,cpu,cpu,True
+broad,fast,auto,ndimage.sobel  1024x1024 f8,0.1119790,0.0984790,0.0968755,1.155906,1.016552,cpu,cpu,True
+broad,fast,auto,ndimage.prewitt  1024x1024 f8,0.1115835,0.0979585,0.0964795,1.156551,1.015330,cpu,cpu,True
+broad,fast,auto,ndimage.laplace  1024x1024 f8,0.1428330,0.0844790,0.0866040,1.649266,0.975463,cpu,cpu,True
+broad,fast,auto,ndimage.gaussian_laplace s3 1024x1024 f8,0.5919170,0.4938955,0.4967290,1.191630,0.994296,cpu,cpu,True
+broad,fast,auto,ndimage.gaussian_gradient_magnitude s3 1024x1024 f8,0.6153540,0.5481665,0.5464165,1.126163,1.003203,cpu,cpu,True
+broad,fast,auto,ndimage.correlate 5x5 1024x1024 f8,0.1341045,0.1476670,0.1293125,1.037058,1.141939,cpu,cpu,True
+broad,fast,auto,ndimage.convolve 5x5 1024x1024 f8,0.1339380,0.1471660,0.1291460,1.037105,1.139532,cpu,cpu,True
+broad,fast,auto,ndimage.minimum_filter 15 1024x1024 f8,0.1456875,0.1246875,0.1217710,1.196406,1.023951,cpu,cpu,True
+broad,fast,auto,ndimage.maximum_filter 101 1024x1024 f8,0.3401455,0.1873750,0.1860000,1.828739,1.007392,cpu,cpu,True
+broad,fast,auto,ndimage.minimum_filter1d 15 ax-1 1024x1024 f8,0.1035000,0.0658125,0.0660420,1.567185,0.996525,cpu,cpu,True
+broad,fast,auto,ndimage.maximum_filter1d 15 ax0 1024x1024 f8,0.1197705,0.1068960,0.0926255,1.293062,1.154067,cpu,cpu,True
+broad,fast,auto,ndimage.maximum_filter disk5 1024x1024 f8,0.1351455,0.1019585,0.1021875,1.322525,0.997759,cpu,cpu,True
+broad,fast,auto,ndimage.median_filter 3x3 1024x1024 f8,0.1586255,0.0970000,0.0963545,1.646270,1.006699,cpu,cpu,True
+broad,fast,auto,ndimage.median_filter 5x5 1024x1024 f8,0.2996875,0.2984790,0.3025415,0.990567,0.986572,cpu,cpu,True
+broad,fast,auto,ndimage.median_filter 7x7 1024x1024 f8,0.6055215,0.5425625,0.5479375,1.105092,0.990190,cpu,cpu,True
+broad,fast,auto,ndimage.percentile_filter p25 5x5 1024x1024 f8,0.3218540,0.3095630,0.3181250,1.011722,0.973086,cpu,cpu,True
+broad,fast,auto,ndimage.rank_filter r3 3x3 1024x1024 f8,0.1644375,0.1613335,0.1598750,1.028538,1.009123,cpu,cpu,True
+broad,fast,auto,ndimage.grey_erosion 15 1024x1024 f8,0.1539165,0.1217915,0.1187295,1.296363,1.025790,cpu,cpu,True
+broad,fast,auto,ndimage.grey_dilation disk7 1024x1024 f8,0.1559375,0.1413540,0.1400835,1.113175,1.009070,cpu,cpu,True
+broad,fast,auto,ndimage.grey_opening 15 1024x1024 f8,0.3472915,0.2298960,0.2298125,1.511195,1.000363,cpu,cpu,True
+broad,fast,auto,ndimage.grey_closing 15 1024x1024 f8,0.3790000,0.2377295,0.2268960,1.670369,1.047747,cpu,cpu,True
+broad,fast,auto,ndimage.morphological_gradient 15 1024x1024 f8,0.3290000,0.2371875,0.2592710,1.268943,0.914825,cpu,cpu,True
+broad,fast,auto,ndimage.morphological_laplace 15 1024x1024 f8,0.3471250,0.2527915,0.2630210,1.319762,0.961108,cpu,cpu,True
+broad,fast,auto,ndimage.white_tophat 15 1024x1024 f8,0.4026670,0.2440210,0.2506045,1.606783,0.973730,cpu,cpu,True
+broad,fast,auto,ndimage.black_tophat 15 1024x1024 f8,0.4606460,0.2412710,0.2469790,1.865122,0.976889,cpu,cpu,True
+broad,fast,auto,ndimage.gaussian_filter s3 4096x4096 u1,1.6000415,1.0909160,1.0794795,1.482234,1.010594,gpu,gpu,True
+broad,fast,auto,ndimage.gaussian_filter s3 4096x4096 u2,1.6549790,1.1139370,1.0913125,1.516503,1.020731,gpu,gpu,True
+broad,fast,auto,ndimage.median_filter 3x3 4096x4096 u1,0.2967290,0.1943960,0.1959585,1.514244,0.992026,cpu,cpu,True
+broad,fast,auto,ndimage.minimum_filter 15 4096x4096 u1,0.2392080,0.1745000,0.1763745,1.356250,0.989372,cpu,cpu,True
+broad,fast,auto,ndimage.correlate 5x5 4096x4096 u1,0.9702500,0.7351040,0.7423955,1.306918,0.990178,gpu,gpu,True
+broad,fast,auto,ndimage.gaussian_filter s2 512x512x512 f8,11.2215210,10.5942290,10.3417500,1.085070,1.024414,gpu,gpu,True
+broad,fast,auto,ndimage.gaussian_filter s2 256x256x256 f4,2.8949380,1.8181670,1.8418955,1.571717,0.987117,gpu,gpu,True
+broad,fast,auto,ndimage.median_filter 3x3x3 256x256x256 f4,1.7332290,1.5082295,1.5361875,1.128267,0.981800,gpu,gpu,True
+broad,fast,auto,ndimage.distance_transform_edt random 2048,0.2662080,0.1946665,0.1939170,1.372794,1.003865,cpu,cpu,True
+broad,fast,auto,ndimage.distance_transform_edt solid 2048,0.3883540,0.2078540,0.2120000,1.831858,0.980443,cpu,cpu,True
+broad,fast,auto,ndimage.label random 2048,0.2491875,0.1803120,0.1794375,1.388715,1.004874,cpu,cpu,True
+broad,fast,auto,fft.fft 16777216 c8,2.8372080,2.1471455,2.1402500,1.325643,1.003222,gpu,gpu,False
+broad,fast,auto,fft.fft 1048576 c8,0.5902290,0.3398955,0.3399380,1.736284,0.999875,gpu,gpu,False
+broad,fast,auto,fft.fft 4096x4096 c8,1.6498750,1.0430630,1.0245415,1.610354,1.018078,gpu,gpu,False
+broad,fast,auto,fft.ifft 16777216 c8,2.6658330,2.0975205,2.1175420,1.258928,0.990545,gpu,gpu,False
+broad,fast,auto,fft.fft2 4096x4096 c8,2.4858750,1.6706660,1.5875005,1.565905,1.052388,gpu,gpu,False
+broad,fast,auto,fft.ifft2 4096x4096 c8,2.0757085,1.5151460,1.5204375,1.365205,0.996520,gpu,gpu,False
+broad,fast,auto,fft.fftn 256x256x256 c8,2.4762290,1.6345000,1.6841255,1.470335,0.970533,gpu,gpu,False
+broad,fast,auto,fft.ifftn 256x256x256 c8,2.4666045,1.6070205,1.6620210,1.484099,0.966907,gpu,gpu,False
+broad,fast,auto,fft.fft 16777216 c16,4.1149165,3.0025005,3.0269165,1.359442,0.991934,gpu,gpu,False
+broad,fast,auto,fft.fft 1048576 c16,0.7992080,0.3688540,0.3767290,2.121440,0.979096,gpu,gpu,False
+broad,fast,auto,fft.fft 4096x4096 c16,3.0327500,1.7933125,1.7879795,1.696188,1.002983,gpu,gpu,False
+broad,fast,auto,fft.ifft 16777216 c16,4.0609375,3.0180420,3.0274375,1.341378,0.996897,gpu,gpu,False
+broad,fast,auto,fft.fft2 4096x4096 c16,3.1688125,2.4143545,2.4287295,1.304720,0.994081,gpu,gpu,False
+broad,fast,auto,fft.ifft2 4096x4096 c16,3.3585415,2.4394585,2.4261875,1.384288,1.005470,gpu,gpu,False
+broad,fast,auto,fft.fftn 256x256x256 c16,3.5094785,2.4148545,2.4060625,1.458598,1.003654,gpu,gpu,False
+broad,fast,auto,fft.ifftn 256x256x256 c16,3.7034585,2.5560005,2.5307500,1.463384,1.009977,gpu,gpu,False
+broad,fast,auto,fft.fft 65536 c16,0.4065210,0.1909585,0.1930415,2.105874,0.989210,gpu,gpu,False
+broad,fast,auto,fft.fft 1000000 c16,0.8078130,0.4240835,0.4144790,1.948984,1.023172,gpu,gpu,False
+broad,fast,auto,fft.fft 1024x1024 c16,0.4900830,0.4839380,0.4918540,0.996399,0.983906,scipy,scipy,True
+broad,fast,auto,fft.fft2 1024x1024 c16,0.6893335,0.3767295,0.3750210,1.838120,1.004556,gpu,gpu,False
+broad,fast,auto,fft.rfft 4194304 f4,0.7902500,0.5202920,0.5398750,1.463765,0.963727,gpu,gpu,False
+broad,fast,auto,fft.rfft 4096x4096 f4,1.1899790,0.7704375,0.7720625,1.541299,0.997895,gpu,gpu,False
+broad,fast,auto,fft.rfft2 4096x4096 f4,1.6109790,1.2095625,1.2096875,1.331732,0.999897,gpu,gpu,False
+broad,fast,auto,fft.rfftn 256x256x256 f4,1.6493125,1.2752500,1.2460620,1.323620,1.023424,gpu,gpu,False
+broad,fast,auto,fft.rfft 4194304 f8,0.9965210,0.6424580,0.6405625,1.555697,1.002959,gpu,gpu,False
+broad,fast,auto,fft.rfft 4096x4096 f8,1.5857085,1.0220420,0.9985205,1.588058,1.023556,gpu,gpu,False
+broad,fast,auto,fft.rfft2 4096x4096 f8,2.4874585,1.4885215,1.4675840,1.694934,1.014267,gpu,gpu,False
+broad,fast,auto,fft.rfftn 256x256x256 f8,2.5164380,1.6358750,1.6482915,1.526695,0.992467,gpu,gpu,False
+broad,fast,auto,fft.rfft 3000000 f8,1.1401665,0.6616040,0.6573340,1.734531,1.006496,gpu,gpu,False
+broad,fast,auto,fft.irfft 4194304 c8,0.7795835,0.4716875,0.4636665,1.681345,1.017299,gpu,gpu,False
+broad,fast,auto,fft.irfft2 4096x4096 c8,1.6916040,1.3285000,1.3114375,1.289885,1.013011,gpu,gpu,False
+broad,fast,auto,fft.irfftn 256x256x256 c8,1.6232505,1.2814375,1.2877920,1.260491,0.995066,gpu,gpu,False
+broad,fast,auto,fft.irfft 4194304 c16,1.0626245,0.6396250,0.6703540,1.585169,0.954160,gpu,gpu,False
+broad,fast,auto,fft.irfft2 4096x4096 c16,2.2223125,1.6333545,1.6438750,1.351874,0.993600,gpu,gpu,False
+broad,fast,auto,fft.irfftn 256x256x256 c16,2.1280210,1.6873960,1.7071665,1.246522,0.988419,gpu,gpu,False
+broad,fast,auto,signal.fftconvolve 4096^2 x 4096^2 f8,9.0411245,6.6827915,6.6392920,1.361760,1.006552,gpu,gpu,False
+broad,fast,auto,signal.fftconvolve 2^20 x 2^20 f8,1.0266040,0.9244790,0.9414375,1.090464,0.981987,gpu,gpu,True
+broad,fast,auto,signal.oaconvolve 2^24 x 1025 f8,2.0840000,1.4737710,1.4974380,1.391710,0.984195,gpu,gpu,False
+broad,fast,auto,signal.oaconvolve 4096^2 x 65^2 f8,3.4867080,2.4826045,2.4979370,1.395835,0.993862,gpu,gpu,False
+broad,fast,auto,signal.convolve 2^24 x 1025 f8,2.1479790,1.4852495,1.4685415,1.462661,1.011377,gpu,gpu,False
+broad,fast,auto,signal.correlate 2^20 x 63 f8,0.2065625,0.2131875,0.2121875,0.973490,1.004713,cpu,cpu,False
+broad,fast,auto,signal.convolve2d 4096^2 x 5^2 f8,1.5783540,1.0945205,1.0669790,1.479274,1.025813,gpu,gpu,True
+broad,fast,auto,signal.correlate2d 4096^2 x 5^2 f8,1.5846665,1.0915420,1.0671040,1.485016,1.022901,gpu,gpu,True
+broad,fast,auto,signal.fftconvolve 4096^2 x 4096^2 f4,7.5818960,5.3703330,5.3941670,1.405573,0.995582,gpu,gpu,False
+broad,fast,auto,signal.fftconvolve 2^20 x 2^20 f4,1.0483960,0.9381250,1.0181870,1.029669,0.921368,gpu,gpu,True
+broad,fast,auto,signal.oaconvolve 2^24 x 1025 f4,1.7375210,1.1190625,1.1175000,1.554829,1.001398,gpu,gpu,False
+broad,fast,auto,signal.oaconvolve 4096^2 x 65^2 f4,2.9201875,2.1352290,2.1425000,1.362981,0.996606,gpu,gpu,False
+broad,fast,auto,signal.convolve 2^24 x 1025 f4,1.7621245,1.1035415,1.1385835,1.547646,0.969223,gpu,gpu,False
+broad,fast,auto,signal.correlate 2^20 x 63 f4,0.1306670,0.1447085,0.1240625,1.053235,1.166416,cpu,cpu,False
+broad,fast,auto,signal.convolve2d 4096^2 x 5^2 f4,1.2031875,0.7419170,0.7312710,1.645337,1.014558,gpu,gpu,True
+broad,fast,auto,signal.correlate2d 4096^2 x 5^2 f4,1.1794165,0.7539165,0.7269585,1.622399,1.037083,gpu,gpu,True
+broad,fast,auto,signal.choose_conv_method 4096^2 x 65^2,0.0022080,0.0024590,0.0025000,0.883200,0.983600,cpu,cpu,True
+broad,fast,auto,signal.savgol_filter 64x65536 31 f4,0.6473330,0.2980415,0.2397915,2.699566,1.242919,cpu,cpu,False
+broad,fast,auto,signal.savgol_filter 4096x4096 31 f4,1.1324580,1.3432085,1.0260415,1.103716,1.309117,cpu,cpu,False
+broad,fast,auto,signal.freqz_sos 24x65536,0.1862285,0.1050840,0.1045000,1.782091,1.005589,cpu,cpu,True
+broad,fast,auto,special.voigt_profile 2^20,0.0806255,0.0490625,0.0483335,1.668108,1.015083,cpu,cpu,False
+broad,fast,auto,special.voigt_profile 2^24,0.7326665,0.6218540,0.6271455,1.168256,0.991563,cpu,cpu,False
+broad,strict,cpu,ndimage.gaussian_filter s3 4096x4096 f8,3.8910415,3.8017500,3.9227085,0.991927,0.969165,cpu,cpu,True
+broad,strict,cpu,ndimage.gaussian_filter1d s3 ax-1 4096x4096 f8,1.6987710,1.6994790,1.6994580,0.999596,1.000012,cpu,cpu,True
+broad,strict,cpu,ndimage.uniform_filter 9 4096x4096 f8,1.6914375,1.7910420,1.7251670,0.980449,1.038185,cpu,cpu,True
+broad,strict,cpu,ndimage.correlate1d 9t ax-1 4096x4096 f8,1.0151875,1.0033540,1.0061250,1.009007,0.997246,cpu,cpu,True
+broad,strict,cpu,ndimage.sobel  4096x4096 f8,1.4245205,1.4228955,1.4068125,1.012587,1.011432,cpu,cpu,True
+broad,strict,cpu,ndimage.convolve 5x5 4096x4096 f8,1.7220625,1.8694370,1.6630835,1.035464,1.124079,cpu,cpu,True
+broad,strict,cpu,ndimage.minimum_filter 15 4096x4096 f8,2.4525830,1.4304375,1.4440625,1.698391,0.990565,cpu,cpu,True
+broad,strict,cpu,ndimage.maximum_filter 101 4096x4096 f8,4.3168750,3.2839580,3.3199165,1.300296,0.989169,cpu,cpu,True
+broad,strict,cpu,ndimage.median_filter 3x3 4096x4096 f8,2.5532915,1.4326875,1.3738545,1.858488,1.042823,cpu,cpu,True
+broad,strict,cpu,ndimage.median_filter 5x5 4096x4096 f8,5.0038540,4.8416455,4.8136040,1.039523,1.005825,cpu,cpu,True
+broad,strict,cpu,ndimage.percentile_filter p25 5x5 4096x4096 f8,5.7867295,6.1888120,6.6584170,0.869085,0.929472,cpu,cpu,True
+broad,strict,cpu,ndimage.rank_filter r3 3x3 4096x4096 f8,2.5384380,2.2940415,2.2826875,1.112039,1.004974,cpu,cpu,True
+broad,strict,cpu,ndimage.grey_opening 15 4096x4096 f8,4.2636460,3.2048750,3.1735210,1.343506,1.009880,cpu,cpu,True
+broad,strict,cpu,ndimage.gaussian_filter s3 4096x4096 f4,3.6336870,3.8471250,3.7979170,0.956758,1.012957,cpu,cpu,True
+broad,strict,cpu,ndimage.gaussian_filter1d s3 ax-1 4096x4096 f4,1.5714375,1.5641045,1.5683750,1.001953,0.997277,cpu,cpu,True
+broad,strict,cpu,ndimage.uniform_filter 9 4096x4096 f4,1.4969585,1.6656875,1.7176460,0.871517,0.969750,cpu,cpu,True
+broad,strict,cpu,ndimage.correlate1d 9t ax-1 4096x4096 f4,0.7716875,0.6519995,0.6543125,1.179387,0.996465,cpu,cpu,True
+broad,strict,cpu,ndimage.sobel  4096x4096 f4,1.1499795,0.9507290,0.9504375,1.209948,1.000307,cpu,cpu,True
+broad,strict,cpu,ndimage.convolve 5x5 4096x4096 f4,1.5360835,1.7220625,1.5346045,1.000964,1.122154,cpu,cpu,True
+broad,strict,cpu,ndimage.minimum_filter 15 4096x4096 f4,1.0126045,0.7323330,0.7457290,1.357872,0.982036,cpu,cpu,True
+broad,strict,cpu,ndimage.maximum_filter 101 4096x4096 f4,2.1271670,1.6118750,1.5596460,1.363878,1.033488,cpu,cpu,True
+broad,strict,cpu,ndimage.median_filter 3x3 4096x4096 f4,1.2033545,0.7712915,0.6762295,1.779506,1.140577,cpu,cpu,True
+broad,strict,cpu,ndimage.median_filter 5x5 4096x4096 f4,2.5011875,2.4105630,2.3608130,1.059460,1.021073,cpu,cpu,True
+broad,strict,cpu,ndimage.percentile_filter p25 5x5 4096x4096 f4,2.9332705,2.9257295,2.9846455,0.982787,0.980260,cpu,cpu,True
+broad,strict,cpu,ndimage.rank_filter r3 3x3 4096x4096 f4,1.1799380,1.0288965,1.0202920,1.156471,1.008433,cpu,cpu,True
+broad,strict,cpu,ndimage.grey_opening 15 4096x4096 f4,2.3646460,1.4550000,1.4074370,1.680108,1.033794,cpu,cpu,True
+broad,strict,cpu,ndimage.gaussian_filter s3 1024x1024 f8,0.2911245,0.2905415,0.2907085,1.001431,0.999426,cpu,cpu,True
+broad,strict,cpu,ndimage.gaussian_filter1d s3 ax-1 1024x1024 f8,0.1357920,0.1287085,0.1288125,1.054183,0.999193,cpu,cpu,True
+broad,strict,cpu,ndimage.uniform_filter 9 1024x1024 f8,0.1792915,0.1666040,0.1650420,1.086339,1.009464,cpu,cpu,True
+broad,strict,cpu,ndimage.correlate1d 9t ax-1 1024x1024 f8,0.0735000,0.0670000,0.0668745,1.099074,1.001877,cpu,cpu,True
+broad,strict,cpu,ndimage.sobel  1024x1024 f8,0.1033750,0.0978335,0.0958750,1.078227,1.020428,cpu,cpu,True
+broad,strict,cpu,ndimage.convolve 5x5 1024x1024 f8,0.1341250,0.1496665,0.1294585,1.036046,1.156096,cpu,cpu,True
+broad,strict,cpu,ndimage.minimum_filter 15 1024x1024 f8,0.1702710,0.1212500,0.1163335,1.463645,1.042262,cpu,cpu,True
+broad,strict,cpu,ndimage.maximum_filter 101 1024x1024 f8,0.3290830,0.1875000,0.1881665,1.748893,0.996458,cpu,cpu,True
+broad,strict,cpu,ndimage.median_filter 3x3 1024x1024 f8,0.1597290,0.0970210,0.0955625,1.671461,1.015262,cpu,cpu,True
+broad,strict,cpu,ndimage.median_filter 5x5 1024x1024 f8,0.3031250,0.2968125,0.2972085,1.019907,0.998668,cpu,cpu,True
+broad,strict,cpu,ndimage.percentile_filter p25 5x5 1024x1024 f8,0.3665630,0.3850000,0.3889795,0.942371,0.989769,cpu,cpu,True
+broad,strict,cpu,ndimage.rank_filter r3 3x3 1024x1024 f8,0.1610830,0.1587085,0.1502920,1.071800,1.056001,cpu,cpu,True
+broad,strict,cpu,ndimage.grey_opening 15 1024x1024 f8,0.3755835,0.2873330,0.2337710,1.606630,1.229122,cpu,cpu,True
+broad,strict,cpu,ndimage.gaussian_filter s3 4096x4096 u1,3.9685415,2.4042710,2.4018540,1.652283,1.001006,cpu,cpu,True
+broad,strict,cpu,ndimage.gaussian_filter s3 4096x4096 u2,4.0487500,3.8158335,3.8007915,1.065239,1.003958,cpu,cpu,True
+broad,strict,cpu,ndimage.median_filter 3x3 4096x4096 u1,0.3037705,0.1928750,0.1934375,1.570381,0.997092,cpu,cpu,True
+broad,strict,cpu,ndimage.minimum_filter 15 4096x4096 u1,0.2397085,0.1802295,0.1778960,1.347464,1.013117,cpu,cpu,True
+broad,strict,cpu,ndimage.distance_transform_edt random 2048,0.2764170,0.1680625,0.1645210,1.680132,1.021526,cpu,cpu,True
+broad,strict,cpu,ndimage.distance_transform_edt solid 2048,0.4030625,0.1803540,0.1768755,2.278792,1.019666,cpu,cpu,True
+broad,strict,cpu,ndimage.label random 2048,0.2490000,0.1793335,0.1813125,1.373320,0.989085,cpu,cpu,True
+broad,strict,cpu,fft.fft 16777216 c16,27.4708545,15.4648750,15.3550000,1.789049,1.007156,scipy,scipy,True
+broad,strict,cpu,fft.fft 1048576 c16,1.6532920,1.2258750,1.2136875,1.362206,1.010042,scipy,scipy,True
+broad,strict,cpu,fft.fft 4096x4096 c16,5.0199170,3.7865420,3.7458750,1.340119,1.010856,scipy,scipy,True
+broad,strict,cpu,fft.ifft 16777216 c16,27.3858540,15.2919585,15.2539795,1.795325,1.002490,scipy,scipy,True
+broad,strict,cpu,fft.fft2 4096x4096 c16,16.1835215,16.1433540,16.1574165,1.001616,0.999130,scipy,scipy,True
+broad,strict,cpu,fft.ifft2 4096x4096 c16,16.6970415,16.7872915,16.7295000,0.998060,1.003454,scipy,scipy,True
+broad,strict,cpu,fft.fftn 256x256x256 c16,13.4466460,13.0278545,13.3617920,1.006350,0.975008,scipy,scipy,True
+broad,strict,cpu,fft.ifftn 256x256x256 c16,13.7426250,13.2202090,13.4864995,1.018991,0.980255,scipy,scipy,True
+broad,strict,cpu,fft.fft 65536 c16,0.2812710,0.0845000,0.0869585,3.234543,0.971728,scipy,scipy,True
+broad,strict,cpu,fft.fft 1000000 c16,2.1366670,1.2851670,1.3094380,1.631744,0.981465,scipy,scipy,True
+broad,strict,cpu,fft.fft 1024x1024 c16,0.4315420,0.2173130,0.2109585,2.045625,1.030122,scipy,scipy,True
+broad,strict,cpu,fft.fft2 1024x1024 c16,0.9988750,0.9901460,0.9863125,1.012737,1.003887,scipy,scipy,True
+broad,strict,cpu,fft.rfft 4194304 f8,8.0910210,3.0010835,3.0028750,2.694425,0.999403,scipy,scipy,True
+broad,strict,cpu,fft.rfft 4096x4096 f8,2.5925415,2.3671460,2.3586665,1.099156,1.003595,scipy,scipy,True
+broad,strict,cpu,fft.rfft2 4096x4096 f8,7.2207295,7.0913335,6.9579165,1.037772,1.019175,scipy,scipy,True
+broad,strict,cpu,fft.rfftn 256x256x256 f8,6.4282710,7.0774380,7.0615830,0.910316,1.002245,scipy,scipy,True
+broad,strict,cpu,fft.rfft 3000000 f8,5.4041460,5.2723540,5.3941875,1.001846,0.977414,scipy,scipy,True
+broad,strict,cpu,fft.irfft 4194304 c16,17.4841255,15.9483955,15.9633335,1.095268,0.999064,scipy,scipy,True
+broad,strict,cpu,fft.irfft2 4096x4096 c16,21.1895835,9.1412915,9.7048540,2.183401,0.941930,scipy,scipy,True
+broad,strict,cpu,fft.irfftn 256x256x256 c16,7.7675205,8.0497710,7.8126045,0.994229,1.030357,scipy,scipy,True
+broad,strict,cpu,signal.fftconvolve 2^20 x 2^20 f8,22.2306875,22.8288125,22.6387290,0.981976,1.008396,scipy,scipy,True
+broad,strict,cpu,signal.convolve 2^24 x 1025 f8,123.3578750,4.7656040,5.1099375,24.140780,0.932615,scipy,cpu,False
+broad,strict,cpu,signal.correlate 2^20 x 63 f8,0.2953125,0.2181045,0.2129790,1.386580,1.024066,cpu,cpu,False
+broad,strict,cpu,signal.convolve2d 4096^2 x 5^2 f8,1.9356665,1.9563335,1.9559370,0.989636,1.000203,cpu,cpu,True
+broad,strict,cpu,signal.correlate2d 4096^2 x 5^2 f8,1.9323955,1.9115625,1.9107085,1.011350,1.000447,cpu,cpu,True
+broad,strict,cpu,signal.fftconvolve 2^20 x 2^20 f4,14.1517500,14.2078960,14.5935205,0.969728,0.973576,scipy,scipy,True
+broad,strict,cpu,signal.convolve 2^24 x 1025 f4,99.5796665,99.1298545,100.3725830,0.992100,0.987619,scipy,scipy,True
+broad,strict,cpu,signal.correlate 2^20 x 63 f4,0.1677500,0.1534585,0.1530000,1.096405,1.002997,cpu,cpu,True
+broad,strict,cpu,signal.convolve2d 4096^2 x 5^2 f4,1.1525625,1.1206460,1.1177290,1.031165,1.002610,cpu,cpu,True
+broad,strict,cpu,signal.correlate2d 4096^2 x 5^2 f4,1.1575420,1.1189585,1.1088750,1.043889,1.009093,cpu,cpu,True
+broad,strict,cpu,signal.savgol_filter 64x65536 31 f4,0.9927715,0.5644160,0.5685620,1.746109,0.992708,cpu,cpu,True
+broad,strict,cpu,signal.savgol_filter 4096x4096 31 f4,7.3935835,4.5448750,4.6972710,1.574017,0.967556,cpu,cpu,True
+broad,strict,cpu,signal.freqz_sos 24x65536,0.1862080,0.1050420,0.1048960,1.775168,1.001392,cpu,cpu,True
+broad,strict,cpu,special.voigt_profile 2^20,4.3645835,0.0921665,0.0833540,52.362016,1.105724,cpu,cpu,True
+broad,strict,cpu,special.voigt_profile 2^24,67.6552710,1.0533540,1.0789590,62.704209,0.976269,cpu,cpu,True
+targeted,fast,auto,signal.savgol_filter 4096x4096 31 f4,1.1245625,1.3317710,1.0837090,1.037698,1.228901,cpu,cpu,False
+targeted,fast,auto,signal.savgol_filter 64x65536 31 f4,0.6329375,0.2941455,0.2351250,2.691919,1.251018,cpu,cpu,False
+targeted,strict,auto,signal.savgol_filter 4096x4096 31 f4,7.3932705,4.6461875,4.5975625,1.608085,1.010576,cpu,cpu,True
+targeted,strict,auto,ndimage.correlate 5x5 4096x4096 f4,1.5387500,1.7292505,1.5283335,1.006816,1.131461,cpu,cpu,True
+targeted,strict,auto,ndimage.convolve 5x5 4096x4096 f4,1.5279370,1.7193125,1.5231875,1.003118,1.128760,cpu,cpu,True
+targeted,strict,auto,ndimage.correlate 5x5 4096x4096 f8,1.7769170,1.9262915,1.6745000,1.061163,1.150368,cpu,cpu,True
+targeted,strict,auto,ndimage.convolve 5x5 4096x4096 f8,1.7136875,1.8848750,1.6686455,1.026993,1.129584,cpu,cpu,True
+targeted,strict,auto,ndimage.correlate 5x5 1024x1024 f8,0.1311460,0.1444170,0.1262085,1.039122,1.144273,cpu,cpu,True
+targeted,strict,auto,ndimage.convolve 5x5 1024x1024 f8,0.1324795,0.1460625,0.1270830,1.042464,1.149347,cpu,cpu,True
+targeted,strict,auto,ndimage.correlate 5x5 4096x4096 u1,1.5096875,1.6930000,1.4986250,1.007382,1.129702,cpu,cpu,True
+targeted,fast,auto,ndimage.correlate 5x5 1024x1024 f8,0.1876040,0.1976455,0.1949790,0.962175,1.013676,cpu,cpu,True
+targeted,fast,auto,signal.correlate 2^20 x 63 f4,0.1282710,0.1464795,0.1181045,1.086081,1.240253,cpu,cpu,False
+targeted,fast,auto,signal.correlate 2^20 x 63 f8,0.2040620,0.2118125,0.2110000,0.967118,1.003851,cpu,cpu,False
+targeted,strict,auto,ndimage.convolve1d 9t ax0 4096x4096 f4,0.9794380,0.9956245,0.9500835,1.030897,1.047934,cpu,cpu,True
+targeted,strict,auto,ndimage.convolve1d 9t ax0 4096x4096 f8,1.2035830,1.3145625,1.1997710,1.003177,1.095678,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate 3x3 1536x2048 f4,0.2628960,0.2136250,0.2144795,1.225740,0.996016,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate 5x5 1536x2048 f4,0.4318540,0.3997705,0.3591045,1.202586,1.113243,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate 7x7 1536x2048 f4,0.7533755,0.6407915,0.6390625,1.178876,1.002706,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate 9x9 1536x2048 f4,1.0833755,0.9584585,0.9626040,1.125463,0.995693,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate 3x3 1536x2048 u1,0.2263545,0.1550000,0.1536040,1.473624,1.009088,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate 5x5 1536x2048 u1,0.3883335,0.2589375,0.2494585,1.556706,1.037998,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate 7x7 1536x2048 u1,0.6957080,0.4440835,0.4077915,1.706039,1.088996,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate 9x9 1536x2048 u1,1.0691665,0.6778125,0.6665625,1.604000,1.016878,cpu,cpu,True
+targeted,fast,auto,signal.savgol_filter 2048x4096 15 f4,0.6479375,0.3757295,0.3358130,1.929459,1.118865,cpu,cpu,False
+targeted,fast,auto,signal.savgol_filter 2048x4096 31 f4,0.6001460,0.6148960,0.4990625,1.202547,1.232102,cpu,cpu,False
+targeted,fast,auto,signal.savgol_filter 2048x4096 51 f4,0.8345415,0.8818125,0.7918960,1.053852,1.113546,cpu,cpu,False
+targeted,fast,auto,signal.savgol_filter 8192x1024 15 f4,0.7034790,0.4269790,0.3779790,1.861159,1.129637,cpu,cpu,False
+targeted,fast,auto,signal.savgol_filter 8192x1024 31 f4,0.6458750,0.7834170,0.6440420,1.002846,1.216407,cpu,cpu,False
+targeted,fast,auto,signal.savgol_filter 8192x1024 51 f4,0.9745210,1.1349795,1.0175205,0.957741,1.115436,cpu,cpu,False
+targeted,fast,auto,signal.savgol_filter 512x16384 15 f4,0.6574790,0.3625005,0.3446045,1.907923,1.051932,cpu,cpu,False
+targeted,fast,auto,signal.savgol_filter 512x16384 31 f4,0.5921455,0.5898335,0.4703330,1.258992,1.254076,cpu,cpu,False
+targeted,fast,auto,signal.savgol_filter 512x16384 51 f4,0.7899380,0.8475000,0.7508335,1.052081,1.128746,cpu,cpu,False
+targeted,fast,auto,signal.savgol_filter 2048x4096 15 f8,0.6642710,0.5481245,0.5057710,1.313383,1.083740,cpu,cpu,False
+targeted,fast,auto,signal.savgol_filter 2048x4096 31 f8,0.8467085,0.7854375,0.6595625,1.283743,1.190846,cpu,cpu,False
+targeted,fast,auto,signal.savgol_filter 2048x4096 51 f8,0.9985000,1.0633955,0.9495630,1.051536,1.119879,cpu,cpu,False
+targeted,fast,auto,signal.correlate 262144x31 f4,0.0650840,0.0590000,0.0588335,1.106240,1.002830,cpu,cpu,True
+targeted,fast,auto,signal.correlate 262144x63 f4,0.0811045,0.0740620,0.0738750,1.097861,1.002531,cpu,cpu,True
+targeted,fast,auto,signal.correlate 262144x127 f4,0.0625205,0.0574165,0.0545415,1.146292,1.052712,cpu,cpu,False
+targeted,fast,auto,signal.correlate 1048576x31 f4,0.1048125,0.0907920,0.0908125,1.154164,0.999774,cpu,cpu,True
+targeted,fast,auto,signal.correlate 1048576x63 f4,0.1283960,0.1454375,0.1179170,1.088868,1.233389,cpu,cpu,False
+targeted,fast,auto,signal.correlate 1048576x127 f4,0.1599585,0.2045000,0.1587085,1.007876,1.288526,cpu,cpu,False
+targeted,fast,auto,signal.correlate 4194304x31 f4,0.3234790,0.2890005,0.2909375,1.111850,0.993342,cpu,cpu,True
+targeted,fast,auto,signal.correlate 4194304x63 f4,0.4137295,0.5074170,0.3953750,1.046423,1.283382,cpu,cpu,False
+targeted,fast,auto,signal.correlate 4194304x127 f4,0.5800620,0.7471670,0.5806670,0.998958,1.286739,cpu,cpu,False
+targeted,strict,cpu,ndimage.correlate D5 1024x1024 u1,0.1341460,0.1344375,0.1289585,1.040226,1.042487,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate random 1024x1024 u1,0.1342080,0.1006250,0.0951250,1.410859,1.057819,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate blur 1024x1024 u1,0.1340830,0.1733540,0.1301455,1.030255,1.332001,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate integer 1024x1024 u1,0.1347705,1.6656245,0.0929580,1.449800,17.918033,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate sparse 1024x1024 u1,0.0821460,0.4216245,0.0733330,1.120178,5.749451,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate D5 2048x4096 u1,0.7820625,0.8412085,0.7695830,1.016216,1.093071,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate random 2048x4096 u1,0.7797295,0.5681245,0.5398125,1.444445,1.052448,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate blur 2048x4096 u1,0.7810005,1.1082920,0.7729790,1.010377,1.433793,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate integer 2048x4096 u1,0.7867085,11.2722915,0.5234790,1.502846,21.533417,cpu,cpu,True
+targeted,strict,cpu,ndimage.correlate sparse 2048x4096 u1,0.4193540,2.7948330,0.3920205,1.069725,7.129303,cpu,cpu,True
+targeted,strict,cpu,ndimage.convolve1d 5 2048x4099 f4,0.3921035,0.3786045,0.3784380,1.036110,1.000440,cpu,cpu,True
+targeted,strict,cpu,ndimage.convolve1d 5 2048x4099 f8,0.6024375,0.5946665,0.6042500,0.997000,0.984140,cpu,cpu,True
+targeted,strict,cpu,ndimage.convolve1d 9 2048x4099 f4,0.4644790,0.4813125,0.4571040,1.016134,1.052961,cpu,cpu,True
+targeted,strict,cpu,ndimage.convolve1d 9 2048x4099 f8,0.6540415,0.6948955,0.6514165,1.004030,1.066745,cpu,cpu,True
+targeted,strict,cpu,ndimage.convolve1d 15 2048x4099 f4,0.6210420,0.6451665,0.6114170,1.015742,1.055199,cpu,cpu,True
+targeted,strict,cpu,ndimage.convolve1d 15 2048x4099 f8,0.7878125,0.8334790,0.7782290,1.012314,1.070995,cpu,cpu,True
+targeted,strict,cpu,ndimage.convolve1d 23 2048x4099 f4,0.8594790,0.8226250,0.8574580,1.002357,0.959376,cpu,cpu,True
+targeted,strict,cpu,ndimage.convolve1d 23 2048x4099 f8,0.9803335,1.0237500,0.9722290,1.008336,1.052993,cpu,cpu,True
+targeted,strict,cpu,ndimage.convolve1d 35 2048x4099 f4,1.1703960,1.2606040,1.1692505,1.000980,1.078130,cpu,cpu,True
+targeted,strict,cpu,ndimage.convolve1d 35 2048x4099 f8,1.3044790,1.3176875,1.2968750,1.005863,1.016048,cpu,cpu,True
+repeat,strict,auto,ndimage.convolve1d 9t ax0 4096x4096 f8,1.2015625,1.3166875,1.1900625,1.009663,1.106402,cpu,cpu,True
+repeat,strict,auto,ndimage.correlate 5x5 4096x4096 f8,1.7107290,1.8789370,1.6477500,1.038221,1.140305,cpu,cpu,True
+repeat,strict,auto,ndimage.convolve 5x5 4096x4096 f8,1.7303125,1.8851040,1.6487085,1.049496,1.143382,cpu,cpu,True
+repeat,strict,auto,ndimage.convolve1d 9t ax0 4096x4096 f4,0.9338960,0.9756045,0.9245415,1.010118,1.055231,cpu,cpu,True
+repeat,strict,auto,ndimage.correlate 5x5 4096x4096 f4,1.5386045,1.7392290,1.5348535,1.002444,1.133156,cpu,cpu,True
+repeat,strict,auto,ndimage.convolve 5x5 4096x4096 f4,1.5345210,1.7334170,1.5303745,1.002709,1.132675,cpu,cpu,True
+repeat,strict,auto,ndimage.convolve1d 9t ax0 1024x1024 f8,0.0922500,0.0845835,0.0862085,1.070080,0.981150,cpu,cpu,True
+repeat,strict,auto,ndimage.correlate 5x5 1024x1024 f8,0.1316665,0.1444165,0.1271250,1.035725,1.136020,cpu,cpu,True
+repeat,strict,auto,ndimage.convolve 5x5 1024x1024 f8,0.1326870,0.1456665,0.1285000,1.032584,1.133591,cpu,cpu,True
+repeat,strict,auto,ndimage.maximum_filter 101 1024x1024 f8,0.3162710,0.1829585,0.1826250,1.731806,1.001826,cpu,cpu,True
+repeat,strict,auto,ndimage.correlate 5x5 4096x4096 u1,1.5149785,1.6809580,1.5029580,1.007998,1.118433,cpu,cpu,True
+repeat,strict,auto,signal.correlate 2^20 x 63 f8,0.2940415,0.2115835,0.2117500,1.388626,0.999214,cpu,cpu,False
+repeat,strict,auto,signal.correlate 2^20 x 63 f4,0.1666665,0.1524790,0.1531665,1.088139,0.995511,cpu,cpu,True
+repeat,strict,auto,signal.choose_conv_method 4096^2 x 65^2,0.0023340,0.0023750,0.0023330,1.000429,1.018003,cpu,cpu,True
+repeat,strict,auto,signal.savgol_filter 64x65536 31 f4,0.9748330,0.5650000,0.5614580,1.736253,1.006309,cpu,cpu,True
+repeat,strict,auto,signal.savgol_filter 4096x4096 31 f4,7.3360630,4.5500415,4.5358960,1.617335,1.003119,cpu,cpu,True
+repeat,fast,auto,ndimage.convolve1d 9t ax0 1024x1024 f8,0.0902710,0.0849370,0.0854580,1.056320,0.993903,cpu,cpu,True
+repeat,fast,auto,ndimage.correlate 5x5 1024x1024 f8,0.1325000,0.1447500,0.1275625,1.038707,1.134738,cpu,cpu,True
+repeat,fast,auto,ndimage.convolve 5x5 1024x1024 f8,0.1339790,0.1464375,0.1296670,1.033254,1.129335,cpu,cpu,True
+repeat,fast,auto,signal.correlate 2^20 x 63 f8,0.2050210,0.2131245,0.2112500,0.970514,1.008873,cpu,cpu,False
+repeat,fast,auto,signal.correlate 2^20 x 63 f4,0.1284790,0.1452500,0.1194580,1.075516,1.215909,cpu,cpu,False
+repeat,fast,auto,signal.choose_conv_method 4096^2 x 65^2,0.0023335,0.0023750,0.0022920,1.018106,1.036213,cpu,cpu,True
+repeat,fast,auto,signal.savgol_filter 64x65536 31 f4,0.6288955,0.2951665,0.2341665,2.685677,1.260498,cpu,cpu,False
+repeat,fast,auto,signal.savgol_filter 4096x4096 31 f4,1.1183335,1.2925205,1.0383955,1.076982,1.244729,cpu,cpu,False
+repeat,strict,cpu,ndimage.convolve 5x5 4096x4096 f8,1.7220415,1.8797295,1.6541455,1.041046,1.136375,cpu,cpu,True
+repeat,strict,cpu,ndimage.percentile_filter p25 5x5 4096x4096 f8,6.1334795,6.0309795,6.1727920,0.993631,0.977026,cpu,cpu,True
+repeat,strict,cpu,ndimage.uniform_filter 9 4096x4096 f4,1.4247710,1.4277915,1.3879380,1.026538,1.028714,cpu,cpu,True
+repeat,strict,cpu,ndimage.convolve 5x5 4096x4096 f4,1.5298745,1.7321880,1.5354795,0.996350,1.128109,cpu,cpu,True
+repeat,strict,cpu,ndimage.convolve 5x5 1024x1024 f8,0.1341245,0.1460630,0.1286455,1.042590,1.135391,cpu,cpu,True
+repeat,strict,cpu,signal.correlate 2^20 x 63 f8,0.2945210,0.2116660,0.2106875,1.397904,1.004644,cpu,cpu,False
+repeat,strict,cpu,signal.correlate 2^20 x 63 f4,0.1672080,0.1528335,0.1527500,1.094651,1.000547,cpu,cpu,True
+repeat,strict,cpu,signal.savgol_filter 64x65536 31 f4,0.9826250,0.5700215,0.5673120,1.732072,1.004776,cpu,cpu,True
+repeat,strict,cpu,signal.savgol_filter 4096x4096 31 f4,7.2773960,4.4904790,4.5206870,1.609799,0.993318,cpu,cpu,True
