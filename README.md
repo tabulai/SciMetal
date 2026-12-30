@@ -17,14 +17,14 @@ python -m pip install --upgrade scimetal
 
 | Installation | Native `ndimage` functions | `fft` transforms | `signal` functions | `special` functions |
 |---|---:|---:|---:|---:|
+| [PyPI 0.1.4 wheel](https://pypi.org/project/scimetal/0.1.4/) | 30 | 12 | 9 | 1 |
 | [PyPI 0.1.3 wheel](https://pypi.org/project/scimetal/0.1.3/) | 30 | 12 | 9 | 1 |
 | [PyPI 0.1.2 wheel](https://pypi.org/project/scimetal/0.1.2/) | 30 | 12 | 9 | 1 |
 | [PyPI 0.1.1 wheel](https://pypi.org/project/scimetal/0.1.1/) | 28 | 12 | 7 | 0 |
 | [PyPI 0.1.0 wheel](https://pypi.org/project/scimetal/0.1.0/) | 13 | 12 | 7 | 0 |
 
-[Version 0.1.3](#new-in-013) speeds up image filters, Fourier transforms, signal processing
-and Voigt profiles. It adds `scimetal.asarray()`, `scimetal.batch_map()` and
-`scimetal.warm_up()`. Use `scimetal.accelerated()` to inspect your installation.
+[Version 0.1.4](#new-in-014) speeds up image filters, Fourier transforms and signal
+processing on Apple Silicon. Use `scimetal.accelerated()` to inspect your installation.
 
 ## Requirements
 
@@ -125,6 +125,29 @@ in the current context. Functions exposed directly from SciPy leave that record 
 `precision(...)` and `device(...)` apply within a `with` block in the current thread or
 task. The setters `set_precision`, `set_device`, and `set_small_inputs` change process-wide defaults.
 
+## New in 0.1.4
+
+SciMetal 0.1.4 uses faster NEON and Metal kernels and adjusts when image filters
+switch to the GPU. Strict Savitzky–Golay filtering checks the installed SciPy's
+edge rounding. This release also fixes in-place FFT aliasing and ensures that
+changes to Python's warning filters take effect for `PrecisionWarning`.
+
+On an M1 Ultra with SciPy 1.18.1, the median speedup over 0.1.3 across 164 warm
+workloads was **1.31× in fast mode** and **1.29× in strict mode** with automatic
+routing. A subset of 81 strict workloads using the CPU policy showed a **1.10×**
+median speedup. Hardware, shape and dtype affect the results.
+
+| Strict mode, automatic routing | 0.1.3 | 0.1.4 |
+|---|---:|---:|
+| `median_filter` 1024², 3×3 (`float64`) | 0.157 ms | 0.096 ms |
+| `median_filter` 4096², 5×5 (`float64`) | 5.187 ms | 2.497 ms |
+| `fftconvolve` 4096² × 4096² (`float64`) | 171.0 ms | 44.6 ms |
+
+Of the 164 strict outputs, 158 matched 0.1.3 byte for byte. Six signal
+convolution and correlation cases differed in rounding. See the
+[per-workload results](bench/results/m1-ultra/neon-v0.1.3.csv) and
+[benchmark method](https://github.com/tabulai/SciMetal/pull/11).
+
 ## New in 0.1.3
 
 Across 164 warm workloads on an M1 Ultra, the median speedup over 0.1.2 was
@@ -136,7 +159,7 @@ The table shows selected median times from a separate run during development
 on an M1 Ultra (16 performance cores, 64-core GPU, macOS 26.5.1, SciPy 1.18.1).
 The two builds ran in alternating bursts with other work on the machine.
 
-| Workload | 0.1.2 `fast` | now | 0.1.2 `strict` | now |
+| Workload | 0.1.2 `fast` | 0.1.3 `fast` | 0.1.2 `strict` | 0.1.3 `strict` |
 |---|---:|---:|---:|---:|
 | `gaussian_filter` 4096², σ=3 (`float64`) | 3.40 ms | 1.83 ms (1.9×) | 7.34 ms | 3.95 ms (1.9×) |
 | `gaussian_laplace` 4096², σ=3 (`float64`) | 6.01 ms | 2.65 ms (2.3×) | 14.8 ms | 7.67 ms (1.9×) |
