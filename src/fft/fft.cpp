@@ -1290,14 +1290,17 @@ __attribute__((always_inline)) static inline void exact_cmul_nofma(
 #pragma clang fp contract(off)
     out_r = ar * wr - ai * wi;
     out_i = ar * wi + ai * wr;
+    if (__builtin_expect(std::isnan(out_r) && std::isnan(out_i), 0)) {
+        const std::complex<double> p = std::complex<double>(ar, ai) * std::complex<double>(wr, wi);
+        out_r = p.real();
+        out_i = p.imag();
+    }
 }
 
 #if defined(__aarch64__)
 __attribute__((always_inline)) static inline void exact_cmul_nofma_vec(
     float64x2_t ar, float64x2_t ai, float64x2_t wr, float64x2_t wi, float64x2_t& out_r, float64x2_t& out_i) noexcept {
-#pragma clang fp contract(off)
-    out_r = vsubq_f64(vmulq_f64(ar, wr), vmulq_f64(ai, wi));
-    out_i = vaddq_f64(vmulq_f64(ar, wi), vmulq_f64(ai, wr));
+    sm::detail::fft::exact_cpu::cmul_nofma_vec(ar, ai, wr, wi, out_r, out_i);
 }
 #endif
 

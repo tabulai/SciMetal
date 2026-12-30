@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstring>
 #include <numbers>
@@ -35,7 +36,7 @@ inline C128 ducc_sincos_general(uint64_t k, uint64_t N) noexcept {
     if (k == 0) return {1.0, 0.0};
     const uint64_t n2 = N / 2, n4 = N / 4, n8 = N / 8;
     if (N % 2 == 0 && k == n2) return {-1.0, 0.0};
-    if (N % 4 == 0 && k == n4) return {0.0, -1.0};
+    if (N % 4 == 0 && k == n4) return {-0.0, -1.0};
     const double twopi_N = 2.0 * std::numbers::pi / static_cast<double>(N);
     if (N % 8 == 0) {
         if (k <= n8) {
@@ -91,7 +92,7 @@ inline ExactTwiddle2Level make_twiddle_2level(uint64_t m1, uint64_t m2) {
             tbl.hi_r[n2 - k] = -c;
             tbl.hi_i[n2 - k] = -s;
         }
-        tbl.hi_r[n4] = 0.0;
+        tbl.hi_r[n4] = -0.0;
         tbl.hi_i[n4] = -1.0;
         tbl.hi_r[n2] = -1.0;
         tbl.hi_i[n2] = 0.0;
@@ -167,6 +168,24 @@ __attribute__((always_inline)) static inline void cmul_nofma_vec(
 #pragma clang fp contract(off)
     out_r = vsubq_f64(vmulq_f64(ar, wr), vmulq_f64(ai, wi));
     out_i = vaddq_f64(vmulq_f64(ar, wi), vmulq_f64(ai, wr));
+    // Match C++ std::complex<double>::operator* (C99 Annex G ___muldc3) when both real and imag are NaN.
+    const uint64x2_t not_both_nan = vorrq_u64(vceqq_f64(out_r, out_r), vceqq_f64(out_i, out_i));
+    if (__builtin_expect(vminvq_u32(vreinterpretq_u32_u64(not_both_nan)) == 0u, 0)) {
+        if (vgetq_lane_u64(not_both_nan, 0) == 0u) {
+            const std::complex<double> p =
+                std::complex<double>(vgetq_lane_f64(ar, 0), vgetq_lane_f64(ai, 0)) *
+                std::complex<double>(vgetq_lane_f64(wr, 0), vgetq_lane_f64(wi, 0));
+            out_r = vsetq_lane_f64(p.real(), out_r, 0);
+            out_i = vsetq_lane_f64(p.imag(), out_i, 0);
+        }
+        if (vgetq_lane_u64(not_both_nan, 1) == 0u) {
+            const std::complex<double> p =
+                std::complex<double>(vgetq_lane_f64(ar, 1), vgetq_lane_f64(ai, 1)) *
+                std::complex<double>(vgetq_lane_f64(wr, 1), vgetq_lane_f64(wi, 1));
+            out_r = vsetq_lane_f64(p.real(), out_r, 1);
+            out_i = vsetq_lane_f64(p.imag(), out_i, 1);
+        }
+    }
 }
 
 template<bool Fwd>
@@ -203,11 +222,11 @@ __attribute__((always_inline)) static inline void r8_vec(
         o1r = vmulq_f64(vh, vaddq_f64(o1ur, o1ui));
         o1i = vmulq_f64(vh, vsubq_f64(o1ui, o1ur));
         o3r = vmulq_f64(vh, vsubq_f64(o3ui, o3ur));
-        o3i = vnegq_f64(vmulq_f64(vh, vaddq_f64(o3ur, o3ui)));
+        o3i = vmulq_f64(vh, vsubq_f64(vnegq_f64(o3ur), o3ui));
     } else {
         o1r = vmulq_f64(vh, vsubq_f64(o1ur, o1ui));
         o1i = vmulq_f64(vh, vaddq_f64(o1ur, o1ui));
-        o3r = vnegq_f64(vmulq_f64(vh, vaddq_f64(o3ur, o3ui)));
+        o3r = vmulq_f64(vh, vsubq_f64(vnegq_f64(o3ui), o3ur));
         o3i = vmulq_f64(vh, vsubq_f64(o3ur, o3ui));
     }
     yr[0] = vaddq_f64(e0r, o0r); yi[0] = vaddq_f64(e0i, o0i);
@@ -257,7 +276,7 @@ inline void build_unity_roots(size_t N, size_t B, std::vector<double>& out_c, st
         hi[M / 4 + k] = {-ss, cc};
         hi[M / 2 - k] = {-cc, ss};
     }
-    hi[M / 4] = {0.0, 1.0};
+    hi[M / 4] = {-0.0, 1.0};
     hi[M / 2] = {-1.0, 0.0};
     for (size_t k = 1; k < M / 2; ++k) hi[M - k] = {hi[k].r, -hi[k].i};
 
@@ -847,7 +866,7 @@ struct Tw65536 {
             hi_c[64 + k] = -ss; hi_s[64 + k] = cc;
             hi_c[128 - k] = -cc; hi_s[128 - k] = ss;
         }
-        hi_c[64] = 0.0; hi_s[64] = 1.0;
+        hi_c[64] = -0.0; hi_s[64] = 1.0;
         hi_c[128] = -1.0; hi_s[128] = 0.0;
         for (size_t k = 1; k < 128; ++k) {
             hi_c[256 - k] = hi_c[k];
@@ -2002,7 +2021,7 @@ struct TwR2C2p22 {
                 thc[M / 4 + k] = -ss; ths[M / 4 + k] = cc;
                 thc[M / 2 - k] = -cc; ths[M / 2 - k] = ss;
             }
-            thc[M / 4] = 0.0; ths[M / 4] = 1.0;
+            thc[M / 4] = -0.0; ths[M / 4] = 1.0;
             thc[M / 2] = -1.0; ths[M / 2] = 0.0;
             for (size_t k = 1; k < M / 2; ++k) { thc[M - k] = thc[k]; ths[M - k] = -ths[k]; }
             std::copy_n(thc.data(), hi_keep, hi_c);
