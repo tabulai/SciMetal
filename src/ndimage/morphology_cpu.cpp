@@ -658,6 +658,11 @@ bool try_cpu_flat_disk(const DenseMinMaxPlan& plan, const void* input, void* out
     int64_t cy = 0, cx = 0;
     const DiskKind kind = match_2d_flat_disk(plan, cy, cx);
     if (kind == DiskKind::none) return false;
+    // On medium float64 disks, reusing row extrema beats evaluating the
+    // full 29-tap disk at each pixel, even with the direct kernel's NEON loads.
+    if (kind == DiskKind::disk7 && plan.in_dtype == SM_FLOAT64 &&
+        plan.shape.elements < (uint64_t{4} << 20) && cpu_filters_dense_rows(plan))
+        return false;
     auto dispatch_t = [&]<class T>() -> bool {
         if (plan.is_max) {
             return kind == DiskKind::disk5 ? run_cpu_flat_disk<T, true, DiskKind::disk5>(plan, input, output, cy, cx, loose)

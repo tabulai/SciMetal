@@ -380,7 +380,10 @@ public:
         out_.rows = problem.rows.out;
         out_.cols = problem.cols.out;
         const uint64_t bytes = static_cast<uint64_t>(out_.rows * out_.cols) * (problem.complex ? 2 : 1) * (problem.wide ? 8 : 4);
-        stream_out_ = bytes >= (uint64_t{2} << 20);
+        // Overlap-save can emit several interleaved runs at unaligned offsets.
+        // Keep small line results in cache instead of streaming partial lines.
+        const bool float_line = plan.kind == Plan::Line && !out_.complex && !out_.wide;
+        stream_out_ = bytes >= ((float_line ? uint64_t{32} : uint64_t{2}) << 20);
         result_ = array::allocate(context, bytes);
         out_.data = mutable_data(result_.get());
     }
@@ -781,6 +784,43 @@ private:
     }
 
     // --- one axis, overlap-save ---------------------------------------------
+    // Complete blocks of float32 input. Keep the peak reductions independent
+    // while transposing from adjacent runs into real and imaginary components.
+    static void gather_line(const float* in, const int64_t (&first)[L], int64_t n, T* x, Vec<T>& peak) {
+        Vec<T> top[L] = {};
+        for (int64_t j = 0; j < n; j += L) {
+            Vec<T> a[L], b[L];
+            for (int64_t l = 0; l < L; ++l) {
+                const float* const src = in + first[l] + j;
+                a[l] = load_as(src, T{});
+                b[l] = load_as(src + n, T{});
+                top[l] = larger(top[l], larger(magnitude(a[l]), magnitude(b[l])));
+            }
+            store_turned(a, b, x + j * P);
+        }
+        for (const auto& v : top) peak = larger(peak, v);
+    }
+
+    // Keep [lead, 2*n) of every lane. At most one vector per lane straddles
+    // the discarded prefix. The remaining vectors write straight to output.
+    static void scatter_line(const T* x, int64_t n, int64_t lead, const int64_t (&first)[L], Vec<T> scale, float* out) {
+        for (int64_t j = 0; j < n; j += L) {
+            Vec<T> a[L], b[L];
+            load_turned(x + j * P, a, b);
+            for (int64_t l = 0; l < L; ++l) {
+                float* const dst = out + first[l];
+                store_as(dst + (n + j - lead), b[l] * scale);
+                if (j >= lead) {
+                    store_as(dst + (j - lead), a[l] * scale);
+                } else if (j + L > lead) {
+                    float temp[L];
+                    store_as(temp, a[l] * scale);
+                    std::copy(temp + (lead - j), temp + L, dst);
+                }
+            }
+        }
+    }
+
     void line() {
         const Cut& cut = plan_.x;
         const Axis& axis = p_.cols;
@@ -805,7 +845,11 @@ private:
             }
             const int64_t block = (item - 1) * L;
             for (int64_t l = 0; l < L; ++l) first[l] = block + l < cut.blocks ? start + (block + l) * step : axis.n1;
-            gather(in1_, row, first, n, x, peaks_[lane].of[0]);
+            if (!in1_.complex && !in1_.wide && first[0] >= 0 && first[L - 1] + 2 * n <= in1_.cols) {
+                gather_line(static_cast<const float*>(in1_.data), first, n, x, peaks_[lane].of[0]);
+            } else {
+                gather(in1_, row, first, n, x, peaks_[lane].of[0]);
+            }
             convolve(x, length, table_, SameSpectrum<T>{spectrum.data}, [&] {
                 for (parallel::Patience patience; !ready.load(std::memory_order_acquire);) patience.pause();
             });
@@ -813,7 +857,13 @@ private:
                 first[l] = (block + l) * step;
                 count[l] = std::clamp<int64_t>(axis.out - first[l], 0, step);
             }
-            scatter(x, n, lead, row, first, count, scale);
+            // A full real overlap-save block keeps step = 2*n - lead values.
+            if (cut.overlap() && !out_.complex && !out_.wide && !out_.reverse && !stream_out_ &&
+                lead <= n && count[L - 1] == step) {
+                scatter_line(x, n, lead, first, scale, static_cast<float*>(out_.data));
+            } else {
+                scatter(x, n, lead, row, first, count, scale);
+            }
         });
     }
 

@@ -5,6 +5,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import warnings
 
 import numpy as np
 import pytest
@@ -443,7 +444,29 @@ def test_scipy_fft_backend_1e39_declines_cleanly():
         mfft.unregister()
 
 
-# ---- 3. PrecisionWarning subprocess tests -----------------------------------------------------
+# ---- 3. PrecisionWarning ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("initial", ["ignore", "once"])
+def test_precision_warning_respects_filter_changes_in_the_same_context(initial):
+    from scimetal._dispatch import warn_precision_once
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter(initial, scimetal.PrecisionWarning)
+        warn_precision_once(np.float64, "float32")
+        warn_precision_once(np.float64, "float32")
+        assert len(caught) == (1 if initial == "once" else 0)
+
+        warnings.simplefilter("error", scimetal.PrecisionWarning)
+        with pytest.raises(scimetal.PrecisionWarning):
+            warn_precision_once(np.float64, "float32")
+
+        warnings.simplefilter("always", scimetal.PrecisionWarning)
+        caught.clear()
+        warn_precision_once(np.complex128, "complex64")
+        warn_precision_once(np.complex128, "complex64")
+        assert len(caught) == 2
+        assert all(w.filename == __file__ for w in caught)
+
 
 def _run_py(code: str, extra_args: list[str] | None = None) -> str:
     env = os.environ.copy()

@@ -80,6 +80,47 @@ def test_strict_savgol_equals_scipy(mode, dtype):
             np.testing.assert_array_equal(actual, scipy_signal.savgol_filter(trace, window, order, **options), strict=True)
 
 
+def test_strict_savgol_uses_installed_double_precision_edge_fit(monkeypatch, request):
+    from scimetal.signal import _filter_design
+
+    # Emulate the float32 edge rounding of older SciPy even on a newer build.
+    shapes = []
+
+    def double_fit(x, *args, **kwargs):
+        shapes.append(x.shape)
+        return scipy_signal.savgol_filter(x.astype(np.float64), *args, **kwargs).astype(x.dtype)
+
+    monkeypatch.setattr(_filter_design, "_scipy_savgol", double_fit)
+    check = _filter_design._savgol_edges_reproduce_scipy
+    check.cache_clear()
+    request.addfinalizer(check.cache_clear)
+    data = np.random.default_rng(42).standard_normal((129, 513)).astype(np.float32)
+    expected = scipy_signal.savgol_filter(data.astype(np.float64), 31, 3).astype(np.float32)
+    with scimetal.precision("strict"), scimetal.device("cpu"):
+        actual = signal.savgol_filter(data, 31, 3)
+    assert scimetal.last_route().engine == "cpu"
+    assert not check()
+    assert shapes[-1] == (129, 62)  # Only the two windows went to SciPy.
+    assert actual.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("window", [15, 31, 51])
+@pytest.mark.parametrize("deriv", [0, 1])
+def test_fast_savgol_preserves_rounding_across_blocks(window, deriv):
+    # These lines exceed the streaming threshold and start at different
+    # alignments. A circular shift swaps bulk and boundary computations.
+    x = np.random.default_rng(31).standard_normal((768, 4097), dtype=np.float32)
+    options = dict(window_length=window, polyorder=3, deriv=deriv, mode="wrap")
+    with scimetal.device("auto"), scimetal.precision("fast"):
+        y = signal.savgol_filter(x, **options)
+        route = scimetal.last_route()
+        assert (route.engine, route.compute_dtype) == ("cpu", "float32")
+        shifted = signal.savgol_filter(np.roll(x, 37, axis=1), **options)
+    np.testing.assert_array_equal(shifted.view(np.uint32), np.roll(y.view(np.uint32), 37, axis=1))
+    expected = scipy_signal.savgol_filter(x[::64], **options)
+    np.testing.assert_allclose(y[::64], expected, rtol=0, atol=5e-7 * np.abs(expected).max(), strict=True)
+
+
 def test_savgol_single_precision_and_its_guards():
     # Large enough for single precision, which takes signals it filters
     # accurately and leaves the others to double precision.

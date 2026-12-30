@@ -94,6 +94,27 @@ def script(cases):
     scimetal.set_small_inputs("native")
     engines = random_calls(1, cases)
     assert os.environ["SCIMETAL_FUSED_CONV"] in engines, engines
+    if os.environ["SCIMETAL_FUSED_CONV"] == "cpu":
+        # Complete float32 overlap-save blocks, unaligned starts and a partial tail.
+        rng = np.random.default_rng(63)
+        x = rng.standard_normal((1 << 20) + 7, dtype=np.float32)
+        with scimetal.device("auto"), scimetal.precision("fast"):
+            for mode, taps in (("full", 63), ("same", 64), ("valid", 65)):
+                w = rng.standard_normal(taps, dtype=np.float32)
+                actual = ms.correlate(x, w, mode=mode, method="fft")
+                # Fast FFT convolution uses the Metal build's planner even
+                # when it selects a CPU kernel. Other builds defer to SciPy.
+                if not scimetal._native.has_metal():
+                    np.testing.assert_array_equal(actual, ss.correlate(x, w, mode=mode, method="fft"))
+                    continue
+                assert scimetal.last_route().engine == "cpu", scimetal.last_route()
+                expected = ss.correlate(x.astype(np.float64), w.astype(np.float64), mode=mode, method="direct")
+                np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=2e-5)
+            # An interior NaN must disqualify the FFT shortcut for method="auto".
+            x[x.size // 2] = np.nan
+            actual = ms.correlate(x, w)
+            expected = ss.correlate(x, w, method="direct")
+            np.testing.assert_array_equal(np.isnan(actual), np.isnan(expected))
 
 
 if __name__ == "__main__":

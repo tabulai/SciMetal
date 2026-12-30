@@ -641,7 +641,9 @@ void set_kernels(Stage<T>& st, uint32_t out_dtype, bool stream) {
             if (out_dtype == SM_FLOAT32)
                 st.into = stream ? &kernel<T, cpu::FloatsStreamed, Grouped, Dir, KFixed>
                                  : &kernel<T, cpu::Floats, Grouped, Dir, KFixed>;
-        if constexpr (!Grouped && Dir == 1) {
+        // With five adjacent double taps, the single-row kernel can reuse
+        // three of the five shifted loads across neighboring vector sums.
+        if constexpr (!Grouped && Dir == 1 && Fixed != 5) {
             st.plain2 = &kernel_2rows<T, cpu::Doubles, Fixed>;
             if (out_dtype == SM_FLOAT64)
                 st.into2 = stream ? &kernel_2rows<T, cpu::DoublesStreamed, Fixed> : st.plain2;
@@ -889,17 +891,16 @@ SM_INLINE uint32_t pack_byte_16(const float32x4_t* s, float32x4_t vmargin, float
     return static_cast<uint32_t>(vaddv_u8(vget_low_u8(mb))) | (static_cast<uint32_t>(vaddv_u8(vget_high_u8(mb))) << 8);
 }
 
-template<class OutT, bool Stream>
+template<class OutT>
 SM_INLINE uint32_t pack_store_byte_32(OutT* dst, const float32x4_t* s, float32x4_t vmargin, float32x4_t vlim,
                                       uint8x16_t bits_w) noexcept {
     uint8x16_t p0, p1;
     const uint32_t m0 = pack_byte_16(s,     vmargin, vlim, bits_w, p0);
     const uint32_t m1 = pack_byte_16(s + 4, vmargin, vlim, bits_w, p1);
-    if constexpr (Stream) cpu::stream_pair(dst, vreinterpretq_f64_u8(p0), vreinterpretq_f64_u8(p1));
-    else {
-        vst1q_u8(reinterpret_cast<uint8_t*>(dst), p0);
-        vst1q_u8(reinterpret_cast<uint8_t*>(dst) + 16, p1);
-    }
+    // Keep these stores cacheable. A doubtful pixel may be overwritten
+    // immediately by the double-precision repair pass.
+    vst1q_u8(reinterpret_cast<uint8_t*>(dst), p0);
+    vst1q_u8(reinterpret_cast<uint8_t*>(dst) + 16, p1);
     return m0 | (m1 << 16);
 }
 
@@ -913,7 +914,7 @@ SM_INLINE uint32_t pack_store_byte_16(OutT* dst, const float32x4_t* s, float32x4
 }
 
 // Standalone zero-spill 2-row bounded float32 kernel for strict u8/i8 dense correlation.
-template<class InT, class OutT, int Fixed, bool Stream>
+template<class InT, class OutT, int Fixed>
 void byte_dense_kernel_2rows(const TapTable& table, const std::vector<ByteDenseRun>& runs,
                              const float* const* rows, int64_t low_y, int64_t col, int64_t count,
                              float margin, OutT* o0, OutT* o1) noexcept {
@@ -938,8 +939,8 @@ void byte_dense_kernel_2rows(const TapTable& table, const std::vector<ByteDenseR
         }
         const float32x4_t vmargin = vdupq_n_f32(margin), vlim = vdupq_n_f32(1e7f);
         const uint8x16_t bits_w = vld1q_u8(kBits);
-        const uint32_t m0 = pack_store_byte_32<OutT, Stream>(o0, s0, vmargin, vlim, bits_w);
-        const uint32_t m1 = pack_store_byte_32<OutT, Stream>(o1, s1, vmargin, vlim, bits_w);
+        const uint32_t m0 = pack_store_byte_32<OutT>(o0, s0, vmargin, vlim, bits_w);
+        const uint32_t m1 = pack_store_byte_32<OutT>(o1, s1, vmargin, vlim, bits_w);
         if ((m0 | m1) != 0u) [[unlikely]] {
             if (m0) fix_byte_dense_masked<InT, OutT>(table, rows, low_y, col, m0, o0);
             if (m1) fix_byte_dense_masked<InT, OutT>(table, rows + 1, low_y, col, m1, o1);
@@ -1029,11 +1030,15 @@ bool run_byte_dense_strict_impl(const StencilSpec& spec, const TapTable& table, 
     const size_t K = table.taps.size();
     std::vector<float> wf(K + 4, 0.0f);
     double norm = 0.0, eps_w = 0.0;
+    bool integral = !has_const || std::trunc(spec.cval_real) == spec.cval_real;
+    bool uniform = true;
     int64_t low_y = table.taps[0].coord[0], high_y = low_y;
     int64_t low_x = table.taps[0].coord[1], high_x = low_x;
     for (size_t k = 0; k < K; ++k) {
         const Tap& t = table.taps[k];
         if (!std::isfinite(t.weight_re_f64)) return false;
+        integral &= std::trunc(t.weight_re_f64) == t.weight_re_f64;
+        uniform &= t.weight_re_f64 == table.taps[0].weight_re_f64;
         wf[k] = t.weight_re_f32;
         norm += std::fabs(t.weight_re_f64);
         eps_w += std::fabs(t.weight_re_f64 - static_cast<double>(t.weight_re_f32));
@@ -1046,8 +1051,12 @@ bool run_byte_dense_strict_impl(const StencilSpec& spec, const TapTable& table, 
     if (!std::isfinite(max_out) || max_out >= 1e7) return false;
     const double eps_d = (eps_w + (static_cast<double>(K) + 6.0) * 0x1p-24 * norm) * max_in * 1.002 +
                          0x1p-21 * max_out + 0x1p-20;
-    if (eps_d >= 0.02) return false;
-    const float margin = std::nextafter(static_cast<float>(eps_d), std::numeric_limits<float>::infinity());
+    // A normalized box frequently lands on a truncation boundary. It is
+    // cheaper to run the vectorized double kernel than repair those pixels.
+    if (!integral && (eps_d >= 0.02 || uniform)) return false;
+    // For integral taps and padding, max_out bounds every partial sum
+    // below 2^24. All FMAs are exact, even at integer boundaries.
+    const float margin = integral ? 0.0f : std::nextafter(static_cast<float>(eps_d), std::numeric_limits<float>::infinity());
     const float cval_f = static_cast<float>(spec.cval_real);
 
     // Build consecutive runs along X.
@@ -1098,20 +1107,13 @@ bool run_byte_dense_strict_impl(const StencilSpec& spec, const TapTable& table, 
     auto* dst_base = static_cast<OutT*>(output);
     const uint32_t mode_y = spec.mode[0], mode_x = spec.mode[1];
     const uint32_t fixed_w = use_2row ? runs[0].count : 0;
-    const bool stream = spec.out_shape.elements >= cpu::least_streamed;
     using BK2Fn = void (*)(const TapTable&, const std::vector<ByteDenseRun>&, const float* const*, int64_t, int64_t,
                            int64_t, float, OutT*, OutT*) noexcept;
-    const BK2Fn bk2 = stream
-        ? (fixed_w == 3 ? &byte_dense_kernel_2rows<InT, OutT, 3, true>
-         : fixed_w == 5 ? &byte_dense_kernel_2rows<InT, OutT, 5, true>
-         : fixed_w == 7 ? &byte_dense_kernel_2rows<InT, OutT, 7, true>
-         : fixed_w == 9 ? &byte_dense_kernel_2rows<InT, OutT, 9, true>
-                        : &byte_dense_kernel_2rows<InT, OutT, 0, true>)
-        : (fixed_w == 3 ? &byte_dense_kernel_2rows<InT, OutT, 3, false>
-         : fixed_w == 5 ? &byte_dense_kernel_2rows<InT, OutT, 5, false>
-         : fixed_w == 7 ? &byte_dense_kernel_2rows<InT, OutT, 7, false>
-         : fixed_w == 9 ? &byte_dense_kernel_2rows<InT, OutT, 9, false>
-                        : &byte_dense_kernel_2rows<InT, OutT, 0, false>);
+    const BK2Fn bk2 = fixed_w == 3 ? &byte_dense_kernel_2rows<InT, OutT, 3>
+                    : fixed_w == 5 ? &byte_dense_kernel_2rows<InT, OutT, 5>
+                    : fixed_w == 7 ? &byte_dense_kernel_2rows<InT, OutT, 7>
+                    : fixed_w == 9 ? &byte_dense_kernel_2rows<InT, OutT, 9>
+                                   : &byte_dense_kernel_2rows<InT, OutT, 0>;
 
     parallel::run_lanes(lanes, [&](unsigned) {
         const size_t ring_d = (ring_rows * pitch + 1) / 2;

@@ -1,5 +1,6 @@
 """scimetal.fft._exact: SciPy's transforms on many threads, bit for bit what one worker computes."""
 import collections
+import platform
 
 import numpy as np
 import pytest
@@ -8,11 +9,13 @@ import scipy.fft
 import scimetal
 import scimetal.fft as mfft
 from scimetal import _native
-from scimetal.fft import _exact
+from scimetal.fft import _exact, _native_fft
 from scimetal.fft._native_fft import C2R, FORWARD, INVERSE, R2C
 
 pytestmark = pytest.mark.skipif(not _exact.KNOWN or _exact.thread_limit() < 2,
                                 reason="SciPy's threads are unknown or few")
+requires_neon = pytest.mark.skipif(platform.machine().lower() not in {"arm64", "aarch64"},
+                                   reason="the native power-of-two FFT kernels require AArch64")
 
 
 def same(result, reference):
@@ -35,6 +38,30 @@ def test_the_number_of_threads_matters():
     count = _exact.workers(x, FORWARD, x.shape, [1], 16)
     assert same(scipy.fft.fft(x, workers=count), one)
     assert any(not same(scipy.fft.fft(x, workers=n), one) for n in range(2, _exact.thread_limit() + 1))
+
+
+@requires_neon
+@pytest.mark.parametrize("n", [1024, 2048, 4096, 65536])
+def test_native_complex_rows_in_place(n):
+    # Four-step FFTs reuse the input rows for both the twiddled and final passes.
+    x = random(np.random.default_rng(4), (4, n), np.complex128)
+    expected = np.empty_like(x)
+    for twiddle in ([0, n] if n < 65536 else [0]):
+        actual = x.copy()
+        assert _native_fft.exact_c2c_pow2_c128(x, expected, len(x), n, True, twiddle)
+        assert _native_fft.exact_c2c_pow2_c128(actual, actual, len(x), n, True, twiddle)
+        assert same(actual, expected)
+
+
+@requires_neon
+def test_native_real_fft_in_place_intermediate_rows():
+    # This length uses 2048- and 1024-point in-place transforms on scratch rows.
+    n = 1 << 22
+    x = random(np.random.default_rng(5), n, np.float64)
+    expected = scipy.fft.rfft(x, norm="forward", workers=1)
+    actual = np.empty_like(expected)
+    assert _native_fft.exact_r2c_1d_pow2(x, actual, n, 1.0 / n)
+    assert same(actual, expected)
 
 
 @pytest.mark.parametrize("shape,kind,function", [

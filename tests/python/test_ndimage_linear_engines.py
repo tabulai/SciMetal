@@ -110,6 +110,35 @@ def test_special_values_match_scipy(name):
             assert_same_bits(name, values(rng, shape, dtype, special=True), args, kwargs)
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.int8])
+def test_byte_dense_truncation_boundaries(dtype):
+    # Odd row count and a partial vector at the right edge. Include integer
+    # sums that wrap on store and a coefficient one ulp below an integer.
+    rng = np.random.default_rng(350)
+    limits = np.iinfo(dtype)
+    a = rng.integers(limits.min, limits.max + 1, (257, 1053), dtype=dtype)
+    weights = rng.integers(-10, 11, (5, 5)).astype(np.float64)
+    for kernel in (np.ones((5, 5)), np.eye(5), weights, np.ones((5, 5)) / 25):
+        assert_same_bits("correlate", a, (kernel,), dict(mode="reflect"))
+        assert_same_bits("convolve", a, (kernel,), dict(mode="constant", cval=-0.25, origin=(1, -1)))
+    # Keep the norm small enough to take the bounded float32 path. Some
+    # values round across an integer and must be recomputed in double.
+    weights.fill(0.)
+    weights[2, 2:4] = [np.nextafter(1., 0.), -1.]
+    assert_same_bits("correlate", a, (weights,), dict(mode="wrap"))
+
+
+@pytest.mark.parametrize("dtype", ["f8", "f4"])
+def test_vertical_asymmetric_fir_partial_tiles(dtype):
+    # Exercise a final unpaired row and column tails shorter and longer than a vector block.
+    rng = np.random.default_rng(172)
+    weights = rng.standard_normal(9)
+    for width in (4099, 4107):
+        a = values(rng, (67, width), dtype)
+        assert_same_bits("convolve1d", a, (weights,), dict(axis=0, mode="constant", cval=-1.25, origin=2))
+        assert_same_bits("correlate1d", a, (weights,), dict(axis=0, mode="wrap", origin=-1))
+
+
 @pytest.mark.parametrize("dtype", ["f8", "f4", "u1", "i4"])
 @pytest.mark.parametrize("shape", [(1300, 1100), (260, 5000), (70, 200, 300)], ids=lambda s: "x".join(map(str, s)))
 def test_uniform_strips_match_scipy(dtype, shape):

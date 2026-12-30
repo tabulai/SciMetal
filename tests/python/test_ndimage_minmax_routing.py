@@ -7,6 +7,30 @@ import scimetal
 import scimetal.ndimage as ndimage
 
 
+@pytest.mark.parametrize("dtype,radius", [
+    (np.float32, 2), (np.float32, 3), (np.float64, 3), (np.float64, 4),
+])
+def test_strict_flat_disk_uses_cpu_at_one_megapixel(dtype, radius):
+    x = np.random.default_rng(13).standard_normal((1024, 1024), dtype=dtype)
+    y, z = np.ogrid[-radius:radius+1, -radius:radius+1]
+    disk = y*y + z*z <= radius*radius
+    with scimetal.device("auto"), scimetal.precision("strict"):
+        actual = ndimage.grey_dilation(x, footprint=disk)
+        assert scimetal.last_route().engine == "cpu"
+    assert actual.tobytes() == scipy_ndimage.grey_dilation(x, footprint=disk).tobytes()
+
+
+@pytest.mark.parametrize("name", ["grey_erosion", "grey_dilation"])
+def test_strict_disk7_preserves_tap_order(name):
+    x = np.resize(np.array([-0., 0., 0., -0., np.nan]), (513, 1024))
+    y, z = np.ogrid[-3:4, -3:4]
+    kwargs = dict(footprint=y*y + z*z <= 9, mode="constant", cval=-0., origin=(1, -2))
+    with scimetal.device("auto"), scimetal.precision("strict"):
+        actual = getattr(ndimage, name)(x, **kwargs)
+        assert scimetal.last_route().engine == "cpu"
+    assert actual.tobytes() == getattr(scipy_ndimage, name)(x, **kwargs).tobytes()
+
+
 @pytest.mark.parametrize("name", ["minimum_filter1d", "maximum_filter1d"])
 @pytest.mark.parametrize("mode", ["reflect", "mirror", "wrap", "constant", "nearest"])
 def test_window_covering_whole_line(name, mode):
