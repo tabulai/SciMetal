@@ -6,6 +6,23 @@ import scimetal
 import scimetal.ndimage as sm_nd
 
 
+@pytest.mark.parametrize("dtype,name,args,size", [
+    (np.float64, "median_filter", (), 3),
+    (np.float64, "median_filter", (), 5),
+    (np.float64, "percentile_filter", (25,), 5),
+    (np.float64, "rank_filter", (3,), 3),
+    (np.float32, "median_filter", (), 5),
+    (np.float32, "median_filter", (), 7),
+])
+def test_strict_compact_rank_uses_cpu_at_one_megapixel(dtype, name, args, size):
+    x = np.random.default_rng(22).standard_normal((1024, 1024), dtype=dtype)
+    with scimetal.device("auto"), scimetal.precision("strict"):
+        actual = getattr(sm_nd, name)(x, *args, size=size)
+        assert scimetal.last_route().engine == "cpu"
+    expected = getattr(sp_nd, name)(x, *args, size=size)
+    assert actual.tobytes() == expected.tobytes()
+
+
 @pytest.mark.parametrize("policy", ["strict", "fast"])
 @pytest.mark.parametrize("shape,axes", [((40, 40), (1, 0)), ((40, 3, 40), (-1, 0))])
 @pytest.mark.parametrize("name,args,options", [

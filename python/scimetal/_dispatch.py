@@ -52,58 +52,22 @@ def _caller_stacklevel() -> int:
     return 2
 
 
-_ONCE_KEY = (_PRECISION_WARNING_MESSAGE, PrecisionWarning)
-_WARNINGS_CTX = getattr(warnings, "_warnings_context", None)
-_warned_filters = None
-_warned_version = -1
-_warned_action = None
-_warned_uses_once_registry = False
-_warned_impl = None
-_warned_showwarning = None
-_warned_ctx = None
-
-
-def _precision_warning_action() -> str | None:
-    for action, msg, cat, mod, lineno in warnings.filters:
-        if issubclass(PrecisionWarning, cat):
-            if msg is None and mod is None and lineno == 0:
-                return action
-            return None
-    return None
+_CONTEXT_AWARE_WARNINGS = getattr(sys.flags, "context_aware_warnings", False)
+_IGNORE_PRECISION = ("ignore", None, PrecisionWarning, None, 0)
 
 
 def warn_precision_once(input_dtype, compute_dtype: str) -> None:
     """Emit PrecisionWarning once when a float64/complex128 input runs in float32/complex64."""
-    global _warned_filters, _warned_version, _warned_action
-    global _warned_uses_once_registry, _warned_impl, _warned_showwarning, _warned_ctx
-    if input_dtype is None or (compute_dtype != "float32" and compute_dtype != "complex64"):
+    if input_dtype is None or compute_dtype not in ("float32", "complex64"):
         return
-    dt = input_dtype if type(input_dtype) is np.dtype else np.dtype(input_dtype)
-    if dt.char not in "dD":
+    if np.dtype(input_dtype).char not in "dD":
         return
-    cur_filters = warnings.filters
-    cur_ver = getattr(warnings, "_filters_version", -2)
-    cur_impl = getattr(warnings, "_showwarnmsg_impl", None)
-    cur_show = warnings.showwarning
-    cur_ctx = _WARNINGS_CTX.get(None) if _WARNINGS_CTX is not None else None
-    if (cur_filters is _warned_filters and cur_ver == _warned_version
-            and cur_impl is _warned_impl and cur_show is _warned_showwarning
-            and cur_ctx is _warned_ctx):
-        if _warned_action == "ignore":
-            return
-        if _warned_action == "once":
-            if not _warned_uses_once_registry or _ONCE_KEY in warnings.onceregistry:
-                return
+    # simplefilter() can mutate the list in place. Only skip the stack walk
+    # for a leading unconditional ignore rule on the active global list.
+    # Let Python handle context-local filters and its own "once" registry.
+    if not _CONTEXT_AWARE_WARNINGS and next(iter(warnings.filters), None) == _IGNORE_PRECISION:
+        return
     warnings.warn(_PRECISION_WARNING_MESSAGE, PrecisionWarning, stacklevel=_caller_stacklevel())
-    action = _precision_warning_action()
-    if action in ("once", "ignore"):
-        _warned_filters = warnings.filters
-        _warned_version = getattr(warnings, "_filters_version", -2)
-        _warned_action = action
-        _warned_uses_once_registry = (action == "once" and _ONCE_KEY in warnings.onceregistry)
-        _warned_impl = getattr(warnings, "_showwarnmsg_impl", None)
-        _warned_showwarning = warnings.showwarning
-        _warned_ctx = _WARNINGS_CTX.get(None) if _WARNINGS_CTX is not None else None
 
 
 class NotAccelerated(Exception):

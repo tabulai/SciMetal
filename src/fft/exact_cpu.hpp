@@ -367,8 +367,10 @@ inline const Tw4096& tw4096() noexcept {
     return t;
 }
 
+// Complex row transforms accept identical input and output pointers in the
+// four-step FFT. Read the entire row into scratch before writing any results.
 template<bool Fwd, bool UseStnp, bool FuseTwiddle, bool FuseScale>
-void fft4096_row(const double* __restrict__ in, double* __restrict__ out, uint64_t row_idx, uint64_t m2,
+void fft4096_row(const double* in, double* out, uint64_t row_idx, uint64_t m2,
                  const ExactTwiddle2Level* tw_tbl, double scale) noexcept {
     const Tw4096& tw = tw4096();
     // Stage 1 operates in-place on r0/i0 -> 72 KiB total stack (fits 100% inside 128 KiB L1D!).
@@ -552,7 +554,7 @@ inline const Tw2048& tw2048() noexcept {
 }
 
 template<bool Fwd, bool UseStnp, bool FuseTwiddle, bool FuseScale>
-void fft2048_row(const double* __restrict__ in, double* __restrict__ out, uint64_t row_idx, uint64_t m2,
+void fft2048_row(const double* in, double* out, uint64_t row_idx, uint64_t m2,
                  const ExactTwiddle2Level* tw_tbl, double scale) noexcept {
     const Tw2048& tw = tw2048();
     // Stage 1 operates in-place on r0/i0 -> 36 KiB total stack (fits even E-core 64 KiB L1D!).
@@ -734,7 +736,7 @@ inline const Tw1024& tw1024() noexcept {
 }
 
 template<bool Fwd, bool FuseTwiddle, bool FuseScale>
-void fft1024_row(const double* __restrict__ in, double* __restrict__ out, uint64_t row_idx, uint64_t m2,
+void fft1024_row(const double* in, double* out, uint64_t row_idx, uint64_t m2,
                  const ExactTwiddle2Level* tw_tbl, double scale) noexcept {
     const Tw1024& tw = tw1024();
     alignas(64) double r0[512][2], i0[512][2];     // 16 KiB
@@ -1148,7 +1150,7 @@ inline void fft65536_step3_rows(const double* __restrict__ res_r, const double* 
 }
 
 template<bool Fwd, bool UseStnp, bool FuseScale>
-inline void fft65536_row(const double* __restrict__ in, double* __restrict__ out, double scale) noexcept {
+inline void fft65536_row(const double* in, double* out, double scale) noexcept {
     constexpr size_t S = Tw65536::stride;
     constexpr size_t buf_doubles = 256u * S;
     thread_local std::vector<double> scratch;
@@ -2107,7 +2109,7 @@ __attribute__((always_inline)) static inline void apply_2p21_twiddle_pair(
 }
 
 // Forward 2048-pt row FFT with UnityRoots(2^21, 2048) + fused cm=1 FMA 4-step twiddle for r2c(2^22).
-inline void fft2048_row_r2c2p22(const double* __restrict__ in, double* __restrict__ out, uint64_t j) noexcept {
+inline void fft2048_row_r2c2p22(double* row, uint64_t j) noexcept {
     const TwR2C2p22& tw = tw_r2c2p22();
     alignas(64) double r0[256][8], i0[256][8];
     alignas(64) double r2[8][4][8], i2[8][4][8];
@@ -2115,7 +2117,7 @@ inline void fft2048_row_r2c2p22(const double* __restrict__ in, double* __restric
     for (int i = 0; i < 256; i += 2) {
         float64x2_t xr[8], xi[8], yr[8], yi[8], tr[8], ti[8];
         for (int k = 0; k < 8; ++k) {
-            const float64x2x2_t v = vld2q_f64(in + (k * 256 + i) * 2);
+            const float64x2x2_t v = vld2q_f64(row + (k * 256 + i) * 2);
             xr[k] = v.val[0]; xi[k] = v.val[1];
         }
         r8_vec<true>(xr, xi, yr, yi);
@@ -2214,7 +2216,7 @@ inline void fft2048_row_r2c2p22(const double* __restrict__ in, double* __restric
                 for (int p = 0; p < 4; ++p) {
                     apply_2p21_twiddle_pair(out_r[k3][p], out_i[k3][p], r_base + static_cast<uint64_t>(p * 2), j, tw);
                 }
-                double* dst = out + r_base * 2;
+                double* dst = row + r_base * 2;
                 vst1q_f64(dst + 0,  vzip1q_f64(out_r[k3][0], out_i[k3][0]));
                 vst1q_f64(dst + 2,  vzip2q_f64(out_r[k3][0], out_i[k3][0]));
                 vst1q_f64(dst + 4,  vzip1q_f64(out_r[k3][1], out_i[k3][1]));
@@ -2229,14 +2231,14 @@ inline void fft2048_row_r2c2p22(const double* __restrict__ in, double* __restric
 }
 
 // Forward 1024-pt row FFT with UnityRoots(2^21, 2048) at step=2048 for r2c(2^22).
-inline void fft1024_row_r2c2p22(const double* __restrict__ in, double* __restrict__ out) noexcept {
+inline void fft1024_row_r2c2p22(double* row) noexcept {
     const TwR2C2p22& tw = tw_r2c2p22();
     alignas(64) double r0[512][2], i0[512][2];
     alignas(64) double r2[8][8][2], i2[8][8][2];
 
     for (int i = 0; i < 512; i += 2) {
-        const float64x2x2_t a = vld2q_f64(in + i * 2);
-        const float64x2x2_t b = vld2q_f64(in + (512 + i) * 2);
+        const float64x2x2_t a = vld2q_f64(row + i * 2);
+        const float64x2x2_t b = vld2q_f64(row + (512 + i) * 2);
         const float64x2_t y0r = vaddq_f64(a.val[0], b.val[0]), y0i = vaddq_f64(a.val[1], b.val[1]);
         const float64x2_t d1r = vsubq_f64(a.val[0], b.val[0]), d1i = vsubq_f64(a.val[1], b.val[1]);
         float64x2_t y1r, y1i;
@@ -2300,7 +2302,7 @@ inline void fft1024_row_r2c2p22(const double* __restrict__ in, double* __restric
             r8_vec<true>(xr, xi, yr, yi);
             for (int k3 = 0; k3 < 8; ++k3) {
                 const uint64_t r_base = static_cast<uint64_t>(k3 * 128 + k2 * 16 + k1 * 2);
-                double* dst = out + r_base * 2;
+                double* dst = row + r_base * 2;
                 vst1q_f64(dst + 0, vzip1q_f64(yr[k3], yi[k3]));
                 vst1q_f64(dst + 2, vzip2q_f64(yr[k3], yi[k3]));
             }

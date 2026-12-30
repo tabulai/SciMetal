@@ -80,6 +80,30 @@ def test_strict_savgol_equals_scipy(mode, dtype):
             np.testing.assert_array_equal(actual, scipy_signal.savgol_filter(trace, window, order, **options), strict=True)
 
 
+def test_strict_savgol_uses_installed_double_precision_edge_fit(monkeypatch, request):
+    from scimetal.signal import _filter_design
+
+    # Emulate the float32 edge rounding of older SciPy even on a newer build.
+    shapes = []
+
+    def double_fit(x, *args, **kwargs):
+        shapes.append(x.shape)
+        return scipy_signal.savgol_filter(x.astype(np.float64), *args, **kwargs).astype(x.dtype)
+
+    monkeypatch.setattr(_filter_design, "_scipy_savgol", double_fit)
+    check = _filter_design._savgol_edges_reproduce_scipy
+    check.cache_clear()
+    request.addfinalizer(check.cache_clear)
+    data = np.random.default_rng(42).standard_normal((129, 513)).astype(np.float32)
+    expected = scipy_signal.savgol_filter(data.astype(np.float64), 31, 3).astype(np.float32)
+    with scimetal.precision("strict"), scimetal.device("cpu"):
+        actual = signal.savgol_filter(data, 31, 3)
+    assert scimetal.last_route().engine == "cpu"
+    assert not check()
+    assert shapes[-1] == (129, 62)  # Only the two windows went to SciPy.
+    assert actual.tobytes() == expected.tobytes()
+
+
 def test_savgol_single_precision_and_its_guards():
     # Large enough for single precision, which takes signals it filters
     # accurately and leaves the others to double precision.

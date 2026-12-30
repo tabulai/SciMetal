@@ -1768,7 +1768,7 @@ sm_status sm_fft_exact_r2c_1d_pow2(sm_context* context, const void* src, void* d
         // 2. 1024 rows of 2048-pt FFT + fused cm=1 FMA 4-step twiddle (UnityRoots(2^21, 2048))
         exact_parallel_tasks(256u, true, [&](uint64_t tid) {
             for (uint64_t j = tid * 4u; j < (tid + 1u) * 4u; ++j) {
-                sm::detail::fft::exact_cpu::fft2048_row_r2c2p22(tmp + j * 4096u, tmp + j * 4096u, j);
+                sm::detail::fft::exact_cpu::fft2048_row_r2c2p22(tmp + j * 4096u, j);
             }
         });
         // 3. Transpose tmp (1024, 2048) -> res (2048, 1024)
@@ -1776,7 +1776,7 @@ sm_status sm_fft_exact_r2c_1d_pow2(sm_context* context, const void* src, void* d
         // 4. 2048 rows of 1024-pt FFT (UnityRoots(2^21, 2048) at step=2048)
         exact_parallel_tasks(256u, true, [&](uint64_t tid) {
             for (uint64_t r = tid * 8u; r < (tid + 1u) * 8u; ++r) {
-                sm::detail::fft::exact_cpu::fft1024_row_r2c2p22(res + r * 2048u, res + r * 2048u);
+                sm::detail::fft::exact_cpu::fft1024_row_r2c2p22(res + r * 2048u);
             }
         });
         // 5. Fused tiled transpose + exact r2c unpack (+ optional scale)

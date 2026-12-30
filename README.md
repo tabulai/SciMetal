@@ -206,9 +206,9 @@ What to know:
 |---|---|
 | `ndimage.distance_transform_edt` | Exact float64 distances for 2-D Boolean or uint8 masks with unit spacing, computed on the CPU's performance cores. `device("gpu")` selects the Metal kernels. |
 | `ndimage.label` | Four-connected components on C-contiguous 2-D Boolean or uint8 masks. Returns the same int32 labels and component count as SciPy. Runs on the performance cores, or on Metal for very long masks with fewer than 64 columns. |
-| `signal.savgol_filter` | Smoothing and derivatives of float32 or float64 signals with the native 1-D filter. Default `mode="interp"` applies the installed SciPy's polynomial fit at the edges in double precision; strict precision calls that fit itself and returns SciPy's values bit for bit. |
+| `signal.savgol_filter` | Smoothing and derivatives of float32 or float64 signals with the native 1-D filter. For `mode="interp"`, strict precision checks the cached polynomial fit against the installed SciPy. If rounding differs, SciPy fits the two edge windows. |
 | `signal.freqz_sos` | Dense frequency sweeps of up to 128 real float32 or float64 second-order sections. The CPU engine repeats NumPy's sequence of rounded operations, so results equal SciPy's under every policy; it checks this against the installed SciPy on first use. `set_device("gpu")` selects a single-precision Metal kernel. Non-finite responses go through SciPy. |
-| `special.voigt_profile` | Broadcast float32 or float64 positions and line widths. In fast and refined precision, float32 lines of fixed widths are interpolated on the CPU and large float32 grids of other shapes are evaluated on Metal. Every other native call, including all float64 and strict ones, runs SciPy's own compiled kernel on all performance cores and returns its values bit for bit. Ufunc options such as `out=` and `where=` go through SciPy. |
+| `special.voigt_profile` | Broadcast float32 or float64 positions and line widths. In fast and refined precision, float32 lines of fixed widths can use CPU interpolation and large float32 grids can run on Metal. With automatic routing, fast precision can also approximate fixed-width float64 profiles from 1,024 elements. Use strict precision for the exact CPU path. Ufunc options such as `out=` and `where=` go through SciPy. |
 
 Use the usual SciPy arguments and inspect `scimetal.explain()` after a call to
 see the engine selected for that input. For example, requesting nearest-site
@@ -275,7 +275,10 @@ run `cmake --preset metal -U SM_FAMILIES` before rebuilding to pick up
   `gaussian_gradient_magnitude`, which squares them).
 - **`refined`**: single-precision compute plus a double-precision correction where one
   exists; otherwise behaves as `fast`.
-- **`strict`** keeps double-precision work on the CPU. `signal.convolve2d` and
+- **`strict`** keeps double-precision arithmetic on the CPU. Automatic routing
+  can use Metal for exact rank and min/max selection on float64 arrays by
+  comparing integer keys. For compact 2-D windows the crossover depends on
+  the filter, input dtype and image size. `signal.convolve2d` and
   `signal.correlate2d` can use the native CPU engine for real NumPy inputs with a
   `float32` or `float64` result, integer images with a floating-point kernel
   included. SciMetal recognizes the FIR binaries from

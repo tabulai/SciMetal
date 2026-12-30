@@ -196,6 +196,26 @@ def _fit_savgol_edges_strict(x, out, axis, window_length, polyorder, deriv, delt
     return True
 
 
+@functools.cache
+def _savgol_edges_reproduce_scipy():
+    """Check the installed SciPy edge fit before using the cached LAPACK path."""
+    # SciPy 1.15 fits float32 samples with np.polyfit in double precision.
+    # Newer builds can fit in the input dtype. Check both ends and a derivative
+    # once, then use SciPy's own fits if the rounding differs.
+    rng = np.random.default_rng(42)
+    for dtype, window, deriv in ((np.float32, 31, 0), (np.float64, 12, 2)):
+        x = rng.standard_normal((7, 2 * window)).astype(dtype)
+        out = np.empty_like(x)
+        if not _fit_savgol_edges_strict(x, out, 1, window, 3, deriv, .3):
+            return False
+        expected = _scipy_savgol(x, window, 3, deriv=deriv, delta=.3, axis=1, mode="interp")
+        half = window // 2
+        for edge in (slice(None, half), slice(-half, None)):
+            if out[:, edge].tobytes() != expected[:, edge].tobytes():
+                return False
+    return True
+
+
 def _fit_savgol_edges(x, out, axis, edges):
     """Write both fitted edges into ``out``.
 
@@ -243,7 +263,7 @@ def savgol_filter(x, window_length, polyorder, deriv=0, delta=1.0, axis=-1,
     if interpolation:
         mode, cval = "constant", 0.0
     interpolation = interpolation and half > 0
-    # Strict results take the ends from SciPy's own fit, whose rounding no matrix repeats.
+    # Strict results need the rounding of the installed SciPy's edge fit.
     strict = _config.get_precision() == "strict"
     edges = (_savgol_edge_weights(window_length, polyorder, deriv, delta, x.dtype.char)
              if interpolation and not strict else None)
@@ -260,7 +280,8 @@ def savgol_filter(x, window_length, polyorder, deriv=0, delta=1.0, axis=-1,
         out = _nd._run("signal.savgol_filter", x, [fir], None)
         interpolation = interpolation and not (edges is not None and _fit_savgol_edges(x, out, axis, edges))
     if interpolation:
-        if not (strict and _fit_savgol_edges_strict(x, out, axis, window_length, polyorder, deriv, delta)):
+        if not (strict and _savgol_edges_reproduce_scipy()
+                and _fit_savgol_edges_strict(x, out, axis, window_length, polyorder, deriv, delta)):
             # Joining the two windows preserves both polynomial fits (and their
             # warnings) using the public SciPy API without filtering the full trace.
             selection = [slice(None)] * x.ndim

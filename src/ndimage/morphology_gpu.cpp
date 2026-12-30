@@ -113,6 +113,38 @@ gpu::Grid grid_for_nd(const array::Shape& shape) {
 } // namespace
 
 namespace {
+// Warm strict auto vs CPU on M1 Ultra, 512² through 4096². Compact 2-D
+// windows benefit from the NEON row kernels long after the general Metal
+// minimum. Check before starting a GPU operation or compiling a network.
+constexpr uint64_t megapixel = uint64_t{1} << 20;
+constexpr uint64_t network_min_elements = megapixel / 4;
+
+uint64_t strict_min_elements(const DenseMinMaxPlan& plan) noexcept {
+    const size_t taps = plan.taps.taps.size();
+    if (plan.shape.ndim != 2 || plan.shape.dims[1] < 64 ||
+        plan.fshape[0] > 9 || plan.fshape[1] > 9 || taps > 49)
+        return network_min_elements;
+    // Flat min/max is cheaper than rank selection. Larger footprints use
+    // the CPU engine that reuses partial extrema across neighboring rows.
+    if (plan.in_dtype == SM_FLOAT64) return (taps <= 29 ? 12 : 20) * megapixel;
+    if (taps <= 13) return 12 * megapixel;
+    // For larger float32 disks the crossover is just below UHD (3840×2160).
+    return taps <= 29 ? 5 * megapixel : 15 * megapixel / 2;
+}
+
+uint64_t strict_min_elements(const RankPlan& plan) noexcept {
+    if (plan.shape.ndim != 2 || plan.shape.dims[1] < 64 ||
+        !plan.all_true_footprint || plan.fshape[0] != plan.fshape[1])
+        return network_min_elements;
+    const bool f64 = plan.in_dtype == SM_FLOAT64;
+    switch (plan.fshape[0]) {
+    case 3: return (gpu_median_side(plan) ? 12 : 5) * megapixel;
+    case 5: return (f64 && !gpu_median_side(plan) ? 2 : 3) * megapixel;
+    case 7: return f64 ? megapixel : 3 * megapixel / 2;
+    default: return network_min_elements;
+    }
+}
+
 bool network_ready(const auto& plan, uint32_t rank, std::chrono::microseconds patience) {
     float cval = 0.0f;
     double magnitude = 0.0;
@@ -134,7 +166,7 @@ bool gpu_network_ready(const RankPlan& plan, std::chrono::microseconds patience)
 BufferPtr run_gpu_dense_minmax_strict(sm_context* context, const DenseMinMaxPlan& plan, const sm_array& input) {
     if (plan.in_dtype != plan.out_dtype || (plan.in_dtype != SM_FLOAT64 && plan.in_dtype != SM_FLOAT32)) return {};
     if (plan.taps.has_structure || plan.shape.ndim < 2 || plan.shape.ndim > 3) return {};
-    if (plan.shape.elements < (uint64_t{1} << 18) || storage_kind(context) != SM_BUFFER_METAL) return {};
+    if (plan.shape.elements < strict_min_elements(plan) || storage_kind(context) != SM_BUFFER_METAL) return {};
     const size_t k = plan.taps.taps.size();
     const size_t min_taps = plan.in_dtype == SM_FLOAT64 ? 17u : 13u;
     if (k < min_taps) return {};
@@ -154,7 +186,7 @@ BufferPtr run_gpu_dense_minmax_strict(sm_context* context, const DenseMinMaxPlan
 BufferPtr run_gpu_rank_strict(sm_context* context, const RankPlan& plan, const sm_array& input) {
     if (plan.in_dtype != plan.out_dtype || (plan.in_dtype != SM_FLOAT64 && plan.in_dtype != SM_FLOAT32)) return {};
     if (plan.taps.has_structure || plan.shape.ndim < 2 || plan.shape.ndim > 3) return {};
-    if (plan.shape.elements < (uint64_t{1} << 18) || storage_kind(context) != SM_BUFFER_METAL) return {};
+    if (plan.shape.elements < strict_min_elements(plan) || storage_kind(context) != SM_BUFFER_METAL) return {};
     const size_t k = plan.taps.taps.size();
     const size_t min_taps = plan.in_dtype == SM_FLOAT64 ? 9u : 13u;
     if (k < min_taps) return {};
