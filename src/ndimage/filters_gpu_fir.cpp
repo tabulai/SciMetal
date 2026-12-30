@@ -1178,9 +1178,10 @@ BufferPtr run_strict_impl(sm_context* context, const array::Shape& shape, const 
     }
     if (max_taps < 5) return BufferPtr{};
     if (is_f64 && program.stages.size() <= 2 && total_ops < 40) return BufferPtr{};
+    if (!is_f64 && program.stages.size() == 1 && total_ops < 16) return BufferPtr{};
     uint64_t total_work = 0;
     if (sm_checked_mul(elements, total_ops, &total_work) != SM_OK) total_work = UINT64_MAX;
-    if (total_work < (is_f64 ? (uint64_t{650} << 20) : (uint64_t{80} << 20))) return BufferPtr{};
+    if (total_work < (is_f64 ? (uint64_t{650} << 20) : (uint64_t{160} << 20))) return BufferPtr{};
 
     const uint64_t in_es = array::dtype_size(input.dtype);
     const uint64_t out_es = array::dtype_size(out_dtype);

@@ -694,9 +694,9 @@ BufferPtr run_strict_gpu(sm_context* ctx, const StencilSpec& spec, const TapTabl
     }
 
     const uint64_t K = taps.taps.size();
-    // 16-core NEON double-precision dense kernel already saturates 5x5 float32/float64;
-    // GPU DF wins strongly on integer inputs (u8/i8/u16/i16) and >= 7x7 float32, and GPU FP64 on >= 7x7 large float64.
-    if ((is_f64 || spec.in_dtype == SM_FLOAT32) && K < 49) return BufferPtr{};
+    // 16-core NEON dense kernels (kernel_2rows / run_byte_dense_strict) already saturate 5x5 across all dtypes;
+    // GPU DF/FP64 strict wins strongly on larger windows (>= 7x7, K >= 49).
+    if (K < 49) return BufferPtr{};
     uint64_t work = 0;
     if (sm_checked_mul(elements, K, &work) != SM_OK) work = UINT64_MAX;
     if (work < (is_f64 ? (uint64_t{800} << 20) : (uint64_t{100} << 20))) return BufferPtr{};
