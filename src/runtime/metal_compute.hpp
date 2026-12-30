@@ -38,6 +38,10 @@ Binding bind(const sm_buffer*, sm_context*);
 // when the embedded kernel library cannot load.
 void require_runtime();
 
+// Experimental CPU/GPU shader flags are opt-in. Normal synchronous calls
+// wait for Metal to make the whole command buffer's writes visible.
+bool rendezvous_available() noexcept;
+
 // For chunk tables: the GPU address of a buffer's first byte, and the
 // resource a batch must make resident to read through that address.
 uint64_t address(const sm_buffer*, sm_context*);

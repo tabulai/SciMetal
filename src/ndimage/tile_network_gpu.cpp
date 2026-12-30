@@ -39,20 +39,6 @@ using tiles::Params;
 using tiles::Store;
 using tiles::Value;
 
-bool network_can_wait_flag() noexcept {
-    static const bool ok = []() noexcept {
-        const char* val = std::getenv("MTL_SHADER_VALIDATION");
-        if (val && *val && std::strcmp(val, "0") != 0) return false;
-        const char* dbg = std::getenv("MTL_DEBUG_LAYER");
-        if (dbg && *dbg && std::strcmp(dbg, "0") != 0) return false;
-        const char* sync = std::getenv("SCIMETAL_GPU_SYNC");
-        if (sync && (std::strcmp(sync, "wait") == 0 || std::strcmp(sync, "off") == 0 || std::strcmp(sync, "0") == 0)) return false;
-        const char* tr = std::getenv("SCIMETAL_GPU_TRACE");
-        if (tr && *tr && std::strcmp(tr, "0") != 0) return false;
-        return true;
-    }();
-    return ok;
-}
 uint32_t next_network_ticket() noexcept {
     static std::atomic<uint32_t> seq{1};
     uint32_t t = seq.fetch_add(1, std::memory_order_relaxed);
@@ -477,7 +463,7 @@ std::optional<bool> run_in_place(sm_context* context, const NetworkFilter& filte
     std::unique_ptr<gpu::Input> single;
     if (!native && !filter.exact_strict) single = std::make_unique<gpu::Input>(context, input, filter.shape, /*raw_bool=*/true);
     BufferPtr edges, edges_lo, edges_hi;
-    const bool use_flag = network_can_wait_flag() && filter.shape.elements >= (uint64_t{1} << 18);
+    const bool use_flag = gpu::rendezvous_available() && filter.shape.elements >= (uint64_t{1} << 18);
     uint32_t ticket = 0;
     BufferPtr flag_buf;
     volatile uint32_t* flag_ptr = nullptr;
@@ -863,7 +849,7 @@ std::optional<bool> run_banded_in_place(sm_context* context, const NetworkFilter
     const double* schedule = input_bytes >= (uint64_t{32} << 20) ? shares_3 : shares_2;
     const size_t n_bands = total_slices >= 64 ? (input_bytes >= (uint64_t{32} << 20) ? 3u : 2u) : 1u;
 
-    const bool use_flag = network_can_wait_flag() && elements >= (uint64_t{1} << 18);
+    const bool use_flag = gpu::rendezvous_available() && elements >= (uint64_t{1} << 18);
     uint32_t ticket = 0;
     bool signaled = false;
     BufferPtr flag_buf;
@@ -1094,7 +1080,7 @@ bool run_stream_strict_2d(sm_context* context, const NetworkFilter& filter, cons
     const uint32_t tile_rows = params.tiles[1], tile = kernel.tile[1], reach = kernel.box[1];
     const uint32_t n_bands = elements >= (uint64_t{1} << 22) && tile_rows >= 64 ? 4u : 1u;
 
-    const bool use_flag = network_can_wait_flag() && elements >= (uint64_t{1} << 18);
+    const bool use_flag = gpu::rendezvous_available() && elements >= (uint64_t{1} << 18);
     uint32_t ticket = 0;
     bool signaled = false;
     BufferPtr flag_buf;
@@ -1482,7 +1468,7 @@ BufferPtr run_gpu_network(sm_context* context, const NetworkFilter& filter, cons
     const uint32_t tile_rows = params.tiles[slow], tile = kernel->tile[slow], reach = kernel->box[slow];
     const uint32_t bands = elements >= (uint64_t{1} << 22) && tile_rows >= 64 ? 4 : 1;
     const bool try_float = !native;
-    const bool use_flag = network_can_wait_flag() && elements >= (uint64_t{1} << 18);
+    const bool use_flag = gpu::rendezvous_available() && elements >= (uint64_t{1} << 18);
     auto run_stream = [&](bool use_float, bool allow_specials) -> bool {
         uint32_t ticket = 0;
         bool signaled = false;

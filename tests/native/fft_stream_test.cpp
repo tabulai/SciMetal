@@ -541,11 +541,14 @@ std::shared_ptr<const stream::Program> banded_program(const stream::Request& req
 }
 
 void test_rendezvous() {
-    if (!gpu::rendezvous_available()) { // opt-in: ctest runs this once more with it
-        const char* const sync = std::getenv("SCIMETAL_GPU_SYNC");
-        CHECK(validated || !sync || std::strcmp(sync, "gate") != 0);
-        return;
-    }
+    // The normal and gated test runs must exercise different wait paths.
+    const char* const sync = std::getenv("SCIMETAL_GPU_SYNC");
+    const bool requested = sync && std::strcmp(sync, "gate") == 0;
+    const char* const debug = std::getenv("MTL_DEBUG_LAYER");
+    const bool debug_layer = debug && *debug && std::strcmp(debug, "0") != 0;
+    CHECK(gpu::rendezvous_available() ==
+          (requested && !validated && !debug_layer && std::getenv("SCIMETAL_GPU_TRACE") == nullptr));
+    if (!gpu::rendezvous_available()) return;
     const auto start = std::chrono::steady_clock::now();
     { // opened in any order, also before the commit
         gpu::Batch batch(context);

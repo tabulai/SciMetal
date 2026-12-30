@@ -118,6 +118,21 @@ def test_direct_cpu_modes_and_dtypes(func, mode, dtype1, dtype2):
         assert_close_direct(ours_sw, ref_sw, b, a, "cpu")
 
 
+@pytest.mark.parametrize("function", ["convolve2d", "fftconvolve"])
+def test_gpu_output_is_ready_on_return(gpu, function):
+    # A delayed comparison can hide stale reads while Metal finishes writing.
+    # Alternate the sign so a reused output buffer has the wrong contents.
+    x = rand_arr((24, 30), np.float32, seed=3)
+    kernel = rand_arr((4, 6), np.float32, seed=4)
+    reference = getattr(ss, function)(x, kernel, mode="same")
+    call = getattr(msig, function)
+    with scimetal.precision("fast"), scimetal.device("gpu"):
+        for sign in (1, -1) * 16:
+            snapshot = call(sign * x, kernel, mode="same").copy()
+            assert scimetal.last_route().engine == "gpu"
+            np.testing.assert_allclose(snapshot, sign * reference, rtol=1e-5, atol=2e-5)
+
+
 def test_convolve2d_correlate2d_even_center_and_boundaries(gpu):
     a = rand_arr((24, 30), np.float64, seed=3)
     b = rand_arr((4, 6), np.float64, seed=4)

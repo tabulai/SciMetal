@@ -25,20 +25,6 @@
 
 namespace sm::detail::dense_correlate {
 namespace {
-bool dense_can_wait_flag() noexcept {
-    static const bool ok = []() noexcept {
-        const char* val = std::getenv("MTL_SHADER_VALIDATION");
-        if (val && *val && std::strcmp(val, "0") != 0) return false;
-        const char* dbg = std::getenv("MTL_DEBUG_LAYER");
-        if (dbg && *dbg && std::strcmp(dbg, "0") != 0) return false;
-        const char* sync = std::getenv("SCIMETAL_GPU_SYNC");
-        if (sync && std::strcmp(sync, "wait") == 0) return false;
-        const char* tr = std::getenv("SCIMETAL_GPU_TRACE");
-        if (tr && *tr && std::strcmp(tr, "0") != 0) return false;
-        return true;
-    }();
-    return ok;
-}
 uint32_t next_dense_ticket() noexcept {
     static std::atomic<uint32_t> seq{1};
     uint32_t t = seq.fetch_add(1, std::memory_order_relaxed);
@@ -286,7 +272,7 @@ BufferPtr run_tiled(sm_context* ctx, const StencilSpec& spec, const TapTable& ta
     if (raw) source = find_owned(ctx, input.data, in_bytes);
     else if (array::is_small_int(input.dtype) || find_owned(ctx, input.data, in_bytes))
         direct = std::make_unique<gpu::Input>(ctx, input, spec.in_shape, /*raw_bool=*/true);
-    const bool use_flag = dense_can_wait_flag() && spec.out_shape.elements >= (uint64_t{1} << 18);
+    const bool use_flag = gpu::rendezvous_available() && spec.out_shape.elements >= (uint64_t{1} << 18);
     BufferPtr flag_buf;
     volatile uint32_t* flag_ptr = nullptr;
     uint32_t ticket = 0;
@@ -814,7 +800,7 @@ BufferPtr run_strict_gpu(sm_context* ctx, const StencilSpec& spec, const TapTabl
     p.cval_bits[0] = static_cast<uint32_t>(cb & 0xFFFFFFFFu);
     p.cval_bits[1] = static_cast<uint32_t>(cb >> 32);
 
-    const bool use_flag = dense_can_wait_flag();
+    const bool use_flag = gpu::rendezvous_available();
     BufferPtr flag_buf;
     volatile uint32_t* flag_ptr = nullptr;
     uint32_t ticket = 0;

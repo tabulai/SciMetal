@@ -131,22 +131,27 @@ SciMetal 0.1.4 uses faster NEON and Metal kernels and adjusts when image filters
 switch to the GPU. Strict Savitzky–Golay filtering checks the installed SciPy's
 edge rounding. This release also fixes in-place FFT aliasing and ensures that
 changes to Python's warning filters take effect for `PrecisionWarning`.
+Synchronous GPU calls now wait for Metal completion by default. The experimental
+`SCIMETAL_GPU_SYNC=gate` setting can expose stale results on virtualized GPUs.
 
 On an M1 Ultra with SciPy 1.18.1, the median speedup over 0.1.3 across 164 warm
-workloads was **1.31× in fast mode** and **1.29× in strict mode** with automatic
-routing. A subset of 81 strict workloads using the CPU policy showed a **1.10×**
+workloads was **1.12× in fast mode** and **1.24× in strict mode** with automatic
+routing. A subset of 81 strict workloads using the CPU policy showed a **1.14×**
 median speedup. Hardware, shape and dtype affect the results.
 
 | Strict mode, automatic routing | 0.1.3 | 0.1.4 |
 |---|---:|---:|
-| `median_filter` 1024², 3×3 (`float64`) | 0.157 ms | 0.096 ms |
-| `median_filter` 4096², 5×5 (`float64`) | 5.187 ms | 2.497 ms |
-| `fftconvolve` 4096² × 4096² (`float64`) | 171.0 ms | 44.6 ms |
+| `median_filter` 1024², 3×3 (`float64`) | 0.182 ms | 0.101 ms |
+| `median_filter` 4096², 5×5 (`float64`) | 5.290 ms | 2.848 ms |
+| `savgol_filter` 4096², window 31 (`float32`) | 8.119 ms | 5.183 ms |
+| `fftconvolve` 4096² × 4096² (`float64`) | 189.8 ms | 47.5 ms |
 
 Of the 164 strict outputs, 158 matched 0.1.3 byte for byte. Six signal
-convolution and correlation cases differed in rounding. See the
-[per-workload results](bench/results/m1-ultra/neon-v0.1.3.csv) and
-[benchmark method](https://github.com/tabulai/SciMetal/pull/11).
+convolution and correlation cases differed in rounding. The
+[release measurements](bench/results/m1-ultra/v0.1.4-vs-v0.1.3.csv) use the
+final synchronization defaults. Two local Release builds ran in alternating
+order over six blocks after warmup. Each speedup divides the 0.1.3 median
+call time by the 0.1.4 median for the same workload.
 
 ## New in 0.1.3
 

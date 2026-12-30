@@ -47,21 +47,6 @@ bool overflows_float32(double value) noexcept {
     return std::isfinite(value) && std::fabs(value) >= float32_overflow_threshold;
 }
 
-bool conv2d_can_wait_flag() noexcept {
-    static const bool ok = []() noexcept {
-        const char* val = std::getenv("MTL_SHADER_VALIDATION");
-        if (val && *val && std::strcmp(val, "0") != 0) return false;
-        const char* dbg = std::getenv("MTL_DEBUG_LAYER");
-        if (dbg && *dbg && std::strcmp(dbg, "0") != 0) return false;
-        const char* sync = std::getenv("SCIMETAL_GPU_SYNC");
-        if (sync && std::strcmp(sync, "wait") == 0) return false;
-        const char* tr = std::getenv("SCIMETAL_GPU_TRACE");
-        if (tr && *tr && std::strcmp(tr, "0") != 0) return false;
-        return true;
-    }();
-    return ok;
-}
-
 void conv2d_stream_convert_f64_f32(const double* __restrict in, float* __restrict out, uint64_t count,
                                    bool use_stream, array::ConvertReport& report) noexcept {
     uint64_t i = 0;
@@ -232,7 +217,7 @@ bool try_run_conv2d_gpu_hetero(sm_context* context, const dense_correlate::Stenc
 #endif
 
     const uint64_t out_bytes = spec.out_shape.elements * array::dtype_size(spec.out_dtype);
-    const bool use_flag = conv2d_can_wait_flag();
+    const bool use_flag = gpu::rendezvous_available();
     static std::atomic<uint32_t> ticket_seq{1};
     const uint32_t ticket = use_flag ? [&] {
         uint32_t t = ticket_seq.fetch_add(1, std::memory_order_relaxed);

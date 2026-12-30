@@ -227,21 +227,6 @@ MTL::ComputePipelineState* pipeline_for(const char* kernel, const Variant& v, bo
     return gpu::resolve_pipeline(kernel, &specialization);
 }
 
-bool fconv_can_wait_flag() noexcept {
-    static const bool ok = []() noexcept {
-        const char* val = std::getenv("MTL_SHADER_VALIDATION");
-        if (val && *val && std::strcmp(val, "0") != 0) return false;
-        const char* dbg = std::getenv("MTL_DEBUG_LAYER");
-        if (dbg && *dbg && std::strcmp(dbg, "0") != 0) return false;
-        const char* sync = std::getenv("SCIMETAL_GPU_SYNC");
-        if (sync && std::strcmp(sync, "wait") == 0) return false;
-        const char* tr = std::getenv("SCIMETAL_GPU_TRACE");
-        if (tr && *tr && std::strcmp(tr, "0") != 0) return false;
-        return true;
-    }();
-    return ok;
-}
-
 #if defined(__aarch64__) && defined(__ARM_NEON)
 // Permutation from GPU sm_fconv_rows (log_w=0, shift=-1/4) digit-reversed bin
 // index -> lane_fft<float> 4096-point paired_table bin index.
@@ -682,7 +667,7 @@ class Run {
 public:
     Run(sm_context* context, const Problem& problem, const Plan& plan, bool allow_hetero)
         : context_(context), p_(problem), plan_(plan), allow_hetero_(allow_hetero),
-          use_flag_(fconv_can_wait_flag()) {
+          use_flag_(gpu::rendezvous_available()) {
         const bool longer = plan.kind == Plan::Plane && (plan.x.fold > 1 || plan.y.fold > 1);
         twiddles_ = table(tables().twiddles.data(), (longer ? SM_FCONV_TABLE_VALUES : SM_FCONV_TABLE_BASIC_VALUES) * 2 * sizeof(float));
         if (use_flag_) {

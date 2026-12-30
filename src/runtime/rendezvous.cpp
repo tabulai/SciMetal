@@ -2,8 +2,6 @@
 #include "../kernels/sm_kernels.h"
 
 #include <atomic>
-#include <cstdlib>
-#include <cstring>
 
 namespace sm::detail::gpu {
 namespace {
@@ -27,28 +25,6 @@ Binding bind_flag(const sm_buffer* flags, sm_context* context, uint32_t index) {
 // domain that std::atomic_thread_fence orders for.
 inline void system_barrier() noexcept { __builtin_arm_dmb(0xF); }
 } // namespace
-
-bool rendezvous_available() noexcept {
-    static const bool available = []() noexcept {
-        // Default-on on Apple Silicon Metal 3+ unless explicitly disabled via
-        // SCIMETAL_GPU_SYNC=wait|off|0 or Metal validation layers are active.
-        const char* mode = std::getenv("SCIMETAL_GPU_SYNC");
-        if (mode && *mode &&
-            (std::strcmp(mode, "wait") == 0 || std::strcmp(mode, "off") == 0 || std::strcmp(mode, "0") == 0))
-            return false;
-        auto env_on = [](const char* name) {
-            const char* v = std::getenv(name);
-            return v && *v && std::strcmp(v, "0") != 0;
-        };
-        if (env_on("MTL_SHADER_VALIDATION") || env_on("MTL_DEBUG_LAYER")) return false;
-        try {
-            return shared_device()->device->supportsFamily(MTL::GPUFamilyMetal3);
-        } catch (...) {
-            return false;
-        }
-    }();
-    return available;
-}
 
 uint32_t rendezvous_patience(uint32_t spins) noexcept { return gate_spins.exchange(spins, std::memory_order_relaxed); }
 

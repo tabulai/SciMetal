@@ -18,9 +18,10 @@ python -m pip install --upgrade scimetal
 SciMetal 0.1.4 speeds up image filtering, FFTs and signal processing with
 updated NEON and Metal kernels. It adjusts when image filters switch to the
 GPU and fixes strict Savitzky–Golay edge rounding on older SciPy versions.
+Synchronous GPU calls now wait for Metal completion by default.
 
 Across 164 warm workloads on an M1 Ultra with SciPy 1.18.1, automatic routing
-gave a median speedup over 0.1.3 of **1.31× in fast mode** and **1.29× in strict
+gave a median speedup over 0.1.3 of **1.12× in fast mode** and **1.24× in strict
 mode**. Six strict signal convolution and correlation results differed in
 rounding from 0.1.3. Performance varies with hardware, array shape and dtype.
 

@@ -24,10 +24,6 @@
 #include <cstdint>
 
 namespace sm::detail::gpu {
-// Whether this process uses gates: SCIMETAL_GPU_SYNC=gate, a Metal 3 GPU, and
-// no shader validation (whose instrumentation slows the spinning kernels down
-// by orders of magnitude).
-bool rendezvous_available() noexcept;
 // Looks a gate takes before it gives up. Sets it and returns the former value; for tests.
 uint32_t rendezvous_patience(uint32_t spins) noexcept;
 

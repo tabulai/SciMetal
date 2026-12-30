@@ -53,18 +53,6 @@ bool validation_active() noexcept {
     return active;
 }
 
-bool fast_flag_sync_enabled(MTL::Device* device) noexcept {
-    static const bool env_allowed = []() noexcept {
-        if (validation_active()) return false;
-        const char* mode = std::getenv("SCIMETAL_GPU_SYNC");
-        if (mode && *mode &&
-            (std::strcmp(mode, "wait") == 0 || std::strcmp(mode, "off") == 0 || std::strcmp(mode, "0") == 0))
-            return false;
-        return true;
-    }();
-    return env_allowed && device && device->supportsFamily(MTL::GPUFamilyMetal3);
-}
-
 struct Runtime {
     std::shared_ptr<DeviceOwner> device;
     MTL::CommandQueue* queue = nullptr;
@@ -109,7 +97,7 @@ Runtime& runtime() {
         result->library = result->device->device->newLibrary(data, &error);
         dispatch_release(data);
         if (!result->library) throw Error(SM_EBACKEND, "embedded Metal library failed to load: " + describe(error));
-        if (fast_flag_sync_enabled(result->device->device)) {
+        if (rendezvous_available()) {
             result->flag_buffer = result->device->device->newBuffer(
                 static_cast<NS::UInteger>(fast_flag_slots * fast_flag_stride), MTL::ResourceStorageModeShared);
             if (result->flag_buffer) {
@@ -279,6 +267,24 @@ struct EncoderGuard {
     }
 };
 } // namespace
+
+bool rendezvous_available() noexcept {
+    if (::getpid() != metal_process) return false;
+    static const bool available = []() noexcept {
+        // A shader can publish its flag before ordinary buffer writes are
+        // visible to the CPU. This was observable on virtualized Metal.
+        // Use a single opt-in for implicit batch flags and explicit gates.
+        const char* mode = std::getenv("SCIMETAL_GPU_SYNC");
+        if (!mode || std::strcmp(mode, "gate") != 0 || validation_active() || trace_enabled())
+            return false;
+        try {
+            return shared_device()->device->supportsFamily(MTL::GPUFamilyMetal3);
+        } catch (...) {
+            return false;
+        }
+    }();
+    return available;
+}
 
 void require_runtime() { runtime(); }
 void warm_pipeline(const char* kernel, const Specialization* specialization) { pipeline(kernel, specialization); }

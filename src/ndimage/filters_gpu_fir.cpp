@@ -30,20 +30,6 @@
 namespace sm::detail::ndimage {
 using namespace fir;
 namespace {
-bool fir_can_wait_flag() noexcept {
-    static const bool ok = []() noexcept {
-        const char* val = std::getenv("MTL_SHADER_VALIDATION");
-        if (val && *val && std::strcmp(val, "0") != 0) return false;
-        const char* dbg = std::getenv("MTL_DEBUG_LAYER");
-        if (dbg && *dbg && std::strcmp(dbg, "0") != 0) return false;
-        const char* sync = std::getenv("SCIMETAL_GPU_SYNC");
-        if (sync && std::strcmp(sync, "wait") == 0) return false;
-        const char* tr = std::getenv("SCIMETAL_GPU_TRACE");
-        if (tr && *tr && std::strcmp(tr, "0") != 0) return false;
-        return true;
-    }();
-    return ok;
-}
 uint32_t next_fir_ticket() noexcept {
     static std::atomic<uint32_t> seq{1};
     uint32_t t = seq.fetch_add(1, std::memory_order_relaxed);
@@ -281,7 +267,7 @@ public:
         }
         result_ = array::allocate(context, (share ? rows.count : roomy(limit)) * rows.elements * dst_elem_bytes_);
         result_data_ = mutable_data(result_.get());
-        use_flag_ = fir_can_wait_flag() && rows.count * rows.elements >= (uint64_t{1} << 18);
+        use_flag_ = gpu::rendezvous_available() && rows.count * rows.elements >= (uint64_t{1} << 18);
         if (use_flag_) {
             ticket_ = next_fir_ticket();
             flag_buf_ = allocate_scratch(context, 128, Fill::unfilled);
@@ -1329,7 +1315,7 @@ BufferPtr run_strict_impl(sm_context* context, const array::Shape& shape, const 
         }
     }
 
-    const bool use_flag = fir_can_wait_flag();
+    const bool use_flag = gpu::rendezvous_available();
     BufferPtr flag_buf;
     volatile uint32_t* flag_ptr = nullptr;
     uint32_t ticket = 0;

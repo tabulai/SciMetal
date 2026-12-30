@@ -27,20 +27,6 @@ namespace {
 constexpr uint32_t input_slot = 0, result_slot = 1, first_temporary = 2;
 constexpr uint32_t simd_lanes = 32;
 
-bool tiles_can_wait_flag() noexcept {
-    static const bool ok = []() noexcept {
-        const char* val = std::getenv("MTL_SHADER_VALIDATION");
-        if (val && *val && std::strcmp(val, "0") != 0) return false;
-        const char* dbg = std::getenv("MTL_DEBUG_LAYER");
-        if (dbg && *dbg && std::strcmp(dbg, "0") != 0) return false;
-        const char* sync = std::getenv("SCIMETAL_GPU_SYNC");
-        if (sync && (std::strcmp(sync, "wait") == 0 || std::strcmp(sync, "off") == 0 || std::strcmp(sync, "0") == 0)) return false;
-        const char* tr = std::getenv("SCIMETAL_GPU_TRACE");
-        if (tr && *tr && std::strcmp(tr, "0") != 0) return false;
-        return true;
-    }();
-    return ok;
-}
 uint32_t next_tiles_ticket() noexcept {
     static std::atomic<uint32_t> seq{1};
     uint32_t t = seq.fetch_add(1, std::memory_order_relaxed);
@@ -866,7 +852,7 @@ BufferPtr run_minmax_tiles(sm_context* context, const TileProgram& program, cons
     array::ConvertReport report;
     BufferPtr typed, owned;
     std::unique_ptr<gpu::Input> direct;
-    const bool use_flag = tiles_can_wait_flag() && elements >= (uint64_t{1} << 18);
+    const bool use_flag = gpu::rendezvous_available() && elements >= (uint64_t{1} << 18);
     uint32_t ticket = 0;
     bool signaled = false;
     BufferPtr flag_buf;
@@ -1208,7 +1194,7 @@ BufferPtr run_minmax_tiles_strict(sm_context* context, const TileProgram& progra
         return avail;
     };
 
-    const bool use_flag = tiles_can_wait_flag() && elements >= (uint64_t{1} << 18);
+    const bool use_flag = gpu::rendezvous_available() && elements >= (uint64_t{1} << 18);
     BufferPtr flag_buf, owned;
     volatile uint32_t* flag_ptr = nullptr;
     if (use_flag) {
