@@ -1755,6 +1755,33 @@ def test_review_regressions():
         assert scimetal.last_route().engine == "cpu"
 
 
+def test_short_float32_passes_match_on_host_and_resident_images(gpu, single_sums):
+    # Exercise the same two-pass program with and without input staging.
+    # The preferred split depends on the device, so compare the result bits.
+    x = np.random.default_rng(23).standard_normal((3073, 4099), dtype=np.float32)
+    resident = scimetal.asarray(x)
+    with scimetal.precision("fast"):
+        for op in (mn.prewitt, mn.sobel, mn.laplace):
+            with scimetal.device("gpu"):
+                expected = op(x)
+            with scimetal.device("auto"):
+                for src in (x, resident):
+                    actual = op(src)
+                    assert scimetal.last_route().compute_dtype == "float32"
+                    assert_identical(actual, expected, op.__name__)
+
+
+def test_strict_gaussian_laplace_row_split(gpu):
+    # Enough taps and rows for the strict binary64 split, including a partial
+    # final row block. A seam must give the same bits as a single CPU pass.
+    x = np.random.default_rng(24).standard_normal((3601, 3657))
+    with scimetal.precision("strict"):
+        with scimetal.device("cpu"):
+            expected = mn.gaussian_laplace(x, 3)
+        with scimetal.device("auto"):
+            assert_identical(mn.gaussian_laplace(x, 3), expected)
+
+
 def test_strict_gpu_linear_and_dense_bit_identical(gpu):
     """Large strict+auto linear, composite, and dense calls stay 100% bit-identical to SciPy."""
     rng = np.random.default_rng(2026)

@@ -9,6 +9,7 @@ import scimetal.ndimage as sm_nd
 @pytest.mark.parametrize("dtype,name,args,size", [
     (np.float64, "median_filter", (), 3),
     (np.float64, "median_filter", (), 5),
+    (np.float64, "median_filter", (), 7),
     (np.float64, "percentile_filter", (25,), 5),
     (np.float64, "rank_filter", (3,), 3),
     (np.float32, "median_filter", (), 5),
@@ -21,6 +22,19 @@ def test_strict_compact_rank_uses_cpu_at_one_megapixel(dtype, name, args, size):
         assert scimetal.last_route().engine == "cpu"
     expected = getattr(sp_nd, name)(x, *args, size=size)
     assert actual.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("percentile", [25, 75])
+@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.int16])
+def test_quartile_merges_at_row_and_vector_boundaries(percentile, dtype):
+    # Lower and upper quartiles retain opposite ends of the sorted columns.
+    # Include ties, an off-centre window and a partial last vector.
+    x = np.random.default_rng(61).integers(-19, 20, size=(129, 521)).astype(dtype)
+    kwargs = dict(size=5, mode="wrap", origin=(1, -1))
+    with scimetal.device("cpu"), scimetal.precision("strict"):
+        actual = sm_nd.percentile_filter(x, percentile, **kwargs)
+        assert scimetal.last_route().engine == "cpu"
+    np.testing.assert_array_equal(actual, sp_nd.percentile_filter(x, percentile, **kwargs))
 
 
 @pytest.mark.parametrize("policy", ["strict", "fast"])

@@ -139,8 +139,15 @@ uint64_t strict_min_elements(const RankPlan& plan) noexcept {
     const bool f64 = plan.in_dtype == SM_FLOAT64;
     switch (plan.fshape[0]) {
     case 3: return (gpu_median_side(plan) ? 12 : 5) * megapixel;
-    case 5: return (f64 && !gpu_median_side(plan) ? 2 : 3) * megapixel;
-    case 7: return f64 ? megapixel : 3 * megapixel / 2;
+    case 5:
+        // The quartile merges in rank_network.hpp prune both column pairs.
+        if (plan.rank == 6 || plan.rank == 18) return 3 * megapixel;
+        return (f64 && !gpu_median_side(plan) ? 2 : 3) * megapixel;
+    case 7:
+        // The float64 median breaks even around 1152² on M1 Ultra. Nearby
+        // ranks lack its partial merges and still benefit from Metal earlier.
+        if (!f64) return 3 * megapixel / 2;
+        return gpu_median_side(plan) ? 5 * megapixel / 4 : megapixel;
     default: return network_min_elements;
     }
 }

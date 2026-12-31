@@ -41,9 +41,16 @@ inline constexpr PartialMerge partial_merges[] = {
     {3, 3, 1, 4, false},     // 3x3 median: a pair of columns
     {10, 10, 7, 6, true},    // 5x5 median: two pairs of columns (consecutive registers -> 2 GP ptrs)
     {10, 10, 7, 6, false},
-    {10, 10, 1, 6, true},    // 5x5 lower quartile
+    // For a 5x5 quartile, each pair of columns needs only its lowest or
+    // highest seven values. Merge those shorter lists to the six candidates
+    // that can still win after the fifth column is added.
+    {5, 5, 0, 7, true},
+    {5, 5, 3, 7, true},
+    {7, 7, 1, 6, true},
+    {7, 7, 7, 6, true},
+    {10, 10, 1, 6, true},
     {10, 10, 1, 6, false},
-    {10, 10, 13, 6, true},   // 5x5 upper quartile
+    {10, 10, 13, 6, true},
     {10, 10, 13, 6, false},
     {14, 14, 3, 22, true},   // 7x7 median: two pairs of columns, then a third
     {22, 14, 14, 8, true},
