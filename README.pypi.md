@@ -13,17 +13,17 @@ The wheel supports Apple Silicon Macs running macOS 15 or later with Python
 python -m pip install --upgrade scimetal
 ```
 
-## New in 0.1.4
+## New in 0.1.5
 
-SciMetal 0.1.4 speeds up image filtering, FFTs and signal processing with
-updated NEON and Metal kernels. It adjusts when image filters switch to the
-GPU and fixes strict Savitzky–Golay edge rounding on older SciPy versions.
-Synchronous GPU calls now wait for Metal completion by default.
+SciMetal 0.1.5 fixes six image filter performance regressions from 0.1.4.
+It adjusts CPU and Metal routing for Gaussian Laplacian, Prewitt, Laplacian
+and 7×7 median filters, and speeds up 5×5 quartile filters on the CPU.
 
-Across 164 warm workloads on an M1 Ultra with SciPy 1.18.1, automatic routing
-gave a median speedup over 0.1.3 of **1.12× in fast mode** and **1.24× in strict
-mode**. Six strict signal convolution and correlation results differed in
-rounding from 0.1.3. Performance varies with hardware, array shape and dtype.
+On an M1 Ultra with SciPy 1.18.1, the six affected cases showed a **1.30×
+median speedup** over the 0.1.4 wheel with automatic routing and NumPy inputs.
+Across 164 warm workloads, the median change was under 0.5% in each mode.
+All 328 fast and strict outputs matched 0.1.4 byte for byte. Performance
+varies with hardware, array shape and dtype.
 
 ## Working with repeated calls
 
@@ -38,7 +38,7 @@ SciMetal provides native routes for 30 `ndimage` functions, 12 `fft` transforms,
 
 Use `scimetal.accelerated()` to list the registered functions and
 `scimetal.explain()` after a call to see which engine handled your input.
-[Coverage and benchmarks](https://github.com/tabulai/SciMetal/tree/v0.1.4#new-in-014)
+[Coverage and benchmarks](https://github.com/tabulai/SciMetal/tree/v0.1.5#new-in-015)
 
 ## Usage
 

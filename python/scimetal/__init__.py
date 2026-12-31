@@ -28,7 +28,7 @@ from ._fallback import install_finder as _install_finder
 from ._batch import asarray, batch_map
 from ._native import warm_up
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 _install_finder()
 

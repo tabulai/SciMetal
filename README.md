@@ -17,14 +17,15 @@ python -m pip install --upgrade scimetal
 
 | Installation | Native `ndimage` functions | `fft` transforms | `signal` functions | `special` functions |
 |---|---:|---:|---:|---:|
+| [PyPI 0.1.5 wheel](https://pypi.org/project/scimetal/0.1.5/) | 30 | 12 | 9 | 1 |
 | [PyPI 0.1.4 wheel](https://pypi.org/project/scimetal/0.1.4/) | 30 | 12 | 9 | 1 |
 | [PyPI 0.1.3 wheel](https://pypi.org/project/scimetal/0.1.3/) | 30 | 12 | 9 | 1 |
 | [PyPI 0.1.2 wheel](https://pypi.org/project/scimetal/0.1.2/) | 30 | 12 | 9 | 1 |
 | [PyPI 0.1.1 wheel](https://pypi.org/project/scimetal/0.1.1/) | 28 | 12 | 7 | 0 |
 | [PyPI 0.1.0 wheel](https://pypi.org/project/scimetal/0.1.0/) | 13 | 12 | 7 | 0 |
 
-[Version 0.1.4](#new-in-014) speeds up image filters, Fourier transforms and signal
-processing on Apple Silicon. Use `scimetal.accelerated()` to inspect your installation.
+[Version 0.1.5](#new-in-015) fixes six image filter performance regressions from
+0.1.4. Use `scimetal.accelerated()` to inspect your installation.
 
 ## Requirements
 
@@ -124,6 +125,33 @@ mfft.unregister()
 in the current context. Functions exposed directly from SciPy leave that record unchanged.
 `precision(...)` and `device(...)` apply within a `with` block in the current thread or
 task. The setters `set_precision`, `set_device`, and `set_small_inputs` change process-wide defaults.
+
+## New in 0.1.5
+
+SciMetal adjusts how the CPU and Metal share work for Gaussian Laplacian,
+Prewitt and Laplacian filters. It keeps smaller 7×7 double-precision medians
+on the CPU and reduces the comparisons needed for 5×5 quartiles.
+
+All six affected cases ran faster than the published 0.1.4 wheel on an M1 Ultra.
+The median speedup was **1.30×** across these cases. The table shows warm median
+latency with NumPy inputs and automatic routing.
+
+| Filter and input | Mode | 0.1.4 | 0.1.5 candidate |
+|---|---|---:|---:|
+| `gaussian_laplace` 4096², σ=3 (`float64`) | strict | 8.424 ms | 6.504 ms |
+| `prewitt` 4096² (`float32`) | fast | 0.921 ms | 0.649 ms |
+| `laplace` 4096² (`float32`) | fast | 1.148 ms | 0.748 ms |
+| `median_filter` 1024², 7×7 (`float64`) | strict | 0.673 ms | 0.566 ms |
+| `percentile_filter` 1024², 25th percentile, 5×5 (`float64`) | fast | 0.370 ms | 0.285 ms |
+| `percentile_filter` 1024², 25th percentile, 5×5 (`float64`) | strict | 0.362 ms | 0.280 ms |
+
+The [measurements](bench/results/m1-ultra/image-filters-v0.1.4.csv) compare the
+0.1.4 wheel with a local build of [PR #12](https://github.com/tabulai/SciMetal/pull/12)
+using SciPy 1.18.1. The six cases each ran in 36 interleaved blocks over three
+runs. In a separate sweep of 164 workloads, the median speedup was 1.004×
+in fast mode and 1.000× in strict mode. All 328 outputs matched 0.1.4 byte for byte. Performance
+depends on hardware, input shape, dtype and whether the input is already in
+shared memory.
 
 ## New in 0.1.4
 
