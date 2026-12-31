@@ -699,7 +699,7 @@ struct Balance {
         return cost;
     }
     struct Division { double part, nanoseconds; };
-    static Division divide(double elements, double load, double lanes, const Program& program, uint32_t out_dtype) {
+    static Division divide(double elements, double load, double lanes, const Program& program, uint32_t out_dtype, bool short_pair) {
         double gpu = (program.stages.size() <= 2 && out_dtype == SM_FLOAT64) ? 22.0 : 0.0;
         for (size_t i = 0; i < program.stages.size();) {
             const Fuse2D f2d = i >= program.pivot ? can_fuse_2d(program, i) : Fuse2D::None;
@@ -727,14 +727,16 @@ struct Balance {
         lanes *= 1.05 * crowding;
         load *= crowding;
         const double n = elements * 1e-3;
-        const double lead = (program.stages.size() == 1 && program.stages[0].f->inner == 1) ? lead_row1d_ns : lead_ns;
+        const bool row1d = program.stages.size() == 1 && program.stages[0].f->inner == 1;
+        const double lead = row1d || short_pair ? lead_row1d_ns : lead_ns;
+        const double margin = short_pair ? 250e3 : margin_ns;
         const double part = std::clamp((lanes - lead / n) / (gpu + lanes - load), 0.0, 1.0);
         const double alone = n * lanes, divided = std::max(lead + n * gpu * part, n * (load * part + lanes * (1.0 - part)));
-        return divided + margin_ns < alone ? Division{part, divided} : Division{0.0, alone};
+        return divided + margin < alone ? Division{part, divided} : Division{0.0, alone};
     }
-    static double in_place(double elements, uint32_t dtype, double gpu) {
+    static double in_place(double elements, uint32_t dtype, double gpu, bool short_pair) {
         const double typed = dtype == SM_FLOAT32 ? 0.0 : dtype == SM_FLOAT64 ? 60.0 : 4.0;
-        gpu *= 0.35 * static_cast<double>(pace().load(std::memory_order_relaxed));
+        gpu *= (short_pair ? 1.0 : 0.35) * static_cast<double>(pace().load(std::memory_order_relaxed));
         return round_trip_ns + elements * 1e-3 * (8.0 + gpu + typed);
     }
 };
@@ -818,11 +820,17 @@ BufferPtr run(const Call& call, const Program& program, const Rows& rows) {
     const double load_cost = call.input.dtype == SM_FLOAT64 ? (big_3d ? 50.0 : 32.0) : use_raw ? 6.0 : (big_3d ? 24.0 : 18.0);
     const unsigned lanes = lanes_for(static_cast<double>(elements) * 16e-3 * (filter ? filter->cost() : load_cost));
     const double slower = 16.0 / static_cast<double>(lanes);
+    // A two-pass lane filter already spans orthogonal axes. For three taps
+    // per axis, bandwidth dominates even on resident images. Charge the full
+    // GPU rate and require a larger gain before splitting the rows (M1 Ultra).
+    const bool short_pair = filter && call.input.dtype == SM_FLOAT32 && call.out_dtype == SM_FLOAT32 &&
+                            program.stages.size() == 2 && program.stages[0].form == SM_FIR_FORM_ONE &&
+                            program.stages[0].f->size == 3 && program.stages[1].f->size == 3;
     Balance::Division division{1.0, 0.0};
     if (filter)
-        division = Balance::divide(static_cast<double>(elements), load_cost * slower, filter->cost() * slower, program, call.out_dtype);
+        division = Balance::divide(static_cast<double>(elements), load_cost * slower, filter->cost() * slower, program, call.out_dtype, short_pair);
     if (separable && !Runner::wants_gap(program, rows) &&
-        (!filter || Balance::in_place(static_cast<double>(elements), call.input.dtype, Balance::gpu_cost(program)) < division.nanoseconds)) {
+        (!filter || Balance::in_place(static_cast<double>(elements), call.input.dtype, Balance::gpu_cost(program), short_pair) < division.nanoseconds)) {
         if (BufferPtr owned = find_owned(context, call.input.data, elements * array::dtype_size(call.input.dtype)))
             return run_resident(call, program, rows, use_raw, direct_dst, owned);
     }
@@ -1147,7 +1155,10 @@ BufferPtr run_strict_impl(sm_context* context, const array::Shape& shape, const 
         if (is_f64) {
             // Calibrated M1 Ultra branchless binary64 rates vs 16P CPU NEON.
             const uint32_t fm = fp64_fmode_of(*st.f);
-            const double per_op_gpu = fm == 0u ? 40.0 : fm == 1u ? 38.0 : 45.0;
+            // Split/merge composites carry two software-binary64 accumulators.
+            // Even after counting both sets of taps, the single-filter rate
+            // gives Metal too many rows and leaves the CPU waiting at the join.
+            const double per_op_gpu = is_dual ? 72.0 : fm == 0u ? 40.0 : fm == 1u ? 38.0 : 45.0;
             gpu_ps_per_elem += (is_rows ? 45.0 : 65.0) + per_op_gpu * static_cast<double>(stage_ops);
             cpu_ps_per_elem += (is_rows ? 15.0 : 30.0) + (fm == 1u ? 7.2 : 9.8) * static_cast<double>(stage_ops);
         } else {
